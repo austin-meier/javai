@@ -310,6 +310,13 @@ test "comptime goes in front of ordinary control flow" {
     try expectExpression("comptime switch (T) { case int -> 1; default -> 2; }", "(comptime (switch T (case int -> 1) (case default -> 2)))");
 }
 
+test "a comptime switch nests without a semicolon" {
+    try expectStatements(
+        "comptime switch (A) { case int -> comptime switch (B) { case int -> a(); } default -> {} }",
+        "(comptime (switch A (case int -> (comptime (switch B (case int -> (call a))))) (case default -> (block))))",
+    );
+}
+
 test "comptime is still an ordinary name" {
     try expectStatements("comptime = 1;", "(= comptime 1)");
     try expectStatements("comptime(x);", "(call comptime x)");

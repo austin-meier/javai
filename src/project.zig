@@ -3,6 +3,7 @@ const ast = @import("syntax/ast.zig");
 const run = @import("run.zig");
 const sources = @import("sources.zig");
 const syntax = @import("syntax.zig");
+const tests = @import("tests.zig");
 const vm_module = @import("vm/vm.zig");
 
 const Allocator = std.mem.Allocator;
@@ -70,7 +71,7 @@ pub const Project = struct {
         }
         var parts = std.mem.splitBackwardsScalar(u8, text, 0);
         const inputs = parts.first();
-        const tests = parts.next().?;
+        const test_folders = parts.next().?;
         const folders = parts.next().?;
         const main = parts.next().?;
         const version = parts.next().?;
@@ -81,7 +82,7 @@ pub const Project = struct {
             .version = version,
             .main = if (main.len > 0) main else null,
             .sources = try listed(arena, folders),
-            .tests = try listed(arena, tests),
+            .tests = try listed(arena, test_folders),
             .comptimeInputs = try listed(arena, inputs),
         };
     }
@@ -149,6 +150,42 @@ pub const Project = struct {
         return run.checkRoots(project.arena, project.io, &roots, project.output);
     }
 
+    pub fn around(gpa: Allocator, arena: Allocator, io: std.Io, path: []const u8, output: run.Output) !?Project {
+        const start = std.fs.path.dirname(path) orelse ".";
+        return if (try findBuildFile(arena, io, start) == null) null else try open(gpa, arena, io, start, output);
+    }
+
+    pub fn runTests(project: *const Project, filter: ?[]const u8) !u8 {
+        return project.runTestsIn(null, filter);
+    }
+
+    pub fn runTestsIn(project: *const Project, only: ?[]const u8, filter: ?[]const u8) !u8 {
+        const arena = project.arena;
+        const folders = try std.mem.concat(arena, []const u8, &.{ project.description.sources, project.description.tests });
+        var roots = try project.programRoots(folders);
+        var only_tests = try project.rootsFor(project.description.tests);
+        var files: std.ArrayList(tests.File) = .empty;
+        for (try only_tests.packageNames()) |package| for ((try only_tests.package(package)).files) |*file| {
+            if (only) |path| if (!project.sameFile(file.path, path)) continue;
+            const text = try only_tests.text(file) orelse continue;
+            if (!tests.mayHoldTests(text)) continue;
+            const parsed = try run.readParsed(arena, project.io, file.path, project.output.err) orelse return 1;
+            try files.append(arena, .{ .path = file.path, .text = text, .unit = parsed.unit });
+        };
+        if (only != null and files.items.len == 0) {
+            try project.output.err.print("javai: {s} isn't in this project's test folder, or has no tests\n", .{only.?});
+            return 1;
+        }
+        return run.runTests(project.gpa, arena, project.io, files.items, filter, &roots, project.output);
+    }
+
+    fn sameFile(project: *const Project, a: []const u8, b: []const u8) bool {
+        if (!std.mem.eql(u8, std.fs.path.basename(a), std.fs.path.basename(b))) return false;
+        const first = Dir.cwd().realPathFileAlloc(project.io, a, project.arena) catch return false;
+        const second = Dir.cwd().realPathFileAlloc(project.io, b, project.arena) catch return false;
+        return std.mem.eql(u8, first, second);
+    }
+
     pub fn do(project: *Project, arguments: []const []const u8) !u8 {
         const tasks = try tasksIn(project.arena, project.build.unit);
         if (arguments.len == 0) return project.listTasks(tasks);
@@ -180,6 +217,7 @@ pub const Project = struct {
     fn step(context: *anyopaque, name: []const u8, arguments: []const []const u8) anyerror!u8 {
         const project: *Project = @ptrCast(@alignCast(context));
         if (std.mem.eql(u8, name, "check")) return project.check();
+        if (std.mem.eql(u8, name, "test")) return project.runTests(null);
         if (std.mem.eql(u8, name, "run")) return project.runProgram(arguments);
         return project.execute(arguments);
     }

@@ -82,8 +82,12 @@ fn isCandidate(c: *const Checker, method_id: tir.MethodId) bool {
     return decl == .method and decl.method.body != null;
 }
 
+pub fn isJunit(package: []const u8) bool {
+    return std.mem.startsWith(u8, package, "org.junit.");
+}
+
 pub fn isOwnPackage(package: []const u8) bool {
-    return std.mem.eql(u8, package, "javai") or std.mem.startsWith(u8, package, "javai.");
+    return std.mem.eql(u8, package, "javai") or std.mem.startsWith(u8, package, "javai.") or isJunit(package);
 }
 
 fn scanBody(c: *Checker, method_id: tir.MethodId) Allocator.Error!bool {

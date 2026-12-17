@@ -1,7 +1,7 @@
 const std = @import("std");
 const javai = @import("javai");
 
-const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "ObjectBasics", "ArrayBasics", "Exceptions", "Switches", "EnumsRecords", "Garbage", "Generics", "Closures", "NestedClasses", "Reified", "Varargs", "CollectionsDemo", "HashOrder", "Boxing", "StaticImports", "NumberText", "FormatFuzz", "Patterns", "JsonParser", "JsonRoundTrip" };
+const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "ObjectBasics", "ArrayBasics", "Exceptions", "Switches", "EnumsRecords", "Garbage", "Generics", "Closures", "NestedClasses", "Reified", "Varargs", "CollectionsDemo", "HashOrder", "Boxing", "StaticImports", "NumberText", "FormatFuzz", "Patterns", "JsonParser", "JsonRoundTrip", "AssertionMessages" };
 
 const superset_programs = [_][]const u8{ "Superset", "PrimitiveGenerics", "SpecializedClasses", "SpecializedMethods", "JsonEncode", "ComptimeTypes", "ComptimeValues", "ComptimeParameters", "JsonMarked" };
 
@@ -85,8 +85,8 @@ test "uncaught exceptions print a stack trace and exit with 1" {
     try std.testing.expectEqualStrings("before\n", result.out);
     try std.testing.expectEqualStrings(
         "Exception in thread \"main\" java.lang.ArithmeticException: / by zero\n" ++
-            "\tat Divide.divide(Divide.java)\n" ++
-            "\tat Divide.main(Divide.java)\n",
+            "\tat Divide.divide(Divide.java:2)\n" ++
+            "\tat Divide.main(Divide.java:5)\n",
         result.err,
     );
 }
@@ -747,13 +747,14 @@ test "creating records at comptime explains what it needs" {
     , result.err);
 }
 
-fn onFile(arena: std.mem.Allocator, comptime action: enum { run, check }, path: []const u8, arguments: []const []const u8) !Run {
+fn onFile(arena: std.mem.Allocator, comptime action: enum { run, check, testing }, path: []const u8, arguments: []const []const u8) !Run {
     var out: std.Io.Writer.Allocating = .init(arena);
     var err: std.Io.Writer.Allocating = .init(arena);
     const output: javai.run.Output = .{ .out = &out.writer, .err = &err.writer };
     const exit_code = switch (action) {
         .run => try javai.run.runFile(std.testing.allocator, std.testing.io, path, arguments, output),
         .check => try javai.run.checkPath(std.testing.allocator, std.testing.io, path, output),
+        .testing => try javai.run.testFile(std.testing.allocator, std.testing.io, path, if (arguments.len > 0) arguments[0] else null, output),
     };
     return .{ .exit_code = exit_code, .out = out.written(), .err = err.written() };
 }
@@ -807,7 +808,7 @@ test "a package has to match its folder" {
     , result.err);
 }
 
-fn inProject(arena: std.mem.Allocator, start: []const u8, comptime action: enum { run, check, do }, arguments: []const []const u8) !Run {
+fn inProject(arena: std.mem.Allocator, start: []const u8, comptime action: enum { run, check, testing, do }, arguments: []const []const u8) !Run {
     var out: std.Io.Writer.Allocating = .init(arena);
     var err: std.Io.Writer.Allocating = .init(arena);
     var project = try javai.project.Project.open(std.testing.allocator, arena, std.testing.io, start, .{ .out = &out.writer, .err = &err.writer }) orelse
@@ -815,6 +816,7 @@ fn inProject(arena: std.mem.Allocator, start: []const u8, comptime action: enum 
     const exit_code = switch (action) {
         .run => try project.runProgram(arguments),
         .check => try project.check(),
+        .testing => try project.runTests(if (arguments.len > 0) arguments[0] else null),
         .do => try project.do(arguments),
     };
     return .{ .exit_code = exit_code, .out = out.written(), .err = err.written() };
@@ -864,4 +866,107 @@ test "an unknown name doesn't drag in errors from neighboring files" {
     defer arena.deinit();
     const result = try onFile(arena.allocator(), .run, "tests/projects/neighbors/App.java", &.{});
     try std.testing.expectEqualStrings("tests/projects/neighbors/App.java:3:34: error: cannot find class Nope\n", result.err);
+}
+
+fn withoutTimes(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var out: std.ArrayList(u8) = .empty;
+    while (lines.next()) |line| {
+        const kept = if (std.mem.endsWith(u8, line, " ms")) line[0..std.mem.lastIndexOfScalar(u8, line, ',').?] else line;
+        try out.print(arena, "{s}\n", .{kept});
+    }
+    return out.items[0 .. out.items.len - 1];
+}
+
+test "javai test runs the everyday parts of JUnit" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const all = try inProject(arena, "tests/projects/tested", .testing, &.{});
+    try std.testing.expectEqualStrings("", all.err);
+    try std.testing.expectEqual(0, all.exit_code);
+    try std.testing.expectEqualStrings(
+        \\all base fill empty unbase base fill empty unbase base fill 
+        \\ok   shop.CartTest  17 tests, 1 skipped
+        \\ok   shop.CartTest.WhenFull  1 test
+        \\
+        \\18 tests, 1 skipped
+        \\
+    , try withoutTimes(arena, all.out));
+    const one = try inProject(arena, "tests/projects/tested", .testing, &.{"countsEverything"});
+    try std.testing.expectEqualStrings("ok   shop.CartTest.WhenFull  1 test\n\n1 test\n", try withoutTimes(arena, one.out));
+    const none = try inProject(arena, "tests/projects/tested", .testing, &.{"nope"});
+    try std.testing.expectEqualStrings("javai: no tests match nope\n", none.err);
+    const task = try inProject(arena, "tests/projects/tested", .do, &.{"verify"});
+    try std.testing.expectEqual(0, task.exit_code);
+}
+
+test "failing tests say what's different and where" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const result = try onFile(arena, .testing, "tests/projects/failing/ReportTest.java", &.{});
+    try std.testing.expectEqual(1, result.exit_code);
+    try std.testing.expectEqualStrings("", result.err);
+    try std.testing.expectEqualStrings(
+        \\FAIL ReportTest  7 tests, 5 failed
+        \\FAIL ReportTest.Broken  1 test, 1 failed
+        \\FAIL ReportTest.NeverStarts  0 tests, 1 failed
+        \\
+        \\ReportTest showsWhatChanged
+        \\    the order changed
+        \\    lines[1].quantity: expected 2, but was 3
+        \\    tags["color"]: expected "red", but was "blue"
+        \\    at tests/projects/failing/ReportTest.java:25
+        \\
+        \\ReportTest showsTheLineThatThrew
+        \\    java.lang.NullPointerException
+        \\    at tests/projects/failing/ReportTest.java:36
+        \\    at tests/projects/failing/ReportTest.java:30
+        \\
+        \\ReportTest rows [2] 2, 'two, too'
+        \\    2 is too big for two, too
+        \\    expected true, but was false
+        \\    at tests/projects/failing/ReportTest.java:43
+        \\
+        \\ReportTest rows [3] 3,
+        \\    expected a value, but was null
+        \\    at tests/projects/failing/ReportTest.java:42
+        \\
+        \\ReportTest several things at once
+        \\    3 of these failed
+        \\    - expected 1, but was 2
+        \\    - line 2: expected "b", but was "c"
+        \\    - expected IllegalStateException to be thrown, but it was java.lang.NumberFormatException: For input string: "x"
+        \\    at tests/projects/failing/ReportTest.java:49
+        \\
+        \\ReportTest.Broken neverRuns
+        \\    java.lang.IllegalStateException: no database
+        \\    at tests/projects/failing/ReportTest.java:59
+        \\
+        \\ReportTest.NeverStarts
+        \\    java.lang.IllegalStateException: no network
+        \\    at tests/projects/failing/ReportTest.java:69
+        \\
+        \\8 tests, 7 failed
+        \\
+    , try withoutTimes(arena, result.out));
+}
+
+test "tests that can't be run are errors in the test file" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const folder = "tests/projects/failing/bad/";
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "Unsupported.java", "tests/projects/failing/bad/Unsupported.java:2:64: error: a @Test can't take parameters; use @ParameterizedTest with a source\n" },
+        .{ "Factory.java", "tests/projects/failing/bad/Factory.java:10:10: error: no suitable method found for wantsInt(String)\n" },
+        .{ "Shared.java", "tests/projects/failing/bad/Shared.java:5:1: error: @TestInstance isn't supported; every test gets its own object\n" },
+        .{ "Missing.java", "tests/projects/failing/bad/Missing.java:6:5: error: there's no method nope() in Missing\n" },
+    };
+    for (cases) |case| {
+        const name, const message = case;
+        const path = try std.mem.concat(arena, u8, &.{ folder, name });
+        try std.testing.expectEqualStrings(message, (try onFile(arena, .testing, path, &.{})).err);
+    }
 }

@@ -200,6 +200,12 @@ pub const Function = struct {
     native: ?natives.Native,
     abstract: bool,
     instance: bool,
+    marks: []const Mark = &.{},
+};
+
+pub const Mark = struct {
+    pc: u32,
+    offset: u32,
 };
 
 pub const ClassKind = enum { class, interface, array };
@@ -234,6 +240,7 @@ pub const Class = struct {
     name: []const u8,
     simple_name: []const u8,
     source_path: ?[]const u8,
+    source_text: []const u8 = "",
     static_init: ?u32,
     kind: ClassKind,
     superclass: ?u32,

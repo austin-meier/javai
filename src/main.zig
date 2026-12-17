@@ -10,17 +10,19 @@ const usage =
     \\  new <name>               start a project
     \\  run [arguments]          run the program
     \\  check                    look for errors in everything, without running it
+    \\  test [name]              run the tests, or the ones with a name like that
     \\  do [task]                run a task from build.java, or list them
     \\
     \\on a single file or folder:
     \\  run <file> [arguments]   run a program, along with the files it uses
+    \\  test <file> [name]       run the tests in a file
     \\  check <file or folder>   look for errors, without running it
     \\  tokens <file>            print the tokens in a file
     \\  parse <file>             print the syntax tree of a file
     \\
 ;
 
-const Command = enum { new, run, check, do, tokens, parse };
+const Command = enum { new, run, check, @"test", do, tokens, parse };
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -48,11 +50,18 @@ fn dispatch(init: std.process.Init, arena: std.mem.Allocator, all: []const [:0]c
     if (command == .new and args.len == 2) return javai.project.create(arena, init.io, .cwd(), path.?, output);
     if (command == .check and args.len == 2) return javai.run.checkPath(init.gpa, init.io, path.?, output);
     if (command == .run and path != null and javai.sources.isSource(path.?)) return javai.run.runFile(init.gpa, init.io, path.?, args[2..], output);
-    if (command == .run or command == .do or (command == .check and args.len == 1)) {
+    if (command == .@"test" and path != null and javai.sources.isSource(path.?) and args.len <= 3) {
+        const filter: ?[]const u8 = if (args.len > 2) args[2] else null;
+        const resolved = try std.fs.path.resolve(arena, &.{path.?});
+        if (try javai.project.Project.around(init.gpa, arena, init.io, resolved, output)) |project| return project.runTestsIn(resolved, filter);
+        return javai.run.testFile(init.gpa, init.io, path.?, filter, output);
+    }
+    if (command == .run or command == .do or (command == .@"test" and args.len <= 2) or (command == .check and args.len == 1)) {
         var project = try javai.project.Project.open(init.gpa, arena, init.io, ".", output) orelse return 1;
         return switch (command.?) {
             .run => project.runProgram(args[1..]),
             .check => project.check(),
+            .@"test" => project.runTests(path),
             else => project.do(args[1..]),
         };
     }

@@ -26,6 +26,7 @@ pub const Class = struct {
     superclass: ?ClassId,
     interfaces: []const ClassId,
     source_path: ?[]const u8,
+    source_text: []const u8 = "",
     library: bool = false,
     methods: []const MethodId,
     fields: []const FieldId,
@@ -85,6 +86,7 @@ pub const Method = struct {
     return_nullness: Nullness = .unspecified,
     param_nullness: []const Nullness = &.{},
     variadic: bool = false,
+    generated: bool = false,
     access: Access = .public,
 
     pub fn isStatic(method: Method) bool {
@@ -370,6 +372,7 @@ pub const Call = struct {
     receiver: ?*const Expr,
     arguments: []const *const Expr,
     type_arguments: []const RuntimeType = &.{},
+    at: ?u32 = null,
 };
 
 pub const NewObject = struct {

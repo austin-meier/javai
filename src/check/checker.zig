@@ -29,6 +29,7 @@ pub const Source = struct {
     unit: ast.CompilationUnit,
     library: bool = false,
     text: []const u8 = "",
+    trusted: bool = false,
 };
 
 pub const Result = struct {
@@ -137,6 +138,7 @@ const ClassBuilder = struct {
     outer_param_count: usize = 0,
     var_types: []const tir.VarType = &.{},
     superset: bool = false,
+    trusted: bool = false,
     null_marked: bool = false,
     access: tir.Access = .public,
     type_params: []const *const TypeVar = &.{},
@@ -266,6 +268,7 @@ pub const Checker = struct {
         for (box_names, &c.boxes) |names, *slot| if (std.mem.eql(u8, names[1], class.name)) {
             slot.* = id;
         };
+        if (comptime_eval.isOwnPackage(c.classes.items[id].package)) try c.loadMentionedPackages(class.source);
         try c.settle();
         return id;
     }
@@ -328,7 +331,7 @@ pub const Checker = struct {
     }
 
     fn loadMentionedPackages(c: *Checker, text: []const u8) Allocator.Error!void {
-        if (std.mem.indexOf(u8, text, "javai.") == null) return;
+        if (std.mem.indexOf(u8, text, "javai.") == null and std.mem.indexOf(u8, text, "org.junit.") == null) return;
         for (library.classes, 0..) |class, position| {
             const package = class.name[0..std.mem.lastIndexOfScalar(u8, class.name, '.').?];
             if (comptime_eval.isOwnPackage(package) and std.mem.indexOf(u8, text, package) != null) _ = try c.loadLibrary(position);
@@ -870,6 +873,7 @@ pub const Checker = struct {
             .superclass = builder.superclass,
             .interfaces = builder.interfaces.items,
             .source_path = builder.source_path,
+            .source_text = builder.source_text,
             .library = builder.library,
             .methods = builder.methods.items,
             .fields = builder.fields.items,
@@ -1020,7 +1024,7 @@ pub const Checker = struct {
     }
 
     fn declareSource(c: *Checker, source: Source) Allocator.Error!void {
-        if (std.mem.endsWith(u8, source.path, ".javai") or std.mem.startsWith(u8, source.path, "javai:javai/")) c.uses_comptime = true;
+        if (std.mem.endsWith(u8, source.path, ".javai") or std.mem.startsWith(u8, source.path, "javai:javai/") or std.mem.startsWith(u8, source.path, "javai:org/junit/")) c.uses_comptime = true;
         const package = if (source.unit.package) |declared| try joinNames(c.arena, declared.name.parts) else "";
         const first_class = c.classes.items.len;
         const compact = for (source.unit.members) |member| {
@@ -1031,6 +1035,7 @@ pub const Checker = struct {
             builder.static_imports = c.importedNames(source.unit.imports, .static) catch &.{};
             if (compact) builder.imports = std.mem.concat(c.arena, ImportedName, &.{ builder.imports, &base_packages }) catch &.{};
             builder.source_text = source.text;
+            builder.trusted = source.trusted;
             builder.superset = source.library or std.mem.endsWith(u8, source.path, ".javai");
             c.unsettled.append(c.arena, @intCast(id)) catch {};
         };
@@ -1123,7 +1128,13 @@ pub const Checker = struct {
         const wrapped = try std.fmt.allocPrint(c.arena, "class {s} {{ {s} }}", .{ class_name, text });
         const result = try parser.parse(c.arena, wrapped);
         if (result.diagnostics.len > 0) std.debug.panic("generated member failed to parse: {s}\n{s}", .{ result.diagnostics[0].message, wrapped });
-        return result.unit.members[0].type.members;
+        const members = try c.arena.dupe(ast.Member, result.unit.members[0].type.members);
+        for (members) |*member| switch (member.*) {
+            .method => |*method| method.modifiers.flags.generated = true,
+            .constructor => |*constructor| constructor.modifiers.flags.generated = true,
+            else => {},
+        };
+        return members;
     }
 
     fn enumMembers(c: *Checker, decl: *const ast.TypeDecl, path: []const u8, binary_name: []const u8) Allocator.Error![]const ast.Member {
@@ -1429,6 +1440,7 @@ pub const Checker = struct {
             .return_nullness = declaredNullness(method.modifiers, method.return_type, return_type, marked),
             .param_nullness = try c.paramNullness(method.params, params, marked),
             .variadic = isVariadic(method.params),
+            .generated = flags.generated,
             .access = memberAccess(flags, builder.kind == .interface),
         }, .{ .method = method });
     }
@@ -1461,6 +1473,7 @@ pub const Checker = struct {
                 try c.paramNullness(c.constructorParams(owner, constructor), declared, c.classes.items[owner].null_marked),
             }),
             .variadic = isVariadic(c.constructorParams(owner, constructor)),
+            .generated = constructor.modifiers.flags.generated,
             .access = if (c.classes.items[owner].special == .enumeration) .private else memberAccess(constructor.modifiers.flags, false),
         }, .{ .constructor = constructor });
     }
@@ -2013,7 +2026,7 @@ pub const Checker = struct {
     }
 
     fn canAccess(c: *const Checker, from: ClassId, owner: ClassId, access: tir.Access) bool {
-        if (access == .public or c.classes.items[from].library) return true;
+        if (access == .public or c.classes.items[from].library or c.classes.items[c.outermost(from)].trusted) return true;
         const same_package = std.mem.eql(u8, c.classes.items[from].package, c.classes.items[owner].package);
         return switch (access) {
             .public => true,
@@ -4960,6 +4973,7 @@ pub const MethodChecker = struct {
             .receiver = if (method.kind == .static) null else receiver,
             .arguments = passed,
             .type_arguments = try mc.runtimeTypes(span, chosen.type_args),
+            .at = invocation.name.span.start,
         } });
     }
 
@@ -5138,7 +5152,9 @@ pub const MethodChecker = struct {
         const per_type = try comptime_eval.dependsOnType(mc.c, chosen.method);
         if (per_type and mc.deferredToCaller(chosen.type_args)) return chosen;
         if (!per_type and !anyPrimitive(chosen.type_args)) return chosen;
-        const method_id = try mc.specializedMethod(span, chosen.method, chosen.type_args);
+        const owner = mc.c.classes.items[mc.c.methods.items[chosen.method].owner];
+        const known_args = if (per_type and comptime_eval.isJunit(owner.package)) try mc.erasedArgs(chosen.type_args) else chosen.type_args;
+        const method_id = try mc.specializedMethod(span, chosen.method, known_args);
         const type_args: []const Type = if (per_type) &.{} else try referenceArgs(mc.c.arena, chosen.type_args);
         var retyped = context;
         retyped.explicit = type_args;
@@ -5186,6 +5202,12 @@ pub const MethodChecker = struct {
         const specialized = try c.specializeMethod(method_id, pattern);
         if (specialized >= count) try c.call_sites.put(c.arena, specialized, try comptime_eval.callSite(mc, span));
         return specialized;
+    }
+
+    fn erasedArgs(mc: *MethodChecker, args: []const Type) Allocator.Error![]const Type {
+        const erased = try mc.c.arena.alloc(Type, args.len);
+        for (args, erased) |arg, *slot| slot.* = if (hasTypeVars(arg)) try mc.c.erasureWithWildcards(try mc.c.erasure(arg)) else arg;
+        return erased;
     }
 
     fn anyPerType(mc: *MethodChecker, candidates: []const tir.MethodId) Allocator.Error!bool {

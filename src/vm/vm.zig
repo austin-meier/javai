@@ -1,4 +1,5 @@
 const std = @import("std");
+const location = @import("../syntax/location.zig");
 const types = @import("../check/types.zig");
 const bytecode = @import("bytecode.zig");
 const format = @import("format.zig");
@@ -224,12 +225,7 @@ pub const Vm = struct {
         if (vm.program.main_takes_args) {
             const args = try vm.heap.allocateArray(vm.program.well_known.string_array_class, @intCast(arguments.len), 4);
             for (arguments, 0..) |argument, index| {
-                const units = std.unicode.wtf8ToWtf16LeAlloc(vm.gpa, argument) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.InvalidWtf8 => try vm.gpa.dupe(u16, &.{0xFFFD}),
-                };
-                defer vm.gpa.free(units);
-                const text = try vm.heap.newString(types.string_id, units);
+                const text = try vm.stringFromUtf8(argument);
                 std.mem.writeInt(u32, (vm.heap.arrayElements(args) + index * 4)[0..4], text, .little);
             }
             vm.registers.items[vm.frames.items[0].base] = args;
@@ -277,14 +273,32 @@ pub const Vm = struct {
     fn writeBacktrace(vm: *Vm, w: *std.Io.Writer, thrown: Ref) Error!void {
         const backtrace = vm.readU32(thrown, vm.program.well_known.throwable_backtrace_offset);
         if (backtrace == 0) return;
-        const length = vm.heap.arrayLength(backtrace);
-        for (0..length) |index| {
-            const function_id = std.mem.readInt(u32, vm.heap.arrayElements(backtrace)[index * 4 ..][0..4], .little);
-            const function = vm.program.functions[function_id];
-            const class = vm.classes.items[function.class];
-            const file = if (class.source_path) |path| std.fs.path.basename(path) else "Unknown Source";
-            try w.print("\tat {s}.{s}({s})\n", .{ class.name, function.name, file });
+        for (0..vm.heap.arrayLength(backtrace) / 2) |index| {
+            const frame = vm.traceFrame(backtrace, index);
+            const class = vm.classes.items[frame.function.class];
+            try w.print("\tat {s}.{s}({s}", .{ class.name, frame.function.name, if (class.source_path) |path| std.fs.path.basename(path) else "Unknown Source" });
+            if (frame.line) |line| try w.print(":{d}", .{line});
+            try w.writeAll(")\n");
         }
+    }
+
+    pub const TraceFrame = struct {
+        function: bytecode.Function,
+        line: ?u32,
+    };
+
+    pub fn traceFrame(vm: *const Vm, backtrace: Ref, index: usize) TraceFrame {
+        const elements = vm.heap.arrayElements(backtrace) + index * 8;
+        const function = vm.program.functions[std.mem.readInt(u32, elements[0..4], .little)];
+        const pc = std.mem.readInt(u32, elements[4..8], .little);
+        var offset: ?u32 = null;
+        for (function.marks) |mark| {
+            if (mark.pc > pc) break;
+            offset = mark.offset;
+        }
+        const text = vm.classes.items[function.class].source_text;
+        const line = if (offset) |at| if (at <= text.len) location.locate(text, at).line else null else null;
+        return .{ .function = function, .line = line };
     }
 
     fn callJava(vm: *Vm, function_id: u32, args: []const u64) Error!u64 {
@@ -383,6 +397,15 @@ pub const Vm = struct {
         return try vm.heap.newStringFromAscii(types.string_id, text);
     }
 
+    pub fn stringFromUtf8(vm: *Vm, text: []const u8) Allocator.Error!Ref {
+        const units = std.unicode.wtf8ToWtf16LeAlloc(vm.gpa, text) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidWtf8 => try vm.gpa.dupe(u16, &.{0xFFFD}),
+        };
+        defer vm.gpa.free(units);
+        return vm.heap.newString(types.string_id, units);
+    }
+
     pub fn stringOrNull(vm: *Vm, ref: Ref) Allocator.Error!Ref {
         if (ref == heap_module.null_ref) return vm.heap.newStringFromAscii(types.string_id, "null");
         return ref;
@@ -429,11 +452,12 @@ pub const Vm = struct {
         const offset = vm.program.well_known.throwable_backtrace_offset;
         if (vm.readU32(exception, offset) == 0) {
             const count: u32 = @intCast(vm.frames.items.len);
-            const backtrace = try vm.heap.allocateArray(vm.program.well_known.int_array_class, count, 4);
+            const backtrace = try vm.heap.allocateArray(vm.program.well_known.int_array_class, count * 2, 4);
             const elements = vm.heap.arrayElements(backtrace);
             for (0..count) |index| {
                 const frame = vm.frames.items[count - 1 - index];
-                std.mem.writeInt(u32, elements[index * 4 ..][0..4], frame.function, .little);
+                std.mem.writeInt(u32, elements[index * 8 ..][0..4], frame.function, .little);
+                std.mem.writeInt(u32, elements[index * 8 + 4 ..][0..4], frame.pc -| 1, .little);
             }
             vm.writeU32(exception, offset, backtrace);
         }

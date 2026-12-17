@@ -701,13 +701,34 @@ build file costs about 3 ms. Caching the description by content hash would get r
 
 A JUnit 5 subset, so ported tests run unmodified, leaning into the data-oriented parts.
 
+```
+$ javai test
+FAIL shop.OrderTest  12 tests, 1 failed
+
+shop.OrderTest addsALine
+    lines[1].quantity: expected 2, but was 3
+    tags["color"]: expected "red", but was "blue"
+    at test/shop/OrderTest.java:25
+
+12 tests, 1 failed, 3 ms
+```
+
+`javai test` runs everything in the test folder, `javai test receipt` runs whatever has that in its
+name, and `javai test test/shop/CartTest.java` runs one file, with or without a project around it.
+
 **Supported:**
 
-- `@Test`, `@BeforeEach`, `@AfterEach`, `@BeforeAll`, `@AfterAll`, `@Nested`, `@DisplayName`,
-  `@Disabled`, `@Tag`.
-- `@ParameterizedTest` with `@ValueSource`, `@CsvSource`, `@MethodSource`.
-- `Assertions`: `assertEquals`, `assertTrue`/`False`, `assertNull`, `assertThrows`, `assertAll`, and
-  friends.
+- `@Test`, `@RepeatedTest`, `@BeforeEach`, `@AfterEach`, `@BeforeAll`, `@AfterAll`, `@Nested`,
+  `@DisplayName`, `@Disabled`. Hooks and tests from an abstract base class work too.
+- `@ParameterizedTest` with `@ValueSource`, `@CsvSource`, `@MethodSource` (with `Arguments` or one
+  value at a time) and `@EnumSource`.
+- `Assertions`: `assertEquals`, `assertNotEquals`, `assertTrue`/`False`, `assertNull`/`NotNull`,
+  `assertSame`/`NotSame`, `assertArrayEquals`, `assertIterableEquals`, `assertInstanceOf`,
+  `assertThrows`, `assertThrowsExactly`, `assertDoesNotThrow`, `assertAll` and `fail`.
+
+**How it works:** javai reads the test files, then writes a small Java program that calls each test
+directly, in the same package so nothing has to be public. No reflection, no scanning at runtime.
+`assertEquals` uses comptime to know the real types on both sides, which is where the diffs come from.
 
 **The data-oriented parts:**
 
@@ -731,11 +752,9 @@ A JUnit 5 subset, so ported tests run unmodified, leaning into the data-oriented
   }
   ```
 
-- **Structural diffs.** `assertEquals` on records, lists, and maps prints a field-by-field diff of
-  what's different, not two giant `toString()` dumps.
-- **Discovery happens at comptime.** No classpath scanning. The test registry is generated while
-  checking, so `javai test` starts instantly.
-
+- **Structural diffs.** `assertEquals` on records, lists, sets, maps, arrays and sealed types only
+  prints what's different and where, not two giant `toString()` dumps. Long text gets compared line by
+  line.
 **Not supported:** the extension model (`@ExtendWith`), dynamic proxies, and therefore Mockito.
 Mocks become hand-written fakes. Comptime-generated fakes from an interface are a good later
 superpower.
@@ -887,8 +906,8 @@ whoever picks the work up next (or me, on another machine) knows where to start.
 | 9 | `T.create`, `T.permits`, and `javai.json.Json` with `encode` and `decode`, which closes milestone 4 | Done |
 | 10 | Programs with more than one file, program arguments, `javai check` | Done |
 | 11 | `build.java`: `javai.build.Project`, tasks with arguments, `javai new`, `run`, `check` and `do` inside a project | Done |
-| 12 | **`javai test`**: the JUnit subset, table tests, structural diffs | **Next** |
-| 13 | Dependencies: git first, then Maven Central sources, `javai.lock` | Closes milestone 5 |
+| 12 | `javai test`: the JUnit subset, table tests, structural diffs, plus line numbers in stack traces | Done |
+| 13 | **Dependencies**: git first, then Maven Central sources, `javai.lock`. The TODO table in [The build system](#the-build-system) has the pieces | **Next**, closes milestone 5 |
 
 **The JSON parser** is `tests/programs/JsonParser.java`. A sealed `JsonValue` made of records, with
 rendering, lookups and transforms each written as one pattern switch. The library
@@ -932,7 +951,8 @@ Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 | Primitive patterns (`case int i`, a Java preview) | Checker error outside of specialized code | When Java finalizes them |
 | An exception thrown inside an inlined `finally` can be caught by the same `try` | Wrong control flow in a rare case | Not scheduled |
 | `\uXXXX` escapes outside string and char literals | Lexer doesn't translate them | Not scheduled |
-| Stack traces have no line numbers | `at Foo.bar(Foo.java)` only | Not scheduled |
+| JUnit features that aren't there: `@Tag`, `@Timeout`, `@TestInstance`, `@NullSource`, `@CsvFileSource`, `Assumptions`, `assertTimeout`, the value-returning `assertDoesNotThrow` | `@Tag` and `@Timeout` are ignored, the rest are checker errors | When real tests ask |
+| Test output isn't captured | What a test prints shows up above its class's result | Not scheduled |
 | GC scans registers and statics conservatively | A dead object can survive if a stale value looks like a pointer to it | Not scheduled, harmless so far |
 | `super::method` references and qualified `Outer.super.method()` calls | Checker error | Not scheduled |
 | Member classes declared inside a local class | Checker error | Not scheduled |

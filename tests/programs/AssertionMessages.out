@@ -1,0 +1,71 @@
+passed
+--
+passed
+--
+passed
+--
+passed
+--
+math
+expected 3, but was 4
+--
+expected "a", but was 'a'
+--
+expected 1 (Integer), but was 1 (Long)
+--
+lines[1].quantity: expected 3, but was 4
+extra["k"]: expected 3, but was 4
+note: expected Optional[x], but was Optional.empty
+raw[1] shouldn't be there: 2
+--
+[1] is missing: expected 2
+--
+[1]: expected "b", but was "c"
+[2] shouldn't be there: "d"
+--
+missing "a"
+shouldn't have "b"
+--
+["a"]: expected 1, but was 2
+["b"] shouldn't be there: 3
+--
+r: expected 1, but was 2
+--
+[0]: expected Circle[r=1], but was Square[s=2]
+--
+line 2: expected "b", but was "x"
+line 4 shouldn't be there: "d"
+--
+expected null, but was "x"
+--
+passed
+--
+[1]: expected 2, but was 3
+--
+passed
+--
+expected 0.30000000000000004, but was 0.3
+--
+passed
+--
+[0]: expected 1, but was 2
+--
+expected "p", but was "q"
+--
+expected IllegalStateException to be thrown, but nothing was
+--
+expected IllegalStateException to be thrown, but it was java.lang.RuntimeException: no
+--
+For input string: "x"
+passed
+--
+both: 2 of these failed
+- expected 1, but was 2
+- java.lang.IllegalStateException: x
+--
+expected a String, but was 5 (Integer)
+--
+[1]: expected 2, but was 5
+--
+expected anything but 5
+--

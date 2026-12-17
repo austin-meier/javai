@@ -57,6 +57,7 @@ pub const Native = enum {
     @"java.lang.Double.doubleToRawLongBits(double)",
     @"java.lang.Double.parseDecimal(java.lang.String)",
     @"java.io.PrintStream.writeString(int,java.lang.String)",
+    @"javai.test.Runner.framesOf(java.lang.Throwable)",
     @"javai.build.Build.step(java.lang.String,java.lang.String[])",
     @"java.util.Arrays.copyOfArray(java.lang.Object[],int,int)",
 };
@@ -180,6 +181,7 @@ pub fn invoke(vm: *Vm, native: Native, args: []const u64) Error!u64 {
             try copyArray(vm, try vm.nonNull(args[0]), asI32(args[1]), try vm.nonNull(args[2]), asI32(args[3]), asI32(args[4]));
             return 0;
         },
+        .@"javai.test.Runner.framesOf(java.lang.Throwable)" => traceOf(vm, try vm.nonNull(args[0])),
         .@"javai.build.Build.step(java.lang.String,java.lang.String[])" => {
             try vm.forbidAtComptime("run build steps");
             return runStep(vm, try vm.nonNull(args[0]), try vm.nonNull(args[1]));
@@ -238,6 +240,24 @@ fn copyArray(vm: *Vm, source: Ref, from: i32, destination: Ref, to: i32, count: 
         }
         std.mem.writeInt(u32, target[offset..][0..4], value, .little);
     }
+}
+
+fn traceOf(vm: *Vm, thrown: Ref) Error!u64 {
+    const backtrace = vm.readU32(thrown, vm.program.well_known.throwable_backtrace_offset);
+    const arena = vm.class_arena.allocator();
+    var lines: std.ArrayList([]const u8) = .empty;
+    if (backtrace != 0) for (0..vm.heap.arrayLength(backtrace) / 2) |index| {
+        const frame = vm.traceFrame(backtrace, index);
+        const path = vm.classes.items[frame.function.class].source_path orelse continue;
+        const line = frame.line orelse continue;
+        if (!std.mem.startsWith(u8, path, "javai:")) try lines.append(arena, try std.fmt.allocPrint(arena, "{s}:{d}", .{ path, line }));
+    };
+    const array = try vm.heap.allocateArray(vm.program.well_known.string_array_class, @intCast(lines.items.len), 4);
+    for (lines.items, 0..) |line, index| {
+        const text = try vm.stringFromUtf8(line);
+        std.mem.writeInt(u32, (vm.heap.arrayElements(array) + index * 4)[0..4], text, .little);
+    }
+    return array;
 }
 
 fn runStep(vm: *Vm, name: Ref, list: Ref) Error!u64 {

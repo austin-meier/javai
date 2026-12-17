@@ -15,6 +15,10 @@ public final class Build {
         if (step("check", new String[0]) != 0) throw new BuildFailed("check failed");
     }
 
+    public void test() {
+        if (step("test", new String[0]) != 0) throw new BuildFailed("tests failed");
+    }
+
     public void run(String... arguments) {
         int code = step("run", arguments);
         if (code != 0) throw new BuildFailed("the program ended with exit code " + code);

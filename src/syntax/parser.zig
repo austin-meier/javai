@@ -1085,6 +1085,12 @@ const Parser = struct {
     fn parseArrowCaseBody(p: *Parser) Error!ast.Stmt {
         if (p.peek(0) == .l_brace or p.peek(0) == .keyword_throw) return p.parseStatement();
         const start = p.index;
+        if (p.isIdentifier(0, "comptime") and p.peek(1) == .keyword_switch) {
+            const inner = try p.parseComptimeStatement();
+            if (p.accept(.semicolon) == null) return .{ .span = p.spanFrom(start), .kind = .{ .@"comptime" = try p.create(inner) } };
+            const value = try p.makeExpr(start, .{ .@"switch" = inner.kind.@"switch" });
+            return .{ .span = p.spanFrom(start), .kind = .{ .expr = try p.makeExpr(start, .{ .@"comptime" = value }) } };
+        }
         return .{ .span = p.spanFrom(start), .kind = try p.parseExpressionStatement() };
     }
 

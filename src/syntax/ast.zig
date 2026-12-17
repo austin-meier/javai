@@ -53,6 +53,7 @@ pub const Modifiers = struct {
         sealed: bool = false,
         non_sealed: bool = false,
         @"comptime": bool = false,
+        generated: bool = false,
     };
 
     pub fn isEmpty(modifiers: Modifiers) bool {

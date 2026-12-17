@@ -193,6 +193,7 @@ const Lowering = struct {
             .name = class.binary_name,
             .simple_name = class.name,
             .source_path = class.source_path,
+            .source_text = class.source_text,
             .static_init = class.static_init,
             .kind = if (class.kind == .interface) .interface else .class,
             .superclass = class.superclass,
@@ -457,6 +458,7 @@ const Lowering = struct {
             .native = null,
             .abstract = false,
             .instance = method.kind != .static,
+            .marks = if (method.generated) &.{} else builder.marks.items,
         };
     }
 };
@@ -524,6 +526,8 @@ const Builder = struct {
     constants: std.ArrayList(u64) = .empty,
     handlers: std.ArrayList(bytecode.Handler) = .empty,
     finally_stack: std.ArrayList([]const tir.Stmt) = .empty,
+    marks: std.ArrayList(bytecode.Mark) = .empty,
+    at: u32 = 0,
     next_reg: Reg,
     max_reg: Reg,
 
@@ -532,6 +536,9 @@ const Builder = struct {
     }
 
     fn emit(b: *Builder, instr: Instr) Allocator.Error!void {
+        if (b.at != 0 and (b.marks.items.len == 0 or b.marks.items[b.marks.items.len - 1].offset != b.at)) {
+            try b.marks.append(b.arena(), .{ .pc = b.pc(), .offset = b.at });
+        }
         try b.code.append(b.arena(), instr);
     }
 
@@ -651,7 +658,13 @@ const Builder = struct {
                     try b.emit(.{ .op = .ret_void });
                 }
             },
-            .throw => |value| try b.emit(.{ .op = .throw, .a = try b.lowerExpr(value, null) }),
+            .throw => |value| {
+                const thrown = try b.lowerExpr(value, null);
+                const parent = b.at;
+                defer b.at = parent;
+                b.at = positionOf(value) orelse parent;
+                try b.emit(.{ .op = .throw, .a = thrown });
+            },
             .@"try" => |try_statement| try b.lowerTry(try_statement),
             .@"switch" => |switch_statement| try b.lowerSwitch(&switch_statement),
         }
@@ -852,6 +865,9 @@ const Builder = struct {
     }
 
     fn lowerExpr(b: *Builder, value: *const tir.Expr, want: ?Reg) Allocator.Error!Reg {
+        const parent = b.at;
+        defer b.at = parent;
+        b.at = positionOf(value) orelse parent;
         switch (value.kind) {
             .constant => |constant| return b.lowerConstant(constant, b.into(want)),
             .local => |id| return b.moveTo(@intCast(id), want),
@@ -1408,6 +1424,11 @@ const Builder = struct {
         return dest;
     }
 };
+
+fn positionOf(value: *const tir.Expr) ?u32 {
+    if (value.kind == .call) if (value.kind.call.at) |at| return at;
+    return if (value.span.end > 0) value.span.start else null;
+}
 
 fn arrayLoadOp(kind: ElementKind) Op {
     return switch (kind) {
