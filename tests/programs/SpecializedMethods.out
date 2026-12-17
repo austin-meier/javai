@@ -1,0 +1,9 @@
+null 4
+got 5 nothing 8 2
+true null false 3
+bigintotherstr
+true 10
+{a={b=5}}
+true false false true
+true false false 994 994
+java.util.ArrayList<int> ArrayList<int> java.util.ArrayList

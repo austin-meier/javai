@@ -22,9 +22,9 @@ public interface List<E> extends Collection<E> {
     }
 
     default void sort(Comparator<? super E> c) {
-        Object[] elements = toArray();
-        Arrays.<E>sortObjects(elements, c);
-        for (int i = 0; i < elements.length; i++) set(i, (E) elements[i]);
+        E[] elements = ImmutableCollections.<E>elementsOf(this);
+        Arrays.<E>sortRange(elements, 0, elements.length, c);
+        for (int i = 0; i < elements.length; i++) set(i, elements[i]);
     }
 
     default E getFirst() {

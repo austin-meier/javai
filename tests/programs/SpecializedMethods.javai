@@ -1,0 +1,30 @@
+import java.util.*;
+import org.jspecify.annotations.Nullable;
+public class SpecializedMethods {
+    static <T> @Nullable T firstOrSpecializedMethodsl(List<T> list) { return list.isEmpty() ? null : list.get(0); }
+    static <T> String show(@Nullable T x) { return x == null ? "nothing" : "got " + x; }
+    static <T> T or(@Nullable T x, T y) { return x != null ? x : y; }
+    static class Cell<T> { @Nullable T v; void set(T t) { v = t; } @Nullable T peek() { return v; } boolean empty() { return v == null; } }
+    static <T> String sort(T v) { return switch (v) { case Integer i when i > 3 -> "big"; case Integer i -> "int"; case String s -> "str"; default -> "other"; }; }
+    public static void main(String[] args) {
+        List<int> none = new ArrayList<>();
+        Integer a = firstOrSpecializedMethodsl(none);
+        System.out.println(a + " " + firstOrSpecializedMethodsl(List.<int>of(4)));
+        System.out.println(SpecializedMethods.<int>show(5) + " " + SpecializedMethods.<int>show(null) + " " + SpecializedMethods.<int>or(null, 8) + " " + SpecializedMethods.<int>or(2, 8));
+        Cell<int> c = new Cell<int>();
+        System.out.print(c.empty() + " " + c.peek() + " ");
+        c.set(3);
+        System.out.println(c.empty() + " " + c.peek());
+        System.out.println(SpecializedMethods.<int>sort(4) + SpecializedMethods.<int>sort(1) + SpecializedMethods.<double>sort(1.0) + sort("x"));
+        Optional<int> o = Optional.<int>of(5);
+        System.out.println(o.<int>map(x -> null).isEmpty() + " " + o.<int>flatMap(x -> Optional.<int>of(x * 2)).get());
+        Map<String, Map<String, int>> deep = new Nested().build();
+        System.out.println(deep);
+        Object ints = new ArrayList<int>(List.<int>of(1, 2));
+        Object boxes = new ArrayList<Integer>(List.of(1, 2));
+        System.out.println((ints instanceof List<int>) + " " + (ints instanceof List<?>) + " " + (ints instanceof List<Integer>) + " " + (boxes instanceof List<?>));
+        System.out.println(ints.equals(List.<int>of(1, 2)) + " " + ints.equals(boxes) + " " + boxes.equals(ints) + " " + ints.hashCode() + " " + boxes.hashCode());
+        System.out.println(ints.getClass().getName() + " " + ints.getClass().getSimpleName() + " " + boxes.getClass().getName());
+    }
+    static class Nested { Map<String, Map<String, int>> build() { Map<String, Map<String, int>> m = new LinkedHashMap<>(); m.computeIfAbsent("a", k -> new LinkedHashMap<>()).merge("b", 1, Integer::sum); m.get("a").merge("b", 4, Integer::sum); return m; } }
+}

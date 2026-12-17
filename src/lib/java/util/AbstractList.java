@@ -58,7 +58,7 @@ public abstract class AbstractList<E> extends AbstractCollection<E> implements L
         if (!(o instanceof List<?>)) return false;
         List<?> other = (List<?>) o;
         Iterator<E> mine = iterator();
-        Iterator<?> theirs = other.iterator();
+        var theirs = other.iterator();
         while (mine.hasNext() && theirs.hasNext()) {
             if (!Objects.equals(mine.next(), theirs.next())) return false;
         }
@@ -67,7 +67,7 @@ public abstract class AbstractList<E> extends AbstractCollection<E> implements L
 
     public int hashCode() {
         int hash = 1;
-        for (E element : this) hash = 31 * hash + Objects.hashCode(element);
+        for (E element : this) hash = 31 * hash + (element == null ? 0 : element.hashCode());
         return hash;
     }
 

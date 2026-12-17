@@ -73,6 +73,7 @@ pub const classes = index(&.{
     "java.util.MissingFormatArgumentException",
     "java.util.NoSuchElementException",
     "java.util.Objects",
+    "java.util.Optional",
     "java.util.Set",
     "java.util.UnknownFormatConversionException",
     "java.util.function.BiConsumer",

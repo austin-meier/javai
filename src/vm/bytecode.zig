@@ -244,6 +244,7 @@ pub const Class = struct {
     element: ?ElementKind,
     element_class: ?u32,
     base: ?u32 = null,
+    origin: ?u32 = null,
     param_count: u32 = 0,
     args: []const u32 = &.{},
     bindings: []const Binding = &.{},

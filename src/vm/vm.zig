@@ -24,6 +24,21 @@ const Frame = struct {
 const quantum = 10_000;
 const max_frames = 12_000;
 
+const cache_size = 256;
+const cached_args = 2;
+
+const Instantiated = struct {
+    base: u32 = std.math.maxInt(u32),
+    args: [cached_args]u32 = @splat(0),
+    class: u32 = 0,
+};
+
+const Tested = struct {
+    from: u32 = std.math.maxInt(u32),
+    to: u32 = 0,
+    result: bool = false,
+};
+
 pub const Vm = struct {
     gpa: Allocator,
     io: std.Io,
@@ -44,6 +59,8 @@ pub const Vm = struct {
     thrown: Ref = 0,
     budget: u32 = quantum,
     next_hash: u32 = 0x2545F491,
+    instantiated: [cache_size]Instantiated = @splat(.{}),
+    tested: [cache_size]Tested = @splat(.{}),
 
     pub fn init(gpa: Allocator, io: std.Io, program: *const bytecode.Program, out: *std.Io.Writer, err: *std.Io.Writer) Allocator.Error!Vm {
         var heap = try Heap.init(gpa, 1 << 16);
@@ -119,6 +136,17 @@ pub const Vm = struct {
     }
 
     pub fn instantiate(vm: *Vm, base: u32, args: []const u32) Allocator.Error!u32 {
+        if (args.len > cached_args) return vm.instantiateUncached(base, args);
+        var wanted: Instantiated = .{ .base = base, .args = @splat(0), .class = 0 };
+        @memcpy(wanted.args[0..args.len], args);
+        const slot = &vm.instantiated[(base *% 31 +% wanted.args[0] *% 17 +% wanted.args[1]) % cache_size];
+        if (slot.base == base and std.mem.eql(u32, &slot.args, &wanted.args)) return slot.class;
+        wanted.class = try vm.instantiateUncached(base, args);
+        slot.* = wanted;
+        return wanted.class;
+    }
+
+    fn instantiateUncached(vm: *Vm, base: u32, args: []const u32) Allocator.Error!u32 {
         var buffer: [17]u32 = undefined;
         buffer[0] = base;
         @memcpy(buffer[1..][0..args.len], args);
@@ -229,13 +257,12 @@ pub const Vm = struct {
 
     fn initClass(vm: *Vm, class: u32) Error!void {
         if (vm.class_states[class] != .uninitialized) return;
+        if (vm.classes.items[class].static_init) |static_init| {
+            vm.class_states[class] = .initializing;
+            try vm.pushFrame(static_init, null, class);
+        } else vm.class_states[class] = .initialized;
         if (vm.classes.items[class].superclass) |super| try vm.initClass(super);
-        const static_init = vm.classes.items[class].static_init orelse {
-            vm.class_states[class] = .initialized;
-            return;
-        };
-        vm.class_states[class] = .initializing;
-        try vm.pushFrame(static_init, null, class);
+        if (vm.classes.items[class].origin) |origin| try vm.initClass(origin);
     }
 
     fn tick(vm: *Vm) void {
@@ -316,8 +343,16 @@ pub const Vm = struct {
         return error.JavaThrow;
     }
 
-    pub fn isInstance(vm: *const Vm, from: u32, to: u32) bool {
+    pub fn isInstance(vm: *Vm, from: u32, to: u32) bool {
         if (from == to or to == types.object_id) return true;
+        const slot = &vm.tested[(from *% 31 +% to) % cache_size];
+        if (slot.from == from and slot.to == to) return slot.result;
+        const result = vm.isInstanceUncached(from, to);
+        slot.* = .{ .from = from, .to = to, .result = result };
+        return result;
+    }
+
+    fn isInstanceUncached(vm: *Vm, from: u32, to: u32) bool {
         const classes = vm.classes.items;
         const source = classes[from];
         const target = classes[to];

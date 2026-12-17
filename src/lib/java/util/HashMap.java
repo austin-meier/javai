@@ -11,29 +11,55 @@ public class HashMap<K, V> extends AbstractMap<K, V> {
     static final int TREEIFY_THRESHOLD = 8;
     static final int MIN_TREEIFY_CAPACITY = 64;
 
-    static class Node {
+    static class Node<K, V> implements Map.Entry<K, V> {
         final int hash;
-        final Object key;
-        Object value;
-        Node next;
+        final K key;
+        V value;
+        Node<K, V> next;
 
-        Node(int hash, Object key, Object value, Node next) {
+        Node(int hash, K key, V value, Node<K, V> next) {
             this.hash = hash;
             this.key = key;
             this.value = value;
             this.next = next;
         }
+
+        public final K getKey() {
+            return key;
+        }
+
+        public final V getValue() {
+            return value;
+        }
+
+        public final V setValue(V newValue) {
+            V oldValue = value;
+            value = newValue;
+            return oldValue;
+        }
+
+        public final boolean equals(Object o) {
+            return o instanceof Map.Entry<?, ?> other && Objects.equals(key, other.getKey()) && Objects.equals(value, other.getValue());
+        }
+
+        public final int hashCode() {
+            return (key == null ? 0 : key.hashCode()) ^ (value == null ? 0 : value.hashCode());
+        }
+
+        public final String toString() {
+            return key + "=" + value;
+        }
     }
 
-    abstract static class Cursor {
+    abstract static class Cursor<K, V> {
         abstract boolean hasNext();
 
-        abstract Node next();
+        abstract Node<K, V> next();
 
         abstract void remove();
     }
 
-    Node[] table;
+    Node<K, V>[] table;
     int size;
     int modCount;
     int threshold;
@@ -74,6 +100,12 @@ public class HashMap<K, V> extends AbstractMap<K, V> {
         return h ^ (h >>> 16);
     }
 
+    final int hashOf(K key) {
+        if (key == null) return 0;
+        int h = key.hashCode();
+        return h ^ (h >>> 16);
+    }
+
     static int tableSizeFor(int cap) {
         int n = -1 >>> Integer.numberOfLeadingZeros(cap - 1);
         return n < 0 ? 1 : n >= MAXIMUM_CAPACITY ? MAXIMUM_CAPACITY : n + 1;
@@ -89,7 +121,7 @@ public class HashMap<K, V> extends AbstractMap<K, V> {
         } else {
             while (s > threshold && table.length < MAXIMUM_CAPACITY) resize();
         }
-        for (K key : m.keySet()) putVal(hash(key), key, m.get(key), false, evict);
+        for (K key : m.keySet()) putVal(hashOf(key), key, m.get(key), false, evict);
     }
 
     public int size() {
@@ -101,20 +133,20 @@ public class HashMap<K, V> extends AbstractMap<K, V> {
     }
 
     public @Nullable V get(Object key) {
-        Node e = getNode(key);
-        return e == null ? null : (V) e.value;
+        Node<K, V> e = getNode(key);
+        return e == null ? null : e.value;
     }
 
     public V getOrDefault(Object key, V defaultValue) {
-        Node e = getNode(key);
-        return e == null ? defaultValue : (V) e.value;
+        Node<K, V> e = getNode(key);
+        return e == null ? defaultValue : e.value;
     }
 
-    final Node getNode(Object key) {
-        Node[] tab = table;
+    final Node<K, V> getNode(Object key) {
+        Node<K, V>[] tab = table;
         if (tab == null || tab.length == 0) return null;
         int hash = hash(key);
-        for (Node e = tab[(tab.length - 1) & hash]; e != null; e = e.next) {
+        for (Node<K, V> e = tab[(tab.length - 1) & hash]; e != null; e = e.next) {
             if (e.hash == hash && (e.key == key || (key != null && key.equals(e.key)))) return e;
         }
         return null;
@@ -125,28 +157,28 @@ public class HashMap<K, V> extends AbstractMap<K, V> {
     }
 
     public @Nullable V put(K key, V value) {
-        return putVal(hash(key), key, value, false, true);
+        return putVal(hashOf(key), key, value, false, true);
     }
 
     public @Nullable V putIfAbsent(K key, V value) {
-        return putVal(hash(key), key, value, true, true);
+        return putVal(hashOf(key), key, value, true, true);
     }
 
-    final V putVal(int hash, Object key, Object value, boolean onlyIfAbsent, boolean evict) {
-        Node[] tab = table;
+    final @Nullable V putVal(int hash, K key, V value, boolean onlyIfAbsent, boolean evict) {
+        Node<K, V>[] tab = table;
         if (tab == null || tab.length == 0) tab = resize();
         int n = tab.length;
         int i = (n - 1) & hash;
-        Node p = tab[i];
+        Node<K, V> p = tab[i];
         if (p == null) {
             tab[i] = newNode(hash, key, value, null);
         } else {
-            Node existing = null;
+            Node<K, V> existing = null;
             if (p.hash == hash && (p.key == key || (key != null && key.equals(p.key)))) {
                 existing = p;
             } else {
                 for (int binCount = 0; ; ++binCount) {
-                    Node e = p.next;
+                    Node<K, V> e = p.next;
                     if (e == null) {
                         p.next = newNode(hash, key, value, null);
                         if (binCount >= TREEIFY_THRESHOLD - 1) treeifyBin(tab);
@@ -160,7 +192,7 @@ public class HashMap<K, V> extends AbstractMap<K, V> {
                 }
             }
             if (existing != null) {
-                V oldValue = (V) existing.value;
+                V oldValue = existing.value;
                 if (!onlyIfAbsent || oldValue == null) existing.value = value;
                 afterNodeAccess(existing);
                 return oldValue;
@@ -172,26 +204,26 @@ public class HashMap<K, V> extends AbstractMap<K, V> {
         return null;
     }
 
-    private Node[] tableForInsert() {
+    private Node<K, V>[] tableForInsert() {
         if (size > threshold || table == null || table.length == 0) resize();
         return table;
     }
 
-    private Node findInBin(Node first, int hash, Object key) {
-        for (Node e = first; e != null; e = e.next) {
+    private Node<K, V> findInBin(Node<K, V> first, int hash, K key) {
+        for (Node<K, V> e = first; e != null; e = e.next) {
             if (e.hash == hash && (e.key == key || (key != null && key.equals(e.key)))) return e;
         }
         return null;
     }
 
-    private int binLength(Node first) {
+    private int binLength(Node<K, V> first) {
         int count = 0;
-        for (Node e = first; e != null; e = e.next) count++;
+        for (Node<K, V> e = first; e != null; e = e.next) count++;
         return count;
     }
 
-    private void insertAtHead(Node[] tab, int index, int hash, Object key, Object value) {
-        Node first = tab[index];
+    private void insertAtHead(Node<K, V>[] tab, int index, int hash, K key, V value) {
+        Node<K, V> first = tab[index];
         int binCount = binLength(first);
         tab[index] = newNode(hash, key, value, first);
         if (binCount >= TREEIFY_THRESHOLD - 1) treeifyBin(tab);
@@ -199,13 +231,13 @@ public class HashMap<K, V> extends AbstractMap<K, V> {
 
     public V computeIfAbsent(K key, Function<? super K, ? extends V> mappingFunction) {
         if (mappingFunction == null) throw new NullPointerException();
-        int hash = hash(key);
-        Node[] tab = tableForInsert();
+        int hash = hashOf(key);
+        Node<K, V>[] tab = tableForInsert();
         int index = (tab.length - 1) & hash;
-        Node old = findInBin(tab[index], hash, key);
+        Node<K, V> old = findInBin(tab[index], hash, key);
         if (old != null && old.value != null) {
             afterNodeAccess(old);
-            return (V) old.value;
+            return old.value;
         }
         int mc = modCount;
         V v = mappingFunction.apply(key);
@@ -223,15 +255,15 @@ public class HashMap<K, V> extends AbstractMap<K, V> {
         return v;
     }
 
-    public @Nullable V compute(K key, BiFunction<? super K, ? super V, ? extends V> remappingFunction) {
+    public @Nullable V compute(K key, BiFunction<? super K, ? super @Nullable V, ? extends @Nullable V> remappingFunction) {
         if (remappingFunction == null) throw new NullPointerException();
-        int hash = hash(key);
-        Node[] tab = tableForInsert();
+        int hash = hashOf(key);
+        Node<K, V>[] tab = tableForInsert();
         int index = (tab.length - 1) & hash;
-        Node old = findInBin(tab[index], hash, key);
-        V oldValue = old == null ? null : (V) old.value;
+        Node<K, V> old = findInBin(tab[index], hash, key);
+        @Nullable V oldValue = old == null ? null : old.value;
         int mc = modCount;
-        V v = remappingFunction.apply(key, oldValue);
+        @Nullable V v = remappingFunction.apply(key, oldValue);
         if (mc != modCount) throw new ConcurrentModificationException();
         if (old != null) {
             if (v != null) {
@@ -249,12 +281,12 @@ public class HashMap<K, V> extends AbstractMap<K, V> {
         return v;
     }
 
-    public @Nullable V merge(K key, V value, BiFunction<? super V, ? super V, ? extends V> remappingFunction) {
+    public @Nullable V merge(K key, V value, BiFunction<? super V, ? super V, ? extends @Nullable V> remappingFunction) {
         if (value == null || remappingFunction == null) throw new NullPointerException();
-        int hash = hash(key);
-        Node[] tab = tableForInsert();
+        int hash = hashOf(key);
+        Node<K, V>[] tab = tableForInsert();
         int index = (tab.length - 1) & hash;
-        Node old = findInBin(tab[index], hash, key);
+        Node<K, V> old = findInBin(tab[index], hash, key);
         if (old == null) {
             insertAtHead(tab, index, hash, key, value);
             ++modCount;
@@ -262,10 +294,10 @@ public class HashMap<K, V> extends AbstractMap<K, V> {
             afterNodeInsertion(true);
             return value;
         }
-        V v;
+        @Nullable V v;
         if (old.value != null) {
             int mc = modCount;
-            v = remappingFunction.apply((V) old.value, value);
+            v = remappingFunction.apply(old.value, value);
             if (mc != modCount) throw new ConcurrentModificationException();
         } else {
             v = value;
@@ -279,12 +311,12 @@ public class HashMap<K, V> extends AbstractMap<K, V> {
         return v;
     }
 
-    final void treeifyBin(Node[] tab) {
+    final void treeifyBin(Node<K, V>[] tab) {
         if (tab.length < MIN_TREEIFY_CAPACITY) resize();
     }
 
-    final Node[] resize() {
-        Node[] oldTab = table;
+    final Node<K, V>[] resize() {
+        Node<K, V>[] oldTab = table;
         int oldCap = oldTab == null ? 0 : oldTab.length;
         int oldThr = threshold;
         int newCap;
@@ -307,23 +339,23 @@ public class HashMap<K, V> extends AbstractMap<K, V> {
             newThr = newCap < MAXIMUM_CAPACITY && ft < (float) MAXIMUM_CAPACITY ? (int) ft : Integer.MAX_VALUE;
         }
         threshold = newThr;
-        Node[] newTab = new Node[newCap];
+        Node<K, V>[] newTab = new Node<K, V>[newCap];
         table = newTab;
         if (oldTab == null) return newTab;
         for (int j = 0; j < oldCap; ++j) {
-            Node e = oldTab[j];
+            Node<K, V> e = oldTab[j];
             if (e == null) continue;
             oldTab[j] = null;
             if (e.next == null) {
                 newTab[e.hash & (newCap - 1)] = e;
                 continue;
             }
-            Node loHead = null;
-            Node loTail = null;
-            Node hiHead = null;
-            Node hiTail = null;
+            Node<K, V> loHead = null;
+            Node<K, V> loTail = null;
+            Node<K, V> hiHead = null;
+            Node<K, V> hiTail = null;
             while (e != null) {
-                Node next = e.next;
+                Node<K, V> next = e.next;
                 if ((e.hash & oldCap) == 0) {
                     if (loTail == null) loHead = e;
                     else loTail.next = e;
@@ -352,16 +384,16 @@ public class HashMap<K, V> extends AbstractMap<K, V> {
     }
 
     public @Nullable V remove(Object key) {
-        Node e = removeNode(hash(key), key);
-        return e == null ? null : (V) e.value;
+        Node<K, V> e = removeNode(hash(key), key);
+        return e == null ? null : e.value;
     }
 
-    final Node removeNode(int hash, Object key) {
-        Node[] tab = table;
+    final Node<K, V> removeNode(int hash, Object key) {
+        Node<K, V>[] tab = table;
         if (tab == null || tab.length == 0) return null;
         int index = (tab.length - 1) & hash;
-        Node previous = null;
-        for (Node e = tab[index]; e != null; e = e.next) {
+        Node<K, V> previous = null;
+        for (Node<K, V> e = tab[index]; e != null; e = e.next) {
             if (e.hash == hash && (e.key == key || (key != null && key.equals(e.key)))) {
                 if (previous == null) tab[index] = e.next;
                 else previous.next = e.next;
@@ -384,25 +416,25 @@ public class HashMap<K, V> extends AbstractMap<K, V> {
     }
 
     public boolean containsValue(Object value) {
-        Cursor cursor = cursor();
+        Cursor<K, V> cursor = cursor();
         while (cursor.hasNext()) {
             if (Objects.equals(value, cursor.next().value)) return true;
         }
         return false;
     }
 
-    Node newNode(int hash, Object key, Object value, Node next) {
-        return new Node(hash, key, value, next);
+    Node<K, V> newNode(int hash, K key, V value, Node<K, V> next) {
+        return new Node<K, V>(hash, key, value, next);
     }
 
-    void afterNodeAccess(Node p) {}
+    void afterNodeAccess(Node<K, V> p) {}
 
     void afterNodeInsertion(boolean evict) {}
 
-    void afterNodeRemoval(Node p) {}
+    void afterNodeRemoval(Node<K, V> p) {}
 
-    Cursor cursor() {
-        return new TableCursor(this);
+    Cursor<K, V> cursor() {
+        return new TableCursor<K, V>(this);
     }
 
     public Set<K> keySet() {
@@ -417,21 +449,21 @@ public class HashMap<K, V> extends AbstractMap<K, V> {
         return new EntrySet();
     }
 
-    static final class TableCursor extends Cursor {
-        private final HashMap<?, ?> map;
-        private Node next;
-        private Node current;
+    static final class TableCursor<K, V> extends Cursor<K, V> {
+        private final HashMap<K, V> map;
+        private Node<K, V> next;
+        private Node<K, V> current;
         private int expectedModCount;
         private int index;
 
-        TableCursor(HashMap<?, ?> map) {
+        TableCursor(HashMap<K, V> map) {
             this.map = map;
             expectedModCount = map.modCount;
             if (map.table != null && map.size > 0) advance();
         }
 
         private void advance() {
-            Node[] t = map.table;
+            Node<K, V>[] t = map.table;
             next = null;
             while (index < t.length && next == null) next = t[index++];
         }
@@ -440,8 +472,8 @@ public class HashMap<K, V> extends AbstractMap<K, V> {
             return next != null;
         }
 
-        Node next() {
-            Node e = next;
+        Node<K, V> next() {
+            Node<K, V> e = next;
             if (map.modCount != expectedModCount) throw new ConcurrentModificationException();
             if (e == null) throw new NoSuchElementException();
             current = e;
@@ -451,7 +483,7 @@ public class HashMap<K, V> extends AbstractMap<K, V> {
         }
 
         void remove() {
-            Node p = current;
+            Node<K, V> p = current;
             if (p == null) throw new IllegalStateException();
             if (map.modCount != expectedModCount) throw new ConcurrentModificationException();
             current = null;
@@ -516,7 +548,7 @@ public class HashMap<K, V> extends AbstractMap<K, V> {
         public boolean contains(Object o) {
             if (!(o instanceof Map.Entry<?, ?>)) return false;
             Map.Entry<?, ?> entry = (Map.Entry<?, ?>) o;
-            Node candidate = getNode(entry.getKey());
+            Node<K, V> candidate = getNode(entry.getKey());
             return candidate != null && Objects.equals(candidate.value, entry.getValue());
         }
 
@@ -528,9 +560,9 @@ public class HashMap<K, V> extends AbstractMap<K, V> {
     }
 
     final class KeyIterator implements Iterator<K> {
-        private final Cursor cursor;
+        private final Cursor<K, V> cursor;
 
-        KeyIterator(Cursor cursor) {
+        KeyIterator(Cursor<K, V> cursor) {
             this.cursor = cursor;
         }
 
@@ -539,7 +571,7 @@ public class HashMap<K, V> extends AbstractMap<K, V> {
         }
 
         public K next() {
-            return (K) cursor.next().key;
+            return cursor.next().key;
         }
 
         public void remove() {
@@ -548,9 +580,9 @@ public class HashMap<K, V> extends AbstractMap<K, V> {
     }
 
     final class ValueIterator implements Iterator<V> {
-        private final Cursor cursor;
+        private final Cursor<K, V> cursor;
 
-        ValueIterator(Cursor cursor) {
+        ValueIterator(Cursor<K, V> cursor) {
             this.cursor = cursor;
         }
 
@@ -559,7 +591,7 @@ public class HashMap<K, V> extends AbstractMap<K, V> {
         }
 
         public V next() {
-            return (V) cursor.next().value;
+            return cursor.next().value;
         }
 
         public void remove() {
@@ -568,9 +600,9 @@ public class HashMap<K, V> extends AbstractMap<K, V> {
     }
 
     final class EntryIterator implements Iterator<Map.Entry<K, V>> {
-        private final Cursor cursor;
+        private final Cursor<K, V> cursor;
 
-        EntryIterator(Cursor cursor) {
+        EntryIterator(Cursor<K, V> cursor) {
             this.cursor = cursor;
         }
 
@@ -579,45 +611,11 @@ public class HashMap<K, V> extends AbstractMap<K, V> {
         }
 
         public Map.Entry<K, V> next() {
-            return new NodeEntry(cursor.next());
+            return cursor.next();
         }
 
         public void remove() {
             cursor.remove();
-        }
-    }
-
-    final class NodeEntry implements Map.Entry<K, V> {
-        private final Node node;
-
-        NodeEntry(Node node) {
-            this.node = node;
-        }
-
-        public K getKey() {
-            return (K) node.key;
-        }
-
-        public V getValue() {
-            return (V) node.value;
-        }
-
-        public V setValue(V value) {
-            V old = (V) node.value;
-            node.value = value;
-            return old;
-        }
-
-        public boolean equals(Object o) {
-            return entryEquals(node.key, node.value, o);
-        }
-
-        public int hashCode() {
-            return entryHash(node.key, node.value);
-        }
-
-        public String toString() {
-            return node.key + "=" + node.value;
         }
     }
 }

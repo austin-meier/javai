@@ -34,6 +34,8 @@ pub const Native = enum {
     @"java.lang.Class.getName()",
     @"java.lang.Class.getSimpleName()",
     @"java.lang.Class.isInterface()",
+    @"java.lang.System.arraycopy(java.lang.Object,int,java.lang.Object,int,int)",
+    @"java.lang.JavaiRuntime.clear(java.lang.Object,int,int)",
     @"java.lang.System.nanoTime()",
     @"java.lang.System.currentTimeMillis()",
     @"java.lang.Math.max(double,double)",
@@ -130,7 +132,7 @@ pub fn invoke(vm: *Vm, native: Native, args: []const u64) Error!u64 {
         .@"java.lang.String.valueOf(float)" => try floating(vm, asF32(args[0])),
         .@"java.lang.String.valueOf(double)" => try floating(vm, asF64(args[0])),
         .@"java.lang.Class.getName()" => try vm.stringFromAscii(classOfMirror(vm, args).name),
-        .@"java.lang.Class.getSimpleName()" => try vm.stringFromAscii(classOfMirror(vm, args).simple_name),
+        .@"java.lang.Class.getSimpleName()" => try vm.stringFromAscii(try simpleName(vm, classOfMirror(vm, args))),
         .@"java.lang.Class.isInterface()" => @intFromBool(classOfMirror(vm, args).kind == .interface),
         .@"java.lang.System.nanoTime()" => fromI64(@truncate(std.Io.Clock.now(.awake, vm.io).nanoseconds)),
         .@"java.lang.System.currentTimeMillis()" => fromI64(@truncate(@divFloor(std.Io.Clock.now(.real, vm.io).nanoseconds, std.time.ns_per_ms))),
@@ -167,11 +169,69 @@ pub fn invoke(vm: *Vm, native: Native, args: []const u64) Error!u64 {
             @memcpy(vm.heap.arrayElements(copy)[0 .. @as(usize, available) * 4], source[0 .. @as(usize, available) * 4]);
             return copy;
         },
+        .@"java.lang.System.arraycopy(java.lang.Object,int,java.lang.Object,int,int)" => {
+            try copyArray(vm, try vm.nonNull(args[0]), asI32(args[1]), try vm.nonNull(args[2]), asI32(args[3]), asI32(args[4]));
+            return 0;
+        },
+        .@"java.lang.JavaiRuntime.clear(java.lang.Object,int,int)" => {
+            const array: Ref = @truncate(args[0]);
+            const size = vm.classes.items[vm.heap.classOf(array)].element.?.size();
+            const from: usize = @intCast(asI32(args[1]));
+            const to: usize = @intCast(asI32(args[2]));
+            @memset(vm.heap.arrayElements(array)[from * size .. to * size], 0);
+            return 0;
+        },
         .@"java.io.PrintStream.writeString(int,java.lang.String)" => {
             const stream = if (asI32(args[0]) == 2) vm.err else vm.out;
             try writeUtf16(stream, vm.heap.stringUnits(try vm.nonNull(args[1])));
             return 0;
         },
+    };
+}
+
+fn copyArray(vm: *Vm, source: Ref, from: i32, destination: Ref, to: i32, count: i32) Error!void {
+    const source_class = vm.classes.items[vm.heap.classOf(source)];
+    const destination_class = vm.classes.items[vm.heap.classOf(destination)];
+    const known = vm.program.well_known;
+    inline for (.{ .{ source_class, "source" }, .{ destination_class, "destination" } }) |side| if (side[0].element == null) {
+        return vm.throwKind(known.array_store_exception, "arraycopy: {s} type {s} is not an array", .{ side[1], side[0].name });
+    };
+    const element = source_class.element.?;
+    if (element != destination_class.element.?) {
+        return vm.throwKind(known.array_store_exception, "arraycopy: type mismatch: can not copy {s} into {s}", .{ arrayLabel(element), arrayLabel(destination_class.element.?) });
+    }
+    if (count < 0) return vm.throwKind(known.array_index_exception, "arraycopy: length {d} is negative", .{count});
+    inline for (.{ .{ source, from, "source" }, .{ destination, to, "destination" } }) |side| {
+        const length = vm.heap.arrayLength(side[0]);
+        const text = comptime " index {d} out of bounds for {s}[{d}]";
+        const label = if (element == .ref) "object array" else @tagName(element);
+        if (side[1] < 0) return vm.throwKind(known.array_index_exception, "arraycopy: " ++ side[2] ++ text, .{ side[1], label, length });
+        const end = @as(i64, side[1]) + count;
+        if (end > length) return vm.throwKind(known.array_index_exception, "arraycopy: last " ++ side[2] ++ text, .{ end, label, length });
+    }
+    const size = element.size();
+    const first = @as(usize, @intCast(from)) * size;
+    const target = vm.heap.arrayElements(destination) + @as(usize, @intCast(to)) * size;
+    const elements = vm.heap.arrayElements(source)[first..][0 .. @as(usize, @intCast(count)) * size];
+    if (element != .ref or vm.isInstance(vm.heap.classOf(source), vm.heap.classOf(destination))) {
+        @memmove(target[0..elements.len], elements);
+        return;
+    }
+    const wanted = destination_class.element_class.?;
+    var offset: usize = 0;
+    while (offset < elements.len) : (offset += 4) {
+        const value = std.mem.readInt(u32, elements[offset..][0..4], .little);
+        if (value != 0 and !vm.isInstance(vm.heap.classOf(value), wanted)) {
+            return vm.throwKind(known.array_store_exception, "arraycopy: element type mismatch: can not cast one of the elements of {s}[] to the type of the destination array, {s}", .{ vm.classes.items[source_class.element_class.?].name, vm.classes.items[wanted].name });
+        }
+        std.mem.writeInt(u32, target[offset..][0..4], value, .little);
+    }
+}
+
+fn arrayLabel(element: bytecode.ElementKind) []const u8 {
+    return switch (element) {
+        .ref => "object array[]",
+        inline else => |kind| @tagName(kind) ++ "[]",
     };
 }
 
@@ -183,6 +243,12 @@ fn copyUnits(vm: *Vm, source: Ref, offset: usize, count: usize) Error!u64 {
 
 fn classOfMirror(vm: *Vm, args: []const u64) bytecode.Class {
     return vm.classes.items[vm.readU32(@truncate(args[0]), vm.program.well_known.class_id_offset)];
+}
+
+fn simpleName(vm: *Vm, class: bytecode.Class) Error![]const u8 {
+    if (class.kind != .array) return class.simple_name;
+    const element = if (class.element_class) |id| try simpleName(vm, vm.classes.items[id]) else @tagName(class.element.?);
+    return std.fmt.allocPrint(vm.class_arena.allocator(), "{s}[]", .{element});
 }
 
 fn formatted(vm: *Vm, comptime text_format: []const u8, value: anytype) Error!u64 {

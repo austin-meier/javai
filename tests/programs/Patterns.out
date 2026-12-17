@@ -1,0 +1,53 @@
+12.0 12.0 24.0
+-5 false
+null!
+big 500
+int 5
+a long
+empty
+text abc
+long text
+ints 2
+int[]
+nested equal 1!
+nested 1/3
+ababab
+pair 1null
+top
+low
+list of 2
+Point
+123 rex woofs, tom meows
+LOW circle 2.0, MID rect, HIGH g2
+x289
+first isn't an int
+true false 110213 Pair[first=1, second=one] 14
+base init
+derived init
+7
+-1 1
+hi hi! last
+[made]
+5 11 7 c
+not an int
+null null Circle[center=Point[x=0, y=0], radius=1.0]
+Optional[3] Optional.empty Optional.empty
+nobody ada backup
+true 96414 0 true
+has ada
+has none
+No value present
+custom
+[1, 1, 2, 3, 4]
+ArrayStoreException arraycopy: element type mismatch: can not cast one of the elements of java.lang.Object[] to the type of the destination array, java.lang.String
+[a, null, null]
+ArrayIndexOutOfBoundsException arraycopy: last source index 7 out of bounds for int[5]
+ArrayIndexOutOfBoundsException arraycopy: source index -1 out of bounds for int[5]
+ArrayIndexOutOfBoundsException arraycopy: last destination index 6 out of bounds for int[5]
+ArrayIndexOutOfBoundsException arraycopy: length -1 is negative
+ArrayStoreException arraycopy: type mismatch: can not copy int[] into long[]
+ArrayIndexOutOfBoundsException arraycopy: last source index 4 out of bounds for object array[3]
+ArrayStoreException arraycopy: source type java.lang.String is not an array
+NullPointerException 
+0.0 2.0 2.0 -0.0 -2.0 -0.0 1.0E300 NaN 3.0 
+false

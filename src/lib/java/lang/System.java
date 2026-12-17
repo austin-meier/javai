@@ -6,6 +6,8 @@ public final class System {
 
     private System() {}
 
+    public static native void arraycopy(Object src, int srcPos, Object dest, int destPos, int length);
+
     public static native long nanoTime();
 
     public static native long currentTimeMillis();

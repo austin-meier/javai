@@ -4,20 +4,20 @@ import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 public class ArrayList<E> extends AbstractList<E> {
-    private Object[] elementData;
+    private E[] elementData;
     private int size;
 
     public ArrayList() {
-        elementData = new Object[0];
+        elementData = new E[0];
     }
 
     public ArrayList(int initialCapacity) {
         if (initialCapacity < 0) throw new IllegalArgumentException("Illegal Capacity: " + initialCapacity);
-        elementData = new Object[initialCapacity];
+        elementData = new E[initialCapacity];
     }
 
     public ArrayList(Collection<? extends E> c) {
-        elementData = c.toArray();
+        elementData = ImmutableCollections.<E>elementsOf(c);
         size = elementData.length;
     }
 
@@ -27,13 +27,19 @@ public class ArrayList<E> extends AbstractList<E> {
 
     public void trimToSize() {
         modCount++;
-        if (size < elementData.length) elementData = Arrays.copyOf(elementData, size);
+        if (size < elementData.length) resize(size);
     }
 
     private void grow(int minCapacity) {
         int capacity = elementData.length;
         int grown = capacity == 0 ? Math.max(10, minCapacity) : Math.max(capacity + (capacity >> 1), minCapacity);
-        elementData = Arrays.copyOf(elementData, grown);
+        resize(grown);
+    }
+
+    private void resize(int capacity) {
+        E[] resized = new E[capacity];
+        System.arraycopy(elementData, 0, resized, 0, size);
+        elementData = resized;
     }
 
     public int size() {
@@ -63,17 +69,20 @@ public class ArrayList<E> extends AbstractList<E> {
     }
 
     public Object[] toArray() {
-        return Arrays.copyOf(elementData, size);
+        Object[] result = new Object[size];
+        if ((Object) elementData instanceof Object[]) System.arraycopy(elementData, 0, result, 0, size);
+        else for (int i = 0; i < size; i++) result[i] = elementData[i];
+        return result;
     }
 
     public E get(int index) {
         Objects.checkIndex(index, size);
-        return (E) elementData[index];
+        return elementData[index];
     }
 
     public E set(int index, E element) {
         Objects.checkIndex(index, size);
-        E old = (E) elementData[index];
+        E old = elementData[index];
         elementData[index] = element;
         return old;
     }
@@ -89,14 +98,14 @@ public class ArrayList<E> extends AbstractList<E> {
         if (index > size || index < 0) throw new IndexOutOfBoundsException("Index: " + index + ", Size: " + size);
         modCount++;
         if (size == elementData.length) grow(size + 1);
-        for (int i = size; i > index; i--) elementData[i] = elementData[i - 1];
+        System.arraycopy(elementData, index, elementData, index + 1, size - index);
         elementData[index] = element;
         size++;
     }
 
     public E remove(int index) {
         Objects.checkIndex(index, size);
-        E old = (E) elementData[index];
+        E old = elementData[index];
         removeAt(index);
         return old;
     }
@@ -110,22 +119,24 @@ public class ArrayList<E> extends AbstractList<E> {
 
     private void removeAt(int index) {
         modCount++;
-        for (int i = index + 1; i < size; i++) elementData[i - 1] = elementData[i];
-        elementData[--size] = null;
+        System.arraycopy(elementData, index + 1, elementData, index, size - index - 1);
+        size--;
+        JavaiRuntime.clear(elementData, size, size + 1);
     }
 
     public void clear() {
         modCount++;
-        for (int i = 0; i < size; i++) elementData[i] = null;
+        JavaiRuntime.clear(elementData, 0, size);
         size = 0;
     }
 
     public boolean addAll(Collection<? extends E> c) {
-        Object[] added = c.toArray();
+        E[] added = ImmutableCollections.<E>elementsOf(c);
         modCount++;
         if (added.length == 0) return false;
         ensureCapacity(size + added.length);
-        for (Object element : added) elementData[size++] = element;
+        System.arraycopy(added, 0, elementData, size, added.length);
+        size += added.length;
         return true;
     }
 
@@ -133,12 +144,12 @@ public class ArrayList<E> extends AbstractList<E> {
         int expected = modCount;
         int kept = 0;
         for (int i = 0; i < size; i++) {
-            E element = (E) elementData[i];
+            E element = elementData[i];
             if (!filter.test(element)) elementData[kept++] = element;
         }
         if (modCount != expected) throw new ConcurrentModificationException();
         boolean removed = kept != size;
-        for (int i = kept; i < size; i++) elementData[i] = null;
+        JavaiRuntime.clear(elementData, kept, size);
         size = kept;
         if (removed) modCount++;
         return removed;
@@ -146,7 +157,7 @@ public class ArrayList<E> extends AbstractList<E> {
 
     public void forEach(Consumer<? super E> action) {
         int expected = modCount;
-        for (int i = 0; i < size && modCount == expected; i++) action.accept((E) elementData[i]);
+        for (int i = 0; i < size && modCount == expected; i++) action.accept(elementData[i]);
         if (modCount != expected) throw new ConcurrentModificationException();
     }
 
@@ -174,7 +185,7 @@ public class ArrayList<E> extends AbstractList<E> {
             if (modCount != expectedModCount) throw new ConcurrentModificationException();
             if (cursor >= size) throw new NoSuchElementException();
             lastReturned = cursor;
-            return (E) elementData[cursor++];
+            return elementData[cursor++];
         }
 
         public void remove() {

@@ -13,7 +13,7 @@ public abstract class AbstractSet<E> extends AbstractCollection<E> implements Se
 
     public int hashCode() {
         int hash = 0;
-        for (E element : this) hash += Objects.hashCode(element);
+        for (E element : this) hash += (element == null ? 0 : element.hashCode());
         return hash;
     }
 }

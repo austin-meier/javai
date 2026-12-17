@@ -3,17 +3,17 @@ package java.util;
 import org.jspecify.annotations.Nullable;
 
 public class LinkedHashMap<K, V> extends HashMap<K, V> {
-    static final class LinkedNode extends HashMap.Node {
-        LinkedNode before;
-        LinkedNode after;
+    static final class LinkedNode<K, V> extends HashMap.Node<K, V> {
+        LinkedNode<K, V> before;
+        LinkedNode<K, V> after;
 
-        LinkedNode(int hash, Object key, Object value, Node next) {
+        LinkedNode(int hash, K key, V value, Node<K, V> next) {
             super(hash, key, value, next);
         }
     }
 
-    LinkedNode head;
-    LinkedNode tail;
+    LinkedNode<K, V> head;
+    LinkedNode<K, V> tail;
     final boolean accessOrder;
 
     public LinkedHashMap() {
@@ -44,9 +44,9 @@ public class LinkedHashMap<K, V> extends HashMap<K, V> {
         return new LinkedHashMap<>(calculateHashMapCapacity(numMappings));
     }
 
-    Node newNode(int hash, Object key, Object value, Node next) {
-        LinkedNode p = new LinkedNode(hash, key, value, next);
-        LinkedNode last = tail;
+    Node<K, V> newNode(int hash, K key, V value, Node<K, V> next) {
+        LinkedNode<K, V> p = new LinkedNode<K, V>(hash, key, value, next);
+        LinkedNode<K, V> last = tail;
         tail = p;
         if (last == null) {
             head = p;
@@ -57,10 +57,10 @@ public class LinkedHashMap<K, V> extends HashMap<K, V> {
         return p;
     }
 
-    void afterNodeRemoval(Node e) {
-        LinkedNode p = (LinkedNode) e;
-        LinkedNode b = p.before;
-        LinkedNode a = p.after;
+    void afterNodeRemoval(Node<K, V> e) {
+        LinkedNode<K, V> p = (LinkedNode<K, V>) e;
+        LinkedNode<K, V> b = p.before;
+        LinkedNode<K, V> a = p.after;
         p.before = null;
         p.after = null;
         if (b == null) head = a;
@@ -70,18 +70,18 @@ public class LinkedHashMap<K, V> extends HashMap<K, V> {
     }
 
     void afterNodeInsertion(boolean evict) {
-        LinkedNode first = head;
-        if (evict && first != null && removeEldestEntry(new SimpleImmutableEntry<>((K) first.key, (V) first.value))) {
-            removeNode(hash(first.key), first.key);
+        LinkedNode<K, V> first = head;
+        if (evict && first != null && removeEldestEntry(first)) {
+            removeNode(first.hash, first.key);
         }
     }
 
-    void afterNodeAccess(Node e) {
-        LinkedNode last = tail;
+    void afterNodeAccess(Node<K, V> e) {
+        LinkedNode<K, V> last = tail;
         if (!accessOrder || last == e) return;
-        LinkedNode p = (LinkedNode) e;
-        LinkedNode b = p.before;
-        LinkedNode a = p.after;
+        LinkedNode<K, V> p = (LinkedNode<K, V>) e;
+        LinkedNode<K, V> b = p.before;
+        LinkedNode<K, V> a = p.after;
         p.after = null;
         if (b == null) head = a;
         else b.after = a;
@@ -102,17 +102,17 @@ public class LinkedHashMap<K, V> extends HashMap<K, V> {
     }
 
     public @Nullable V get(Object key) {
-        Node e = getNode(key);
+        Node<K, V> e = getNode(key);
         if (e == null) return null;
         if (accessOrder) afterNodeAccess(e);
-        return (V) e.value;
+        return e.value;
     }
 
     public V getOrDefault(Object key, V defaultValue) {
-        Node e = getNode(key);
+        Node<K, V> e = getNode(key);
         if (e == null) return defaultValue;
         if (accessOrder) afterNodeAccess(e);
-        return (V) e.value;
+        return e.value;
     }
 
     public void clear() {
@@ -122,23 +122,23 @@ public class LinkedHashMap<K, V> extends HashMap<K, V> {
     }
 
     public boolean containsValue(Object value) {
-        for (LinkedNode e = head; e != null; e = e.after) {
+        for (LinkedNode<K, V> e = head; e != null; e = e.after) {
             if (Objects.equals(value, e.value)) return true;
         }
         return false;
     }
 
-    Cursor cursor() {
-        return new LinkedCursor(this);
+    Cursor<K, V> cursor() {
+        return new LinkedCursor<K, V>(this);
     }
 
-    static final class LinkedCursor extends Cursor {
-        private final LinkedHashMap<?, ?> map;
-        private LinkedNode next;
-        private LinkedNode current;
+    static final class LinkedCursor<K, V> extends Cursor<K, V> {
+        private final LinkedHashMap<K, V> map;
+        private LinkedNode<K, V> next;
+        private LinkedNode<K, V> current;
         private int expectedModCount;
 
-        LinkedCursor(LinkedHashMap<?, ?> map) {
+        LinkedCursor(LinkedHashMap<K, V> map) {
             this.map = map;
             next = map.head;
             expectedModCount = map.modCount;
@@ -148,8 +148,8 @@ public class LinkedHashMap<K, V> extends HashMap<K, V> {
             return next != null;
         }
 
-        Node next() {
-            LinkedNode e = next;
+        Node<K, V> next() {
+            LinkedNode<K, V> e = next;
             if (map.modCount != expectedModCount) throw new ConcurrentModificationException();
             if (e == null) throw new NoSuchElementException();
             current = e;
@@ -158,7 +158,7 @@ public class LinkedHashMap<K, V> extends HashMap<K, V> {
         }
 
         void remove() {
-            Node p = current;
+            Node<K, V> p = current;
             if (p == null) throw new IllegalStateException();
             if (map.modCount != expectedModCount) throw new ConcurrentModificationException();
             current = null;

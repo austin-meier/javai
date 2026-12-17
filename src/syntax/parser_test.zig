@@ -192,6 +192,10 @@ test "switch statements and expressions" {
         "switch (shape) { case Circle c when c.r() > 0 -> 1; case Point(var px, _) -> 2; case null, default -> 0; }",
         "(switch shape (case (Circle c) (when (> (call c.r) 0)) -> 1) (case (deconstruct Point (var px) _) -> 2) (case null default -> 0))",
     );
+    try expectExpression(
+        "switch (o) { case A(var ok) when ok -> 1; case B b when (ok) -> 2; case C c when any(x -> x) && !ok -> 3; }",
+        "(switch o (case (deconstruct A (var ok)) (when ok) -> 1) (case (B b) (when ok) -> 2) (case (C c) (when (&& (call any (lambda (x) x)) (! ok))) -> 3))",
+    );
     try expectExpression("switch (c) { case Color.RED -> 1; default -> 2; }", "(switch c (case Color.RED -> 1) (case default -> 2))");
 }
 

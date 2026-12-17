@@ -1,0 +1,17 @@
+11 13 6
+loud loud [10, 10] [18, 18] [s6]
+[a:2, b:3000000000] 4 4
+30 [10, 20, 30] 1-2-30
+10 [10] 3
+x/y/bb
+6 6.0
+true false true
+.#false
+a=1.0 b=2.5 
+{3=1.5, -3=2.5} 1.5 false
+Integer 4 other 4.5 2
+5 11
+79402136
+done
+immutable
+Optional[3] 4 9

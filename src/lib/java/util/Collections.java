@@ -72,19 +72,18 @@ public final class Collections {
     }
 
     public static <T> List<T> singletonList(T o) {
-        Object[] elements = { o };
-        return new ImmutableCollections.ListN<>(elements);
+        return Collections.<T>nCopies(1, o);
     }
 
     public static <T> List<T> nCopies(int n, T o) {
         if (n < 0) throw new IllegalArgumentException("List length = " + n);
-        Object[] elements = new Object[n];
+        T[] elements = new T[n];
         for (int i = 0; i < n; i++) elements[i] = o;
-        return new ImmutableCollections.ListN<>(elements);
+        return new ImmutableCollections.ListN<T>(elements);
     }
 
     public static <T> List<T> unmodifiableList(List<? extends T> list) {
-        return new ImmutableCollections.ListN<>(list.toArray());
+        return new ImmutableCollections.ListN<T>(ImmutableCollections.<T>elementsOf(list));
     }
 
     public static int frequency(Collection<?> c, Object o) {

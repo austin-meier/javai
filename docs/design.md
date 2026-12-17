@@ -224,9 +224,27 @@ What's built so far, and the decisions that came out of building it:
 - **`getClass()` returns the erased class.** `box.getClass() == Box.class` stays true, because plenty
   of `equals` methods depend on it. The instantiation is internal for now and will be exposed
   through a `javai.*` API.
-- **Primitive specialization (`List<int>`) waits for the core library.** It needs real generic
-  library code to specialize. `ArrayList` and friends landed in step 4, so it's up next, right
-  after the JSON parser.
+- **`List<int>` is checked again with `E = int`.** `ArrayList<int>` is its own class, made by running
+  the checker over the same source with `E` fixed to `int`, the first time somebody asks for it. So
+  `E[]` really is an `int[]` and a field of type `E` really is an `int` in the object. `Map<String, int>`
+  only fixes `V` and keeps sharing code over `K`. Generic methods work the same way, overrides
+  included. Errors in there say which type argument caused them: `... (with T = int)`.
+- **`List<int>` and `List<Integer>` are unrelated types.** Same for `List<?>`, which means "any
+  reference instantiation". Their objects have different layouts, so letting one pass as the other
+  would need a boxing bridge on every method. A `List<int>` never equals a `List<Integer>`, and
+  `getClass()` on one says `java.util.ArrayList<int>`. Inside a specialized class, its own `Box<?>`
+  means "the same primitives as me", so a normal `equals` keeps working.
+- **`@Nullable T` is the box when `T` is a primitive.** `Map<String, int>.get` returns an `Integer`
+  so a missing key can still be null. `getOrDefault` returns a plain `int`. The library has to
+  annotate every place null flows, and a missed one is a checker error, not a crash.
+- **Generic code keeps compiling for primitives.** `value == null` is just false and the dead branch
+  is never checked, `value.hashCode()` and friends go straight to the static version on the box, and
+  comparing a `T` with an `Object` compares values.
+- **Primitives are never inferred out of thin air.** `List.of(1, 2)` is still a `List<Integer>`, like
+  javac. You get `int` by writing it (`List.<int>of(1, 2)`) or from a target type that says it.
+- **Lambdas and anonymous classes know their type arguments.** One created in a generic method
+  carries that method's `T`, so a `Comparator<String>` from `Comparator.comparing` survives the
+  checked cast when it comes back out of a list.
 
 ## Comptime
 
@@ -735,9 +753,8 @@ programs (a JSON parser first) directly in javai.
 
 ## Where we are
 
-Milestone 3 is almost done. Here's what's landed and what's left, in order. Update this section
-whenever a step lands, so whoever picks the work up next (or me, on another machine) knows where to
-start.
+Milestone 3 is done. Next up is milestone 4, comptime. Update this section whenever a step lands, so
+whoever picks the work up next (or me, on another machine) knows where to start.
 
 | Step | What | Status |
 | --- | --- | --- |
@@ -745,20 +762,17 @@ start.
 | 2 | Lazy, per-method checking of the class library | Done |
 | 3 | Generics, closures, reification, JSpecify null checking | Done |
 | 4 | Lazy library loading and the hand-written core library (`String`, `StringBuilder`, collections, `Objects`, `Arrays`, `Formatter`), varargs, access control, static imports | Done |
-| 5 | **JSON parser written in javai**, the milestone deliverable | **Next** |
-| 6 | **`List<int>` primitive specialization** | After the JSON parser |
+| 5 | `List<int>` primitive specialization, see [Reified generics](#reified-generics) | Done |
+| 6 | JSON parser written in javai, the milestone deliverable, plus the record patterns and sealed exhaustiveness it needed | Done |
+| 7 | **Milestone 4: comptime** | **Next** |
 
-**The JSON parser** is a plain `.java` program in `tests/programs` with a JDK golden output, like
-every other program test. It's mostly a shakedown: string scanning, `StringBuilder`, number
-parsing, recursion, maps, lists, records and exceptions all working together in one real program.
-Expect it to flush out checker and library bugs; fix them as they show up and add rows to
-[Known gaps](#known-gaps) for anything that waits. Print parsed values through `LinkedHashMap` or
-sorted keys so the golden output doesn't depend on hash order, and keep it handy: milestone 4's
+**The JSON parser** is `tests/programs/JsonParser.java`. A sealed `JsonValue` made of records, with
+rendering, lookups and transforms each written as one pattern switch. Keep it handy: milestone 4's
 comptime `Json.encode` / `Json.decode` gets compared against it.
 
-**`List<int>`** closes out milestone 3. The plan is in [Reified generics](#reified-generics):
-primitive type arguments get their own lowered copy of the generic code, so `ArrayList<int>`
-stores an `int[]` with no boxing. It's `.javai`-only syntax.
+**Comptime gets a head start from `List<int>`.** Specialization already re-checks a class or a method
+with a type variable fixed, caches the result, and only checks the branch that's taken when a
+condition is known. `comptime switch (T)` is that same machinery with reference types allowed.
 
 **How we verify a step**, the same every time:
 
@@ -767,7 +781,9 @@ stores an `int[]` with no boxing. It's `.javai`-only syntax.
    `java Foo.java` also compiles sibling files in the same folder (`Arrays.java` and `Objects.java`
    in `tests/programs` shadow the real ones).
 3. `zig fmt --check src tests build.zig`.
-4. Update the Known gaps table and this section.
+4. For `.javai` programs that use primitive type arguments, swap them for their boxes and run that on
+   the JDK. The output should match, except where the two types are compared with each other.
+5. Update the Known gaps table and this section.
 
 ## Known gaps
 
@@ -775,7 +791,7 @@ Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 
 | Gap | What happens today | Planned fix |
 | --- | --- | --- |
-| Library classes that don't exist yet: `TreeMap`, `TreeSet`, `ArrayDeque`, `LinkedList`, `PriorityQueue`, `Optional`, `Random`, streams, `java.util.regex` | `cannot find class` | As real code asks for them, ported with JDK golden tests |
+| Library classes that don't exist yet: `TreeMap`, `TreeSet`, `ArrayDeque`, `LinkedList`, `PriorityQueue`, `Random`, streams, `java.util.regex` | `cannot find class` | As real code asks for them, ported with JDK golden tests |
 | `String.split` takes literal patterns and `\\s+` only | Any other regex throws `UnsupportedOperationException` | With `java.util.regex` |
 | `String.format` covers `%s %d %f %e %x %o %c %b %h %n %%` with width, precision and the `-0+ ,(` flags | `%g`, `%a`, dates and `Locale` throw `UnknownFormatConversionException` | When real code asks |
 | Sorting by natural order without a `Comparator` (`list.sort(null)`) | Throws `UnsupportedOperationException`, since there's no way to call `compareTo` on an `Object` without raw types | Needs an intrinsic |
@@ -784,14 +800,15 @@ Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 | `Set.of` and `Map.of` iterate in insertion order | The JDK randomizes this order per run, so no program can depend on it | Deliberate |
 | `Collections.unmodifiableList` copies | Later changes to the source list don't show through | When something needs the live view |
 | `Math.sin`, `log` and friends use Zig's math, not fdlibm | The last bit can differ from `StrictMath` | Port fdlibm if a golden test trips on it |
-| Iterating `entrySet()` builds a generic view per entry | About 430 ns an entry, mostly the `instantiate` lookup | Cache instantiations per call site |
 | Library code isn't access checked | Only user code gets `private`/package/`protected` errors, so the library can share helpers across packages the way the JDK does with internal APIs | Deliberate |
 | Explicit type arguments aren't checked against bounds | `Box<Foo>` passes even if `Foo` breaks `T`'s bound | Before `javai check` ships |
-| Inference picks a common superclass, never a shared interface | `List.of(1, "a")` infers `Object` where javac infers an intersection | When real code trips on it |
+| Inference picks one common type, never an intersection | Two records that share two interfaces infer the first shared one, where javac keeps both | When real code trips on it |
 | Wildcard capture is approximated | A few javac-legal calls through wildcards get rejected | See the wildcard open question |
 | Generic constructors (`<T> Foo(T value)`) | Checker error | Not scheduled |
 | try-with-resources | Checker error | Not scheduled, but cheap once `AutoCloseable` exists |
-| Record patterns, enum constants with bodies | Checker error | Not scheduled |
+| Enum constants with bodies | Checker error | Not scheduled |
+| A `case` hidden behind an earlier one | Accepted and never runs, where javac says it's dominated | Before `javai check` ships |
+| Primitive patterns (`case int i`, a Java preview) | Checker error outside of specialized code | When Java finalizes them |
 | An exception thrown inside an inlined `finally` can be caught by the same `try` | Wrong control flow in a rare case | Not scheduled |
 | `\uXXXX` escapes outside string and char literals | Lexer doesn't translate them | Not scheduled |
 | Stack traces have no line numbers | `at Foo.bar(Foo.java)` only | Not scheduled |
@@ -801,10 +818,11 @@ Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 | Diamond on an anonymous class (`new Foo<>() { ... }`), and type arguments in a qualified `outer.new Inner<X>()` | Checker error | Not scheduled |
 | A lambda whose parameter types only come from later arguments | Error asking for explicit parameter types, where javac sometimes manages | Deliberate, per local inference |
 | Lambdas in an instance context always hold the enclosing `this` | Keeps the outer object alive even when the lambda never uses it | When it shows up in a heap profile |
-| Anonymous classes and lambdas created inside a generic method don't know that method's `T` as a type binding | `instanceof Function<String, Integer>` on such a lambda can't see its real type arguments | Not scheduled |
 | Casts and `instanceof` against bounded wildcards (`List<? extends Number>`) | Checker error, since there's no runtime check for them yet | Not scheduled |
-| Primitive class literals (`int.class`), multi-dimensional `new T[a][b]`, array initializers of `T` | Checker error | Not scheduled |
-| Primitive specialization, `List<int>` | Not built yet | Next after the JSON parser, see [Where we are](#where-we-are) |
+| Primitive class literals (`int.class`, and `T.class` when `T = int`), multi-dimensional `new T[a][b]`, array initializers of `T` | Checker error | Not scheduled |
+| Methods that take `Object` box a primitive argument | `map.get(5)` on a `Map<int, V>` allocates an `Integer` for the call. Storage and `T`-typed parameters never box | Not scheduled |
+| Diamond without a target type in specialized code | `var copy = new Box<>(value)` infers `Box<Integer>` when `T = int`, so write `new Box<T>(value)` | When real code trips on it |
+| Primitive type arguments on a local class | Checker error | Not scheduled |
 | Nullness inside type arguments and arrays (`List<@Nullable String>`, `String @Nullable []`) | Ignored, so elements are unspecified | Not scheduled |
 | Nullness of type variables (`<T extends @Nullable Object>`) | Type variable positions are unspecified even in `@NullMarked` code | Not scheduled |
 | Non-null fields aren't checked for initialization in constructors | A `@NullMarked` field can still be read as null before it's assigned | Not scheduled |

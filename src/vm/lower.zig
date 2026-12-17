@@ -200,6 +200,7 @@ const Lowering = struct {
             .element = null,
             .element_class = null,
             .param_count = @intCast(class.type_params.len),
+            .origin = class.origin,
         };
         l.states[id] = .done;
     }
@@ -566,6 +567,7 @@ const Builder = struct {
         var current: ?tir.ClassId = class;
         while (current) |id| : (current = b.l.program.classes[id].superclass) {
             if (b.l.program.classes[id].static_init != null) return true;
+            if (b.l.program.classes[id].origin) |origin| if (b.needsInit(origin)) return true;
         }
         return false;
     }
@@ -729,6 +731,7 @@ const Builder = struct {
             if (found) break true;
         } else false;
         if (switch_statement.kind != .integral and !has_null_case) try b.emit(.{ .op = .null_check, .a = selector });
+        if (switch_statement.subject) |subject| try b.emit(.{ .op = .mov, .a = @intCast(subject), .b = selector });
 
         const body_sites = try b.arena().alloc(std.ArrayList(u32), switch_statement.cases.len);
         for (body_sites) |*sites| sites.* = .empty;
@@ -765,6 +768,10 @@ const Builder = struct {
                     .constant => |value| {
                         const test_reg = try b.lowerExpr(value, b.temp());
                         try b.emit(.{ .op = .eq_ref, .a = test_reg, .b = selector, .c = test_reg });
+                        try matched.append(b.arena(), try b.emitJump(.jump_if, test_reg));
+                    },
+                    .matches => |test_expr| {
+                        const test_reg = try b.lowerExpr(test_expr, b.temp());
                         try matched.append(b.arena(), try b.emitJump(.jump_if, test_reg));
                     },
                     .type_test => |type_test| {
@@ -886,9 +893,19 @@ const Builder = struct {
                 b.next_reg = mark;
                 return dest;
             },
+            .bind => |bind| {
+                const dest = b.into(want);
+                try b.lowerBind(bind);
+                try b.loadInt(dest, 1);
+                return dest;
+            },
             .logical => |logical| {
                 const dest = b.into(want);
                 const mark = b.next_reg;
+                if (logical.op == .@"and" and logical.lhs.kind == .bind) {
+                    try b.lowerBind(logical.lhs.kind.bind);
+                    return b.lowerExpr(logical.rhs, dest);
+                }
                 _ = try b.lowerExpr(logical.lhs, dest);
                 const skip = try b.emitJump(if (logical.op == .@"and") .jump_if_not else .jump_if, dest);
                 _ = try b.lowerExpr(logical.rhs, dest);
@@ -1037,6 +1054,12 @@ const Builder = struct {
                 return b.moveTo(@intCast(switch_value.result.?), want);
             },
         }
+    }
+
+    fn lowerBind(b: *Builder, bind: tir.Bind) Allocator.Error!void {
+        const mark = b.next_reg;
+        _ = try b.lowerExpr(bind.value, @intCast(bind.local));
+        b.next_reg = mark;
     }
 
     fn lowerConstant(b: *Builder, constant: tir.Constant, dest: Reg) Allocator.Error!Reg {
@@ -1386,7 +1409,7 @@ fn readsLocal(value: *const tir.Expr, local: tir.LocalId) bool {
         .conditional => |conditional| readsLocal(conditional.condition, local) or readsLocal(conditional.then, local) or readsLocal(conditional.otherwise, local),
         .field => |access| readsLocal(access.object, local),
         .index => |index| readsLocal(index.array, local) or readsLocal(index.index, local),
-        .instanceof, .switch_value, .cast_runtime, .type_arg, .class_literal => true,
+        .instanceof, .switch_value, .cast_runtime, .type_arg, .class_literal, .bind => true,
         .concat, .array_literal => |parts| for (parts) |part| {
             if (readsLocal(part, local)) break true;
         } else false,
@@ -1424,7 +1447,7 @@ fn writesLocals(value: *const tir.Expr) bool {
         .conditional => |conditional| writesLocals(conditional.condition) or writesLocals(conditional.then) or writesLocals(conditional.otherwise),
         .field => |access| writesLocals(access.object),
         .index => |index| writesLocals(index.array) or writesLocals(index.index),
-        .instanceof, .switch_value, .cast_runtime, .type_arg, .class_literal => true,
+        .instanceof, .switch_value, .cast_runtime, .type_arg, .class_literal, .bind => true,
         .concat, .array_literal => |parts| for (parts) |part| {
             if (writesLocals(part)) break true;
         } else false,

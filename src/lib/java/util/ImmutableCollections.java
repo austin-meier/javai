@@ -2,6 +2,7 @@ package java.util;
 
 import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
+import org.jspecify.annotations.Nullable;
 
 final class ImmutableCollections {
     private ImmutableCollections() {}
@@ -11,28 +12,41 @@ final class ImmutableCollections {
     }
 
     static <E> List<E> listOf(E[] elements) {
-        Object[] copy = new Object[elements.length];
-        for (int i = 0; i < elements.length; i++) copy[i] = Objects.requireNonNull(elements[i]);
-        return new ListN<>(copy);
+        E[] copy = new E[elements.length];
+        for (int i = 0; i < elements.length; i++) {
+            E element = elements[i];
+            if (element == null) throw new NullPointerException();
+            copy[i] = element;
+        }
+        return new ListN<E>(copy);
     }
 
     static <E> List<E> listCopy(Collection<? extends E> coll) {
-        Object[] copy = coll.toArray();
-        for (Object element : copy) Objects.requireNonNull(element);
-        return new ListN<>(copy);
+        return ImmutableCollections.<E>listOf(ImmutableCollections.<E>elementsOf(coll));
+    }
+
+    static <E> E[] elementsOf(Collection<? extends E> coll) {
+        E[] elements = new E[coll.size()];
+        int count = 0;
+        for (E element : coll) elements[count++] = element;
+        return elements;
     }
 
     static <E> Set<E> setOf(E[] elements) {
         LinkedHashSet<E> set = new LinkedHashSet<>();
         for (E element : elements) {
-            if (!set.add(Objects.requireNonNull(element))) throw new IllegalArgumentException("duplicate element: " + element);
+            if (element == null) throw new NullPointerException();
+            if (!set.add(element)) throw new IllegalArgumentException("duplicate element: " + element);
         }
         return new SetN<>(set);
     }
 
     static <E> Set<E> setCopy(Collection<? extends E> coll) {
         LinkedHashSet<E> set = new LinkedHashSet<>();
-        for (E element : coll) set.add(Objects.requireNonNull(element));
+        for (E element : coll) {
+            if (element == null) throw new NullPointerException();
+            set.add(element);
+        }
         return new SetN<>(set);
     }
 
@@ -54,9 +68,9 @@ final class ImmutableCollections {
     }
 
     static final class ListN<E> extends AbstractList<E> {
-        private final Object[] elements;
+        private final E[] elements;
 
-        ListN(Object[] elements) {
+        ListN(E[] elements) {
             this.elements = elements;
         }
 
@@ -66,7 +80,7 @@ final class ImmutableCollections {
 
         public E get(int index) {
             Objects.checkIndex(index, elements.length);
-            return (E) elements[index];
+            return elements[index];
         }
 
         public int indexOf(Object o) {
@@ -186,7 +200,7 @@ final class ImmutableCollections {
             return map.size();
         }
 
-        public V get(Object key) {
+        public @Nullable V get(Object key) {
             return map.get(Objects.requireNonNull(key));
         }
 
@@ -198,11 +212,11 @@ final class ImmutableCollections {
             return map.containsValue(Objects.requireNonNull(value));
         }
 
-        public V put(K key, V value) {
+        public @Nullable V put(K key, V value) {
             throw uoe();
         }
 
-        public V remove(Object key) {
+        public @Nullable V remove(Object key) {
             throw uoe();
         }
 
@@ -225,7 +239,7 @@ final class ImmutableCollections {
         }
 
         public Collection<V> values() {
-            return new ListN<>(map.values().toArray());
+            return new ListN<V>(ImmutableCollections.<V>elementsOf(map.values()));
         }
     }
 }

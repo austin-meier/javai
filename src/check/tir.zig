@@ -33,6 +33,7 @@ pub const Class = struct {
     type_params: []const *const types.TypeVar,
     implementations: []const Implementation,
     var_types: []const VarType,
+    origin: ?ClassId = null,
 };
 
 pub const VarType = struct {
@@ -182,6 +183,8 @@ pub const Switch = struct {
     kind: SwitchKind,
     cases: []const Case,
     result: ?LocalId,
+    subject: ?LocalId = null,
+    exhaustive: bool = false,
 };
 
 pub const SwitchKind = enum { integral, string, reference };
@@ -200,6 +203,7 @@ pub const CaseLabel = union(enum) {
     string: []const u16,
     constant: *const Expr,
     type_test: TypeTest,
+    matches: *const Expr,
 };
 
 pub const TypeTest = struct {
@@ -242,6 +246,7 @@ pub const Expr = struct {
         cast_runtime: CastRuntime,
         type_arg: TypeArg,
         class_literal: RuntimeType,
+        bind: Bind,
         switch_value: *const Switch,
     };
 };
@@ -376,6 +381,11 @@ pub const NewObject = struct {
 pub const NewArray = struct {
     lengths: []const *const Expr,
     element: ?RuntimeType = null,
+};
+
+pub const Bind = struct {
+    local: LocalId,
+    value: *const Expr,
 };
 
 pub const InstanceOf = struct {

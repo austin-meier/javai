@@ -12,6 +12,7 @@ pub const ClassType = struct {
 pub const TypeVar = struct {
     name: []const u8,
     bounds: []const Type = &.{},
+    fixed: ?Type = null,
 };
 
 pub const Wildcard = struct {

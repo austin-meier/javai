@@ -261,7 +261,8 @@ const Analyzer = struct {
 
     fn switchStatement(a: *Analyzer, switch_statement: *const tir.Switch, start: State) Allocator.Error!State {
         var state = start;
-        _ = try a.expr(switch_statement.selector, &state);
+        const selected = try a.expr(switch_statement.selector, &state);
+        if (switch_statement.subject) |subject| state = try a.withLocal(state, subject, selected);
         a.jumps[switch_statement.target] = .{};
         var exit: ?State = null;
         var has_default = false;
@@ -273,6 +274,9 @@ const Analyzer = struct {
                 .type_test => |test_label| if (test_label.binding) |binding| {
                     entry = try a.withLocal(entry, binding, .non_null);
                 },
+                .matches => |test_expr| {
+                    entry = (try a.condition(test_expr, entry)).when_true;
+                },
                 else => {},
             };
             if (case.guard) |guard| entry = (try a.condition(guard, entry)).when_true;
@@ -283,7 +287,7 @@ const Analyzer = struct {
             } else fallthrough = after;
         }
         try a.joinInto(&exit, fallthrough);
-        if (!has_default) try a.joinInto(&exit, state);
+        if (!has_default and !switch_statement.exhaustive) try a.joinInto(&exit, state);
         if (a.jumps[switch_statement.target].breaks) |breaks| try a.joinInto(&exit, breaks);
         return exit orelse a.dead(state);
     }
@@ -459,6 +463,11 @@ const Analyzer = struct {
             .cast => |operand| return a.expr(operand, state),
             .cast_runtime => |cast| return a.expr(cast.operand, state),
             .type_arg, .class_literal => return .non_null,
+            .bind => |bind| {
+                const fact = try a.expr(bind.value, state);
+                state.* = try a.withLocal(state.*, bind.local, fact);
+                return .non_null;
+            },
             .switch_value => |switch_value| {
                 state.* = try a.switchStatement(switch_value, state.*);
                 return .unknown;

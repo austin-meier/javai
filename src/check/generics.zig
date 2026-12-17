@@ -38,6 +38,7 @@ pub fn substitute(arena: Allocator, t: Type, s: Substitution) Allocator.Error!Ty
         .wildcard => |wildcard| {
             if (wildcard.kind == .unbounded) return t;
             const bound = try substitute(arena, wildcard.bound, s);
+            if (bound.isPrimitive()) return bound;
             const flattened = if (bound == .wildcard) (if (bound.wildcard.kind == wildcard.kind) bound.wildcard.bound else return unboundedWildcard(arena)) else bound;
             const replaced = try arena.create(Wildcard);
             replaced.* = .{ .kind = wildcard.kind, .bound = flattened };
@@ -47,11 +48,15 @@ pub fn substitute(arena: Allocator, t: Type, s: Substitution) Allocator.Error!Ty
     };
 }
 
-pub fn substituteAll(arena: Allocator, list: []const Type, s: Substitution) Allocator.Error![]const Type {
-    if (s.vars.len == 0) return list;
-    const result = try arena.alloc(Type, list.len);
-    for (list, result) |t, *slot| slot.* = try substitute(arena, t, s);
-    return result;
+pub fn hasPrimitiveArgument(t: Type) bool {
+    return switch (t) {
+        .class => |class| for (class.args) |arg| {
+            if (arg.isPrimitive() or hasPrimitiveArgument(arg)) break true;
+        } else false,
+        .array => |element| hasPrimitiveArgument(element.*),
+        .wildcard => |wildcard| wildcard.kind != .unbounded and hasPrimitiveArgument(wildcard.bound),
+        else => false,
+    };
 }
 
 fn unboundedWildcard(arena: Allocator) Allocator.Error!Type {
@@ -86,6 +91,16 @@ pub fn mentions(t: Type, vars: []const *const TypeVar) bool {
         .wildcard => |wildcard| wildcard.kind != .unbounded and mentions(wildcard.bound, vars),
         else => false,
     };
+}
+
+pub fn collectVars(arena: Allocator, t: Type, found: *std.ArrayList(*const TypeVar)) Allocator.Error!void {
+    switch (t) {
+        .type_var => |variable| if (std.mem.indexOfScalar(*const TypeVar, found.items, variable) == null) try found.append(arena, variable),
+        .class => |class| for (class.args) |arg| try collectVars(arena, arg, found),
+        .array => |element| try collectVars(arena, element.*, found),
+        .wildcard => |wildcard| if (wildcard.kind != .unbounded) try collectVars(arena, wildcard.bound, found),
+        else => {},
+    }
 }
 
 pub fn varTypes(arena: Allocator, vars: []const *const TypeVar) Allocator.Error![]const Type {

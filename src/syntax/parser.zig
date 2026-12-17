@@ -66,6 +66,7 @@ const Parser = struct {
     tokens: []const Token,
     index: u32,
     diagnostics: std.ArrayList(Diagnostic),
+    case_arrow: ?u32 = null,
 
     fn peekToken(p: *const Parser, offset: u32) Token {
         const last: u32 = @intCast(p.tokens.len - 1);
@@ -1000,6 +1001,9 @@ const Parser = struct {
         }
         const guard: ?*const ast.Expr = if (p.isIdentifier(0, "when")) blk: {
             _ = p.advance();
+            const enclosing = p.case_arrow;
+            defer p.case_arrow = enclosing;
+            p.case_arrow = p.nextArrow();
             break :blk try p.parseExpression();
         } else null;
         if (p.accept(.arrow) != null) {
@@ -1071,10 +1075,28 @@ const Parser = struct {
 
     fn startsLambda(p: *const Parser) bool {
         return switch (p.peek(0)) {
-            .identifier, .underscore => p.peek(1) == .arrow,
-            .l_paren => if (p.matchingParen(p.index)) |close| close + 1 < p.tokens.len and p.tokens[close + 1].tag == .arrow else false,
+            .identifier, .underscore => p.isLambdaArrow(p.index + 1),
+            .l_paren => if (p.matchingParen(p.index)) |close| p.isLambdaArrow(close + 1) else false,
             else => false,
         };
+    }
+
+    fn isLambdaArrow(p: *const Parser, at: u32) bool {
+        return at < p.tokens.len and p.tokens[at].tag == .arrow and at != p.case_arrow;
+    }
+
+    fn nextArrow(p: *const Parser) ?u32 {
+        var depth: u32 = 0;
+        for (p.tokens[p.index..], p.index..) |token, at| switch (token.tag) {
+            .l_paren, .l_brace, .l_bracket => depth += 1,
+            .r_paren, .r_brace, .r_bracket => {
+                if (depth == 0) return null;
+                depth -= 1;
+            },
+            .arrow => if (depth == 0) return @intCast(at),
+            else => {},
+        };
+        return null;
     }
 
     fn matchingParen(p: *const Parser, open: u32) ?u32 {

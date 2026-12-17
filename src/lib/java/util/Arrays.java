@@ -362,8 +362,7 @@ public final class Arrays {
         if (from > to) throw new IllegalArgumentException(from + " > " + to);
         if (from < 0 || from > original.length) throw new ArrayIndexOutOfBoundsException("Array index out of range: " + from);
         int[] copy = new int[to - from];
-        int end = Math.min(to, original.length);
-        for (int i = from; i < end; i++) copy[i - from] = original[i];
+        System.arraycopy(original, from, copy, 0, Math.min(to, original.length) - from);
         return copy;
     }
 
@@ -375,8 +374,7 @@ public final class Arrays {
         if (from > to) throw new IllegalArgumentException(from + " > " + to);
         if (from < 0 || from > original.length) throw new ArrayIndexOutOfBoundsException("Array index out of range: " + from);
         long[] copy = new long[to - from];
-        int end = Math.min(to, original.length);
-        for (int i = from; i < end; i++) copy[i - from] = original[i];
+        System.arraycopy(original, from, copy, 0, Math.min(to, original.length) - from);
         return copy;
     }
 
@@ -388,8 +386,7 @@ public final class Arrays {
         if (from > to) throw new IllegalArgumentException(from + " > " + to);
         if (from < 0 || from > original.length) throw new ArrayIndexOutOfBoundsException("Array index out of range: " + from);
         short[] copy = new short[to - from];
-        int end = Math.min(to, original.length);
-        for (int i = from; i < end; i++) copy[i - from] = original[i];
+        System.arraycopy(original, from, copy, 0, Math.min(to, original.length) - from);
         return copy;
     }
 
@@ -401,8 +398,7 @@ public final class Arrays {
         if (from > to) throw new IllegalArgumentException(from + " > " + to);
         if (from < 0 || from > original.length) throw new ArrayIndexOutOfBoundsException("Array index out of range: " + from);
         byte[] copy = new byte[to - from];
-        int end = Math.min(to, original.length);
-        for (int i = from; i < end; i++) copy[i - from] = original[i];
+        System.arraycopy(original, from, copy, 0, Math.min(to, original.length) - from);
         return copy;
     }
 
@@ -414,8 +410,7 @@ public final class Arrays {
         if (from > to) throw new IllegalArgumentException(from + " > " + to);
         if (from < 0 || from > original.length) throw new ArrayIndexOutOfBoundsException("Array index out of range: " + from);
         char[] copy = new char[to - from];
-        int end = Math.min(to, original.length);
-        for (int i = from; i < end; i++) copy[i - from] = original[i];
+        System.arraycopy(original, from, copy, 0, Math.min(to, original.length) - from);
         return copy;
     }
 
@@ -427,8 +422,7 @@ public final class Arrays {
         if (from > to) throw new IllegalArgumentException(from + " > " + to);
         if (from < 0 || from > original.length) throw new ArrayIndexOutOfBoundsException("Array index out of range: " + from);
         double[] copy = new double[to - from];
-        int end = Math.min(to, original.length);
-        for (int i = from; i < end; i++) copy[i - from] = original[i];
+        System.arraycopy(original, from, copy, 0, Math.min(to, original.length) - from);
         return copy;
     }
 
@@ -440,8 +434,7 @@ public final class Arrays {
         if (from > to) throw new IllegalArgumentException(from + " > " + to);
         if (from < 0 || from > original.length) throw new ArrayIndexOutOfBoundsException("Array index out of range: " + from);
         float[] copy = new float[to - from];
-        int end = Math.min(to, original.length);
-        for (int i = from; i < end; i++) copy[i - from] = original[i];
+        System.arraycopy(original, from, copy, 0, Math.min(to, original.length) - from);
         return copy;
     }
 
@@ -453,8 +446,7 @@ public final class Arrays {
         if (from > to) throw new IllegalArgumentException(from + " > " + to);
         if (from < 0 || from > original.length) throw new ArrayIndexOutOfBoundsException("Array index out of range: " + from);
         boolean[] copy = new boolean[to - from];
-        int end = Math.min(to, original.length);
-        for (int i = from; i < end; i++) copy[i - from] = original[i];
+        System.arraycopy(original, from, copy, 0, Math.min(to, original.length) - from);
         return copy;
     }
 
@@ -498,7 +490,7 @@ public final class Arrays {
         while (left < middle && right < to) buffer[out++] = a[right] < a[left] ? a[right++] : a[left++];
         while (left < middle) buffer[out++] = a[left++];
         while (right < to) buffer[out++] = a[right++];
-        for (int i = 0; i < out; i++) a[from + i] = buffer[i];
+        System.arraycopy(buffer, 0, a, from, out);
     }
 
     public static void sort(long[] a) {
@@ -522,7 +514,7 @@ public final class Arrays {
         while (left < middle && right < to) buffer[out++] = a[right] < a[left] ? a[right++] : a[left++];
         while (left < middle) buffer[out++] = a[left++];
         while (right < to) buffer[out++] = a[right++];
-        for (int i = 0; i < out; i++) a[from + i] = buffer[i];
+        System.arraycopy(buffer, 0, a, from, out);
     }
 
     public static void sort(short[] a) {
@@ -546,7 +538,7 @@ public final class Arrays {
         while (left < middle && right < to) buffer[out++] = a[right] < a[left] ? a[right++] : a[left++];
         while (left < middle) buffer[out++] = a[left++];
         while (right < to) buffer[out++] = a[right++];
-        for (int i = 0; i < out; i++) a[from + i] = buffer[i];
+        System.arraycopy(buffer, 0, a, from, out);
     }
 
     public static void sort(byte[] a) {
@@ -570,7 +562,7 @@ public final class Arrays {
         while (left < middle && right < to) buffer[out++] = a[right] < a[left] ? a[right++] : a[left++];
         while (left < middle) buffer[out++] = a[left++];
         while (right < to) buffer[out++] = a[right++];
-        for (int i = 0; i < out; i++) a[from + i] = buffer[i];
+        System.arraycopy(buffer, 0, a, from, out);
     }
 
     public static void sort(char[] a) {
@@ -594,7 +586,7 @@ public final class Arrays {
         while (left < middle && right < to) buffer[out++] = a[right] < a[left] ? a[right++] : a[left++];
         while (left < middle) buffer[out++] = a[left++];
         while (right < to) buffer[out++] = a[right++];
-        for (int i = 0; i < out; i++) a[from + i] = buffer[i];
+        System.arraycopy(buffer, 0, a, from, out);
     }
 
     public static void sort(double[] a) {
@@ -618,7 +610,7 @@ public final class Arrays {
         while (left < middle && right < to) buffer[out++] = Double.compare(a[right], a[left]) < 0 ? a[right++] : a[left++];
         while (left < middle) buffer[out++] = a[left++];
         while (right < to) buffer[out++] = a[right++];
-        for (int i = 0; i < out; i++) a[from + i] = buffer[i];
+        System.arraycopy(buffer, 0, a, from, out);
     }
 
     public static void sort(float[] a) {
@@ -642,7 +634,7 @@ public final class Arrays {
         while (left < middle && right < to) buffer[out++] = Float.compare(a[right], a[left]) < 0 ? a[right++] : a[left++];
         while (left < middle) buffer[out++] = a[left++];
         while (right < to) buffer[out++] = a[right++];
-        for (int i = 0; i < out; i++) a[from + i] = buffer[i];
+        System.arraycopy(buffer, 0, a, from, out);
     }
 
     public static <T extends Comparable<? super T>> void sort(T[] a) {
@@ -650,12 +642,12 @@ public final class Arrays {
     }
 
     public static <T extends Comparable<? super T>> void sort(T[] a, int fromIndex, int toIndex) {
-        Comparator<T> natural = (x, y) -> x.compareTo(y);
-        sort(a, fromIndex, toIndex, natural);
+        rangeCheck(a.length, fromIndex, toIndex);
+        Arrays.<T>sortRange(a, fromIndex, toIndex, (x, y) -> x.compareTo(y));
     }
 
     public static <T> void sort(T[] a, Comparator<? super T> c) {
-        sort(a, 0, a.length, c);
+        Arrays.<T>sortRange(a, 0, a.length, c);
     }
 
     public static <T> void sort(T[] a, int fromIndex, int toIndex, Comparator<? super T> c) {
@@ -663,17 +655,13 @@ public final class Arrays {
         Arrays.<T>sortRange(a, fromIndex, toIndex, c);
     }
 
-    static <T> void sortObjects(Object[] a, Comparator<? super T> c) {
-        Arrays.<T>sortRange(a, 0, a.length, c);
-    }
-
-    static <T> void sortRange(Object[] a, int from, int to, Comparator<? super T> c) {
+    static <T> void sortRange(T[] a, int from, int to, Comparator<? super T> c) {
         if (c == null) throw new UnsupportedOperationException("javai can't sort by natural order without a Comparator yet");
-        Object[] buffer = new Object[to - from];
+        T[] buffer = new T[to - from];
         Arrays.<T>mergeSort(a, buffer, from, to, c);
     }
 
-    private static <T> void mergeSort(Object[] a, Object[] buffer, int from, int to, Comparator<? super T> c) {
+    private static <T> void mergeSort(T[] a, T[] buffer, int from, int to, Comparator<? super T> c) {
         if (to - from < 2) return;
         int middle = (from + to) >>> 1;
         Arrays.<T>mergeSort(a, buffer, from, middle, c);
@@ -682,11 +670,11 @@ public final class Arrays {
         int right = middle;
         int out = 0;
         while (left < middle && right < to) {
-            buffer[out++] = c.compare((T) a[right], (T) a[left]) < 0 ? a[right++] : a[left++];
+            buffer[out++] = c.compare(a[right], a[left]) < 0 ? a[right++] : a[left++];
         }
         while (left < middle) buffer[out++] = a[left++];
         while (right < to) buffer[out++] = a[right++];
-        for (int i = 0; i < out; i++) a[from + i] = buffer[i];
+        System.arraycopy(buffer, 0, a, from, out);
     }
 
     public static int binarySearch(int[] a, int key) {
@@ -734,7 +722,7 @@ public final class Arrays {
         }
 
         public void sort(Comparator<? super E> c) {
-            Arrays.sort(a, c);
+            Arrays.<E>sort(a, c);
         }
     }
 }

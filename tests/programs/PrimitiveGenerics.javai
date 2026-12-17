@@ -1,0 +1,218 @@
+import java.util.*;
+import java.util.function.*;
+
+public class PrimitiveGenerics {
+    record Pair<A, B>(A first, B second) {}
+
+    record Reading(String sensor, List<double> values) {
+        double average() {
+            double sum = 0;
+            for (double value : values) sum += value;
+            return values.isEmpty() ? 0 : sum / values.size();
+        }
+    }
+
+    sealed interface Maybe<T> permits Some, None {}
+
+    record Some<T>(T value) implements Maybe<T> {}
+
+    record None<T>() implements Maybe<T> {}
+
+    static <T> Maybe<T> find(List<T> list, Predicate<T> wanted) {
+        for (T element : list) if (wanted.test(element)) return new Some<T>(element);
+        return new None<T>();
+    }
+
+    static <T> String describe(Maybe<T> maybe) {
+        return switch (maybe) {
+            case Some<T>(var value) -> "some " + value;
+            case None<T>() -> "none";
+        };
+    }
+
+    static <T, R> List<R> mapAll(List<T> list, Function<? super T, ? extends R> mapper) {
+        List<R> result = new ArrayList<>();
+        for (T element : list) result.add(mapper.apply(element));
+        return result;
+    }
+
+    static <T> T fold(List<T> list, T seed, BinaryOperator<T> combine) {
+        T total = seed;
+        for (T element : list) total = combine.apply(total, element);
+        return total;
+    }
+
+    static class Stack<T> implements Iterable<T> {
+        private final List<T> items = new ArrayList<>();
+
+        void push(T item) {
+            items.add(item);
+        }
+
+        T pop() {
+            if (items.isEmpty()) throw new IllegalStateException("empty");
+            return items.remove(items.size() - 1);
+        }
+
+        T peekOr(T fallback) {
+            return items.isEmpty() ? fallback : items.get(items.size() - 1);
+        }
+
+        public Iterator<T> iterator() {
+            return new Iterator<T>() {
+                int next = items.size() - 1;
+
+                public boolean hasNext() {
+                    return next >= 0;
+                }
+
+                public T next() {
+                    return items.get(next--);
+                }
+            };
+        }
+    }
+
+    static class IntRange implements Iterable<int> {
+        final int low;
+        final int high;
+
+        IntRange(int low, int high) {
+            this.low = low;
+            this.high = high;
+        }
+
+        public Iterator<int> iterator() {
+            return new Iterator<int>() {
+                int at = low;
+
+                public boolean hasNext() {
+                    return at < high;
+                }
+
+                public int next() {
+                    return at++;
+                }
+            };
+        }
+    }
+
+    static void lists() {
+        List<int> numbers = new ArrayList<>();
+        for (int i = 0; i < 12; i++) numbers.add(i * 37 % 11);
+        System.out.println(numbers + " " + numbers.size() + " " + numbers.hashCode());
+        numbers.remove(3);
+        numbers.add(2, 1000);
+        numbers.set(0, -5);
+        System.out.println(numbers.indexOf(1000) + " " + numbers.contains(7) + " " + numbers.contains("7") + " " + numbers.lastIndexOf(12345));
+        numbers.sort((a, b) -> b - a);
+        System.out.println(numbers);
+        Collections.sort(numbers);
+        System.out.println(numbers + " max " + Collections.max(numbers) + " min " + Collections.min(numbers));
+        numbers.removeIf(n -> n % 2 == 0);
+        numbers.replaceAll(n -> n * n);
+        System.out.println(numbers);
+        Collections.reverse(numbers);
+        System.out.println(numbers.subList(1, 3) + " " + numbers.getFirst() + " " + numbers.getLast());
+        int sum = 0;
+        for (int n : numbers) sum += n;
+        System.out.println("sum " + sum);
+        numbers.addAll(List.of(1, 2, 3));
+        numbers.addAll(numbers);
+        System.out.println(numbers);
+        System.out.println(numbers.equals(new ArrayList<>(numbers)) + " " + numbers.equals(List.of(1)));
+        numbers.forEach(n -> System.out.print(n + ";"));
+        System.out.println();
+        Object[] boxed = numbers.toArray();
+        System.out.println(boxed.length + " " + boxed[0] + " " + boxed[0].equals(numbers.get(0)));
+        Iterator<int> each = numbers.iterator();
+        while (each.hasNext()) if (each.next() < 5) each.remove();
+        System.out.println(numbers);
+        numbers.clear();
+        System.out.println(numbers.isEmpty() + " " + numbers);
+    }
+
+    static void otherPrimitives() {
+        List<double> doubles = new ArrayList<>(List.of(1.5, -0.0, 0.0, Double.NaN));
+        System.out.println(doubles + " " + doubles.indexOf(Double.NaN) + " " + doubles.indexOf(0.0));
+        List<boolean> flags = new ArrayList<>();
+        for (int i = 0; i < 5; i++) flags.add(i % 2 == 0);
+        System.out.println(flags + " " + flags.hashCode());
+        List<char> letters = new ArrayList<>();
+        for (char c : "hello".toCharArray()) letters.add(c);
+        Collections.sort(letters);
+        System.out.println(letters);
+        List<long> longs = List.of(1L << 40, 2L, -3L);
+        long total = 0;
+        for (long n : longs) total += n;
+        System.out.println(total + " " + longs.hashCode());
+        List<byte> bytes = new ArrayList<>();
+        bytes.add((byte) 200);
+        System.out.println(bytes);
+    }
+
+    static void maps() {
+        Map<String, int> counts = new HashMap<>();
+        for (String word : "the cat and the dog and the bird".split(" ")) counts.merge(word, 1, Integer::sum);
+        System.out.println(counts + " " + counts.get("the") + " " + counts.get("fish") + " " + counts.getOrDefault("fish", -1));
+        System.out.println(counts.put("cat", 9) + " " + counts.put("cow", 4) + " " + counts.putIfAbsent("cow", 5) + " " + counts.remove("dog") + " " + counts.remove("dog"));
+        counts.compute("cat", (word, count) -> count == null ? 1 : count + 1);
+        counts.computeIfAbsent("emu", word -> word.length());
+        counts.computeIfPresent("bird", (word, count) -> null);
+        for (Map.Entry<String, int> entry : counts.entrySet()) entry.setValue(entry.getValue() * 10);
+        System.out.println(counts + " " + counts.containsValue(100) + " " + counts.hashCode());
+        int values = 0;
+        for (int value : counts.values()) values += value;
+        System.out.println(values + " " + counts.keySet());
+        Map<int, String> names = new LinkedHashMap<>();
+        for (int i = 20; i > 0; i -= 3) names.put(i * 1000, "n" + i);
+        System.out.println(names + " " + names.get(20000) + " " + names.containsKey(17000) + " " + names.get(1));
+        Map<int, int> squares = new HashMap<>();
+        for (int i = 0; i < 100; i++) squares.put(i, i * i);
+        long total = 0;
+        for (Map.Entry<int, int> entry : squares.entrySet()) total += entry.getKey() * entry.getValue();
+        System.out.println(total + " " + squares.size() + " " + squares.equals(new HashMap<>(squares)));
+        Map<String, double> prices = Map.of("tea", 2.5);
+        System.out.println(prices + " " + prices.equals(Map.<String, double>of("tea", 2.5)));
+        Set<int> seen = new HashSet<>();
+        System.out.println(seen.add(5) + " " + seen.add(5) + " " + seen.contains(5) + " " + seen + " " + seen.equals(Set.<int>of(5)));
+        Map<String, List<int>> groups = new LinkedHashMap<>();
+        for (int i = 1; i <= 6; i++) groups.computeIfAbsent(i % 2 == 0 ? "even" : "odd", key -> new ArrayList<>()).add(i);
+        System.out.println(groups);
+    }
+
+    static void generics() {
+        List<int> numbers = List.of(3, 1, 2);
+        System.out.println(fold(numbers, 0, (a, b) -> a + b) + " " + PrimitiveGenerics.<int, String>mapAll(numbers, n -> "<" + n + ">"));
+        List<long> wide = PrimitiveGenerics.<int, long>mapAll(numbers, n -> n * 5000000000L);
+        System.out.println(wide);
+        System.out.println(describe(find(numbers, n -> n < 3)) + ", " + describe(find(numbers, n -> n > 3)));
+        Stack<int> stack = new Stack<>();
+        stack.push(1);
+        stack.push(2);
+        stack.push(3);
+        int popped = stack.pop();
+        for (int item : stack) System.out.print(item + " ");
+        System.out.println("popped " + popped + " peek " + stack.peekOr(-1) + " " + new Stack<int>().peekOr(-1));
+        Pair<int, double> pair = new Pair<>(4, 0.25);
+        System.out.println(pair + " " + pair.first() * pair.second() + " " + pair.equals(new Pair<int, double>(4, 0.25)) + " " + pair.hashCode());
+        int total = 0;
+        for (int n : new IntRange(1, 5)) total += n;
+        System.out.println(total);
+        System.out.println(new Reading("t1", List.of(1.0, 2.5)) + " " + new Reading("t1", List.of(1.0, 2.5)).average());
+        Supplier<int> supplier = () -> 41;
+        Function<int, int> next = n -> n + 1;
+        System.out.println(next.andThen(n -> "got " + n).apply(supplier.get()));
+        Comparator<int> descending = (a, b) -> Integer.compare(b, a);
+        List<int> sorted = new ArrayList<>(numbers);
+        sorted.sort(descending.reversed());
+        System.out.println(sorted);
+    }
+
+    public static void main(String[] args) {
+        lists();
+        otherPrimitives();
+        maps();
+        generics();
+    }
+}

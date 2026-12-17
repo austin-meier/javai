@@ -1,9 +1,9 @@
 const std = @import("std");
 const javai = @import("javai");
 
-const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "Objects", "Arrays", "Exceptions", "Switches", "EnumsRecords", "Garbage", "Generics", "Closures", "NestedClasses", "Reified", "Varargs", "CollectionsDemo", "HashOrder", "Boxing", "StaticImports", "NumberText", "FormatFuzz" };
+const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "Objects", "Arrays", "Exceptions", "Switches", "EnumsRecords", "Garbage", "Generics", "Closures", "NestedClasses", "Reified", "Varargs", "CollectionsDemo", "HashOrder", "Boxing", "StaticImports", "NumberText", "FormatFuzz", "Patterns", "JsonParser" };
 
-const superset_programs = [_][]const u8{"Superset"};
+const superset_programs = [_][]const u8{ "Superset", "PrimitiveGenerics", "SpecializedClasses", "SpecializedMethods" };
 
 const Run = struct {
     exit_code: u8,
@@ -170,7 +170,7 @@ test "generic type errors are reported with locations" {
     try std.testing.expectEqualStrings(
         \\BadGenerics.java:4:9: error: raw type Box isn't allowed; add type arguments
         \\BadGenerics.java:5:9: error: wrong number of type arguments for Box; required 1
-        \\BadGenerics.java:6:13: error: type argument cannot be a primitive type (use a box like Integer)
+        \\BadGenerics.java:6:13: error: primitive type arguments need a .javai file (or use a box like Integer)
         \\BadGenerics.java:7:31: error: incompatible types: Box<Integer> cannot be converted to Box<Number>
         \\BadGenerics.java:9:38: error: unchecked cast from Object to Box<? extends Number> isn't allowed; the type arguments can't be verified at runtime
         \\BadGenerics.java:12:24: error: '==' on boxed Integer values compares identity; use equals() or unbox first
@@ -337,4 +337,112 @@ test "compact source files run without a class declaration" {
     );
     try std.testing.expectEqualStrings("", result.err);
     try std.testing.expectEqualStrings("twice 21 = 42\n", result.out);
+}
+
+test "sealed types, patterns and overrides are checked like javac" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\import java.util.List;
+        \\
+        \\public class Bad {
+        \\    sealed interface Shape permits Circle, Square {}
+        \\    record Circle(double radius) implements Shape {}
+        \\    record Square(double side) implements Shape {}
+        \\    record Triangle(double side) implements Shape {}
+        \\    sealed interface Open {}
+        \\    static class Loose implements Open {}
+        \\    enum Color { RED, GREEN }
+        \\    static int shape(Shape shape) {
+        \\        return switch (shape) {
+        \\            case Circle(var radius) when radius > 1 -> 1;
+        \\            case Square square -> 2;
+        \\        };
+        \\    }
+        \\    static void statement(Shape shape) {
+        \\        switch (shape) {
+        \\            case Circle circle -> {}
+        \\        }
+        \\    }
+        \\    static int color(Color color) {
+        \\        return switch (color) {
+        \\            case RED -> 1;
+        \\        };
+        \\    }
+        \\    static int number(int number) {
+        \\        return switch (number) {
+        \\            case 1 -> 1;
+        \\        };
+        \\    }
+        \\    static boolean parts(Object o) {
+        \\        return o instanceof Circle(var a, var b);
+        \\    }
+        \\    static boolean wrong(Circle circle) {
+        \\        return circle instanceof Circle(String text);
+        \\    }
+        \\    static boolean plain(Object o) {
+        \\        return o instanceof String(var text);
+        \\    }
+        \\    interface Sized { int size(); }
+        \\    static class Wide implements Sized { public long size() { return 1; } }
+        \\    List<int> numbers;
+        \\}
+    ;
+    const result = try runProgram(arena.allocator(), "Bad.java", source);
+    try std.testing.expectEqual(@as(u8, 1), result.exit_code);
+    try std.testing.expectEqualStrings(
+        \\Bad.java:7:12: error: class is not allowed to extend sealed class: Shape (as it is not listed in its 'permits' clause)
+        \\Bad.java:9:18: error: sealed, non-sealed or final modifiers expected
+        \\Bad.java:12:16: error: the switch expression does not cover all possible input values
+        \\Bad.java:18:9: error: the switch statement does not cover all possible input values
+        \\Bad.java:23:16: error: the switch expression does not cover all possible input values
+        \\Bad.java:28:16: error: the switch expression does not cover all possible input values
+        \\Bad.java:33:29: error: incorrect number of nested patterns; Circle has 1 components, found 2
+        \\Bad.java:36:41: error: incompatible types: double cannot be converted to String
+        \\Bad.java:39:29: error: deconstruction patterns can only be applied to records, not String
+        \\Bad.java:42:42: error: size cannot override size in Sized; return type long is not compatible with int
+        \\Bad.java:43:10: error: primitive type arguments need a .javai file (or use a box like Integer)
+        \\
+    , result.err);
+}
+
+test "errors inside a primitive specialization name the type arguments" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\import java.util.*;
+        \\
+        \\public class Bad2 {
+        \\    static class Box<T> {
+        \\        T value;
+        \\
+        \\        void clear() {
+        \\            value = null;
+        \\        }
+        \\    }
+        \\
+        \\    static <T> T nothing() {
+        \\        return null;
+        \\    }
+        \\
+        \\    public static void main(String[] args) {
+        \\        Box<int> box = new Box<int>();
+        \\        List<int> numbers = List.of(1, 2);
+        \\        List<?> any = numbers;
+        \\        List<Integer> boxed = numbers;
+        \\        int none = Bad2.<int>nothing();
+        \\        numbers.add("x");
+        \\    }
+        \\}
+    ;
+    const result = try runProgram(arena.allocator(), "Bad2.javai", source);
+    try std.testing.expectEqual(@as(u8, 1), result.exit_code);
+    try std.testing.expectEqualStrings(
+        \\Bad2.javai:8:21: error: incompatible types: <null> cannot be converted to int (with T = int)
+        \\Bad2.javai:13:16: error: incompatible types: <null> cannot be converted to int (with T = int)
+        \\Bad2.javai:19:23: error: incompatible types: List<int> cannot be converted to List<?>
+        \\Bad2.javai:20:31: error: incompatible types: List<int> cannot be converted to List<Integer>
+        \\Bad2.javai:22:9: error: no suitable method found for add(String)
+        \\
+    , result.err);
 }

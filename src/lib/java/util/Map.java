@@ -31,12 +31,12 @@ public interface Map<K, V> {
     Set<Map.Entry<K, V>> entrySet();
 
     default V getOrDefault(Object key, V defaultValue) {
-        V value = get(key);
+        @Nullable V value = get(key);
         return value != null || containsKey(key) ? value : defaultValue;
     }
 
     default @Nullable V putIfAbsent(K key, V value) {
-        V current = get(key);
+        @Nullable V current = get(key);
         if (current == null) current = put(key, value);
         return current;
     }
@@ -56,7 +56,7 @@ public interface Map<K, V> {
     }
 
     default @Nullable V replace(K key, V value) {
-        V current = get(key);
+        @Nullable V current = get(key);
         if (current != null || containsKey(key)) current = put(key, value);
         return current;
     }
@@ -70,7 +70,7 @@ public interface Map<K, V> {
     }
 
     default V computeIfAbsent(K key, Function<? super K, ? extends V> mappingFunction) {
-        V current = get(key);
+        @Nullable V current = get(key);
         if (current == null) {
             V computed = mappingFunction.apply(key);
             if (computed != null) {
@@ -81,10 +81,10 @@ public interface Map<K, V> {
         return current;
     }
 
-    default @Nullable V computeIfPresent(K key, BiFunction<? super K, ? super V, ? extends V> remappingFunction) {
-        V current = get(key);
+    default @Nullable V computeIfPresent(K key, BiFunction<? super K, ? super V, ? extends @Nullable V> remappingFunction) {
+        @Nullable V current = get(key);
         if (current == null) return null;
-        V computed = remappingFunction.apply(key, current);
+        @Nullable V computed = remappingFunction.apply(key, current);
         if (computed == null) {
             remove(key);
             return null;
@@ -93,9 +93,9 @@ public interface Map<K, V> {
         return computed;
     }
 
-    default @Nullable V compute(K key, BiFunction<? super K, ? super V, ? extends V> remappingFunction) {
-        V current = get(key);
-        V computed = remappingFunction.apply(key, current);
+    default @Nullable V compute(K key, BiFunction<? super K, ? super @Nullable V, ? extends @Nullable V> remappingFunction) {
+        @Nullable V current = get(key);
+        @Nullable V computed = remappingFunction.apply(key, current);
         if (computed == null) {
             if (current != null || containsKey(key)) remove(key);
             return null;
@@ -104,9 +104,9 @@ public interface Map<K, V> {
         return computed;
     }
 
-    default @Nullable V merge(K key, V value, BiFunction<? super V, ? super V, ? extends V> remappingFunction) {
-        V current = get(key);
-        V merged = current == null ? value : remappingFunction.apply(current, value);
+    default @Nullable V merge(K key, V value, BiFunction<? super V, ? super V, ? extends @Nullable V> remappingFunction) {
+        @Nullable V current = get(key);
+        @Nullable V merged = current == null ? value : remappingFunction.apply(current, value);
         if (merged == null) {
             remove(key);
         } else {

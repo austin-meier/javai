@@ -1,0 +1,170 @@
+import java.util.*;
+import java.util.function.*;
+
+public class SpecializedClasses {
+    static abstract class Node<T> {
+        protected T value;
+        private static int count;
+        Node(T value) { this.value = value; count++; }
+        abstract T combine(T other);
+        <R> List<R> spread(int n, Function<? super T, ? extends R> f) {
+            List<R> out = new ArrayList<R>();
+            for (int i = 0; i < n; i++) out.add(f.apply(value));
+            return out;
+        }
+        static int count() { return count; }
+        T twice() { return combine(value); }
+    }
+    static class IntNode extends Node<int> {
+        IntNode(int v) { super(v); }
+        int combine(int other) { return value + other; }
+        int twice() { return super.twice() + 1; }
+    }
+    static class LoudNode extends IntNode {
+        LoudNode(int v) { super(v); }
+        <R> List<R> spread(int n, Function<? super int, ? extends R> f) {
+            System.out.print("loud ");
+            return super.spread(n, f);
+        }
+    }
+    static class LongNode<X> extends Node<long> implements Comparable<LongNode<X>> {
+        X tag;
+        LongNode(long v, X tag) { super(v); this.tag = tag; }
+        long combine(long other) { return value * other; }
+        public int compareTo(LongNode<X> o) { return Long.compare(value, o.value); }
+        public String toString() { return tag + ":" + value; }
+    }
+    class Tracker<T> {
+        private T last;
+        private final List<T> history = new ArrayList<>();
+        class Mark {
+            final T at = last;
+            final int size = history.size();
+            T rewind() {
+                while (history.size() > size) history.remove(history.size() - 1);
+                last = at;
+                return last;
+            }
+        }
+        Tracker(T first) { record(first); }
+        void record(T t) { last = t; history.add(t); calls++; }
+        Mark mark() { return new Mark(); }
+        BiFunction<T, T, String> joiner(String sep) {
+            return (a, b) -> {
+                Supplier<T> held = () -> a;
+                return held.get() + sep + b + sep + last;
+            };
+        }
+    }
+    int calls;
+    interface Monoid<T> {
+        T zero();
+        T plus(T a, T b);
+        default T sum(Iterable<? extends T> items) {
+            T total = zero();
+            for (T item : items) total = plus(total, item);
+            return total;
+        }
+        static <T> Monoid<T> of(T zero, BinaryOperator<T> op) {
+            return new Monoid<T>() {
+                public T zero() { return zero; }
+                public T plus(T a, T b) { return op.apply(a, b); }
+            };
+        }
+    }
+    static class Grid<T> {
+        final T[] cells;
+        final int width;
+        Grid(int width, int height, T fill) {
+            this.width = width;
+            cells = new T[width * height];
+            for (int i = 0; i < cells.length; i++) cells[i] = fill;
+        }
+        T at(int x, int y) { return cells[y * width + x]; }
+        void put(int x, int y, T t) { cells[y * width + x] = t; }
+        boolean has(T t) {
+            for (T cell : cells) if (cell == t || cell != null && cell.equals(t)) return true;
+            return false;
+        }
+    }
+    static <K extends Comparable<K>, V> String table(Map<K, V> map) {
+        List<K> keys = new ArrayList<>(map.keySet());
+        keys.sort((a, b) -> a.compareTo(b));
+        StringBuilder out = new StringBuilder();
+        for (K key : keys) out.append(key).append("=").append(map.get(key)).append(" ");
+        return out.toString();
+    }
+    static <T> String kind(T value) {
+        if (value instanceof Integer) return "Integer " + value;
+        if (value instanceof Object o && o.equals(value)) return "other " + value;
+        return "?";
+    }
+    static <T> int tally(T wanted, T... all) {
+        int n = 0;
+        for (T each : all) if (Objects.equals(each, wanted)) n++;
+        return n;
+    }
+    void run() {
+        Tracker<int> t = new Tracker<int>(10);
+        Tracker<int>.Mark mark = t.mark();
+        t.record(20);
+        t.record(30);
+        System.out.println(t.last + " " + t.history + " " + t.joiner("-").apply(1, 2));
+        System.out.println(mark.rewind() + " " + t.history + " " + calls);
+        Tracker<String> s = new Tracker<String>("a");
+        s.record("b");
+        System.out.println(s.joiner("/").apply("x", "y") + s.mark().rewind());
+    }
+    public static void main(String[] args) {
+        IntNode five = new IntNode(5);
+        Node<int> loud = new LoudNode(6);
+        System.out.println(five.twice() + " " + loud.twice() + " " + loud.value);
+        System.out.println(five.<long>spread(2, x -> x * 2L) + " " + loud.<long>spread(2, x -> x * 3L) + " " + loud.spread(1, x -> "s" + x));
+        List<LongNode<String>> nodes = new ArrayList<>(List.of(new LongNode<>(3000000000L, "b"), new LongNode<>(2, "a")));
+        Collections.sort(nodes);
+        System.out.println(nodes + " " + nodes.get(0).twice() + " " + Node.count());
+        new SpecializedClasses().run();
+        Monoid<int> add = Monoid.<int>of(0, Integer::sum);
+        Monoid<double> mul = Monoid.<double>of(1.0, (a, b) -> a * b);
+        System.out.println(add.sum(List.<int>of(1, 2, 3)) + " " + mul.sum(List.<double>of(1.5, 4.0)));
+        Grid<boolean> flags = new Grid<boolean>(3, 2, false);
+        flags.put(2, 1, true);
+        System.out.println(flags.at(2, 1) + " " + flags.at(0, 0) + " " + flags.has(true));
+        Grid<char> text = new Grid<char>(2, 2, '.');
+        text.put(1, 1, '#');
+        System.out.println(text.at(0, 0) + "" + text.at(1, 1) + text.has('x'));
+        Map<char, double> weights = new HashMap<>();
+        weights.put('b', 2.5);
+        weights.put('a', 1.0);
+        System.out.println(table(weights));
+        Map<short, float> tiny = new LinkedHashMap<>();
+        tiny.put((short) 3, 1.5f);
+        tiny.put((short) -3, 2.5f);
+        System.out.println(tiny + " " + tiny.get((short) 3) + " " + tiny.containsKey((short) 4));
+        System.out.println(SpecializedClasses.<int>kind(4) + " " + SpecializedClasses.<double>kind(4.5) + " " + SpecializedClasses.<int>tally(2, 1, 2, 3, 2));
+        Node<int> hold = five;
+        Object any = hold;
+        System.out.println((any instanceof Node<int> n ? n.value : -1) + " " + ((Node<int>) any).twice());
+        long checksum = 0;
+        for (int round = 0; round < 60; round++) {
+            Map<int, List<long>> garbage = new HashMap<>();
+            for (int i = 0; i < 300; i++) garbage.computeIfAbsent(i % 17, k -> new ArrayList<>()).add((long) i * round);
+            for (Map.Entry<int, List<long>> entry : garbage.entrySet()) for (long v : entry.getValue()) checksum += v ^ entry.getKey();
+        }
+        System.out.println(checksum);
+        Iterator<int> it = List.<int>of(7).iterator();
+        it.next();
+        try {
+            it.next();
+        } catch (NoSuchElementException e) {
+            System.out.println("done");
+        }
+        try {
+            List.<int>of(1).add(2);
+        } catch (UnsupportedOperationException e) {
+            System.out.println("immutable");
+        }
+        Optional<int> first = Optional.<int>of(3);
+        System.out.println(first + " " + first.<int>map(x -> x + 1).get() + " " + Optional.<int>empty().orElse(9));
+    }
+}

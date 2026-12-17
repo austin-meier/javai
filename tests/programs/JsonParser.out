@@ -1,0 +1,61 @@
+{"id":1042,"customer":{"name":"Ada \"Countess\" Lovelace","vip":true,"notes":null},"lines":[{"sku":"ENV-10","quantity":250,"price":0.125},{"sku":"FLD-7","quantity":4,"price":125}],"tags":[],"discount":-3.75,"unicode":"caf\u00e9 \t tab","extra":{}}
+{
+  "id": 1042,
+  "customer": {
+    "name": "Ada \"Countess\" Lovelace",
+    "vip": true,
+    "notes": null
+  },
+  "lines": [
+    {
+      "sku": "ENV-10",
+      "quantity": 250,
+      "price": 0.125
+    },
+    {
+      "sku": "FLD-7",
+      "quantity": 4,
+      "price": 125
+    }
+  ],
+  "tags": [],
+  "discount": -3.75,
+  "unicode": "caf\u00e9 \t tab",
+  "extra": {}
+}
+true true
+depth 4
+"Ada \"Countess\" Lovelace"
+Optional[JsonString[value=FLD-7]]
+missing
+false
+{"id":2084,"customer":{"name":"Ada \"Countess\" Lovelace","vip":true,"notes":null},"lines":[{"sku":"ENV-10","quantity":500,"price":0.25},{"sku":"FLD-7","quantity":8,"price":250}],"tags":[],"discount":-7.5,"unicode":"caf\u00e9 \t tab","extra":{}}
+total 531.25
+id: number 1042
+customer: object with [name, vip, notes]
+lines: array of 2
+tags: array of 0
+discount: negative 3.75
+unicode: text of 10
+extra: object with []
+0 => 0
+-0.5e-3 => -5.0E-4
+1e400 => number out of range at 1:1
+"" => ""
+ [1 , [2,[3]] ]  => [1,[2,[3]]]
+{"a":1,"a":2} => {"a":2}
+12345678901234567890 => 1.2345678901234567E19
+unexpected end of input at 1:1
+unexpected ']' at 1:4
+unexpected '1' at 1:6
+unexpected 't' at 1:1
+unexpected '1' at 1:2
+expected a digit at 1:3
+unexpected end of input at 1:2
+unexpected end of input at 1:5
+invalid escape '\x' at 1:3
+invalid unicode escape at 1:6
+unexpected '3' at 3:5
+unexpected 'a' at 1:2
+unexpected 'x' at 1:5
+unescaped control character at 1:3

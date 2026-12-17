@@ -14,6 +14,13 @@ public final class Math {
         return a < 0 ? -a : a;
     }
 
+    public static double rint(double a) {
+        double limit = 4503599627370496.0;
+        if (!(abs(a) < limit)) return a;
+        double shifted = abs(a) + limit - limit;
+        return a < 0 || 1 / a < 0 ? -shifted : shifted;
+    }
+
     public static double abs(double a) {
         return a <= 0.0 ? 0.0 - a : a;
     }
