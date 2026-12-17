@@ -1,0 +1,7 @@
+package app;
+
+import javai.Comptime;
+
+class Queries {
+    static final comptime String ORDER = Comptime.embed("schemas/order.sql");
+}

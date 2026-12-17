@@ -415,8 +415,8 @@ Order order = Json.decode(text);
 - **Full language, no I/O.** Comptime code can call anything in the program and the class library.
   Calls into effectful natives (clock, env, random, network, filesystem) are checker errors.
 - **Files come in through `Comptime.embed`**, and only from the source file's own folder or below.
-  Once `build.java` exists they'll have to be declared as `comptimeInputs` too, so builds stay
-  deterministic and cacheable.
+  A path can also start at the project folder if `build.java` declares it with
+  `comptimeInputs("schemas/")`.
 - **Comptime doesn't add members to existing classes.** The Zig way is generic functions specialized
   per type (`Json.encode(order)`), not injecting `order.toJson()`. That sidesteps the "generated
   members are invisible to every other tool" problem completely.
@@ -638,7 +638,11 @@ void release(Build b) {
 - **`project()` returns data.** An immutable description of the project, built in plain Java. No
   XML, no Groovy DSL, no Kotlin DSL that's secretly a different language.
 - **Every other top-level function is a task.** `javai do release` calls `release`. That's the
-  entire plugin system.
+  entire plugin system. Parameters come from the command line, so `void release(Build b, String
+  version)` runs as `javai do release 1.2.0`. `String`, `int`, `boolean` and a trailing `String...`
+  work, and `javai do` on its own lists everything. Private functions are helpers, not tasks.
+- **`Build` is what a task can do**: `check()`, `run(...)` and `exec("git", "tag", "v1")`. When a step
+  fails, the task stops.
 - **Built-in commands cover the normal jobs**, so most projects never write a task:
 
 | Command | Does |
@@ -662,9 +666,23 @@ void release(Build b) {
   `com/acme/Order.java` or `Order.javai`, the same lazy loading the class library uses. A broken file
   nobody touches doesn't stop you.
 - **`javai check` looks at everything**: the folder you give it, or `src` if there is one.
-- A class can share a file with another one, like javac allows. If a name isn't found, the rest of
-  its package gets read before giving up.
+- A class can share a file with another one, like javac allows. If a name isn't found, javai looks for
+  the file in its package that declares it.
 - `@NullMarked` in a `package-info.java` covers that package.
+
+**Where `build.java` stands:** `new`, `run`, `check` and `do` work, from any folder inside the project.
+`Project` knows its name, version, sources, tests, comptime inputs, and `main` for when more than one
+class has one.
+
+**TODO, build API the example uses that doesn't exist yet.** Calling any of these is a checker error
+today:
+
+| API | Needs first | Lands with |
+| --- | --- | --- |
+| `.dep("group:name:version")`, `.testDep(...)` | Version resolution (newest wins), fetching `-sources.jar` files from Maven Central, unzipping, the `~/.javai` cache, `javai.lock` with hashes, and source roots for each library | Milestone 5, dependencies |
+| `.dep(name, Git.at(url, commit))` | The same cache and lockfile, plus fetching one commit. Comes before Maven, since it needs no resolution | Milestone 5, dependencies |
+| `javai deps` | The resolved tree and why each version won | Milestone 5, dependencies |
+| `build.image(path, handler)` and `javai build` | Writing bytecode and a heap snapshot to a file, deciding which static initializers are safe to run ahead of time, and a runtime that starts from that file. See [Deploying](#deploying-the-image) | Milestone 8 |
 
 **Dependencies:**
 
@@ -677,7 +695,7 @@ void release(Build b) {
 - Downloads land in a content-addressed cache in `~/.javai`.
 
 `build.java` is checked and run by javai itself, and javai starts in milliseconds, so evaluating the
-build file is basically free. The project description gets cached by content hash anyway.
+build file costs about 3 ms. Caching the description by content hash would get rid of most of that.
 
 ## Testing
 
@@ -868,8 +886,8 @@ whoever picks the work up next (or me, on another machine) knows where to start.
 | 8 | Running code while checking: comptime constants, parameters and loops, `Comptime.embed` | Done |
 | 9 | `T.create`, `T.permits`, and `javai.json.Json` with `encode` and `decode`, which closes milestone 4 | Done |
 | 10 | Programs with more than one file, program arguments, `javai check` | Done |
-| 11 | **`build.java`**: `javai.build.Project`, plain `javai run` inside a project, `javai do <task>`, `javai new` | **Next** |
-| 12 | `javai test`: the JUnit subset, table tests, structural diffs | After that |
+| 11 | `build.java`: `javai.build.Project`, tasks with arguments, `javai new`, `run`, `check` and `do` inside a project | Done |
+| 12 | **`javai test`**: the JUnit subset, table tests, structural diffs | **Next** |
 | 13 | Dependencies: git first, then Maven Central sources, `javai.lock` | Closes milestone 5 |
 
 **The JSON parser** is `tests/programs/JsonParser.java`. A sealed `JsonValue` made of records, with

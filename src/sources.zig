@@ -20,6 +20,8 @@ pub const Roots = struct {
     arena: Allocator,
     io: Io,
     directories: []const []const u8,
+    project: ?[]const u8 = null,
+    inputs: []const []const u8 = &.{},
     packages: std.StringHashMapUnmanaged(*Package) = .empty,
 
     pub fn package(roots: *Roots, name: []const u8) Allocator.Error!*Package {

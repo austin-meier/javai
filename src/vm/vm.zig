@@ -40,7 +40,13 @@ const Tested = struct {
     result: bool = false,
 };
 
+pub const Host = struct {
+    context: *anyopaque,
+    step: *const fn (*anyopaque, []const u8, []const []const u8) anyerror!u8,
+};
+
 pub const Vm = struct {
+    host: ?Host = null,
     gpa: Allocator,
     io: std.Io,
     program: *const bytecode.Program,
@@ -247,6 +253,15 @@ pub const Vm = struct {
         try vm.describeThrown(w);
         try w.writeByte('\n');
         try vm.writeBacktrace(w, thrown);
+    }
+
+    pub fn thrownClass(vm: *const Vm) []const u8 {
+        return vm.classes.items[vm.heap.classOf(vm.thrown)].name;
+    }
+
+    pub fn thrownMessage(vm: *const Vm) []const u16 {
+        const message = vm.readU32(vm.thrown, vm.program.well_known.throwable_message_offset);
+        return if (message == 0) &.{} else vm.heap.stringUnits(message);
     }
 
     pub fn describeThrown(vm: *Vm, w: *std.Io.Writer) Error!void {

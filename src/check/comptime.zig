@@ -802,11 +802,7 @@ pub fn callHelper(mc: *MethodChecker, span: ast.Span, name: []const u8, argument
         return mc.fail(argument.span, "embed only reads files next to this one or below it", .{});
     };
     if (std.fs.path.isAbsolute(text)) return mc.fail(argument.span, "embed only reads files next to this one or below it", .{});
-    const directory = std.fs.path.dirname(mc.path) orelse ".";
-    const path = try std.fs.path.join(mc.c.arena, &.{ directory, text });
-    const content = std.Io.Dir.cwd().readFileAlloc(mc.c.io, path, mc.c.arena, .unlimited) catch |err| {
-        return mc.fail(argument.span, "can't embed {s}: {s}", .{ text, if (err == error.FileNotFound) "there's no such file" else @errorName(err) });
-    };
+    const content = try readInput(mc, text) orelse return mc.fail(argument.span, "can't embed {s}: there's no such file", .{text});
     if (!std.unicode.utf8ValidateSlice(content)) return mc.fail(argument.span, "can't embed {s}: it isn't UTF-8 text", .{text});
     return try textConstant(mc, span, content);
 }
@@ -975,4 +971,25 @@ fn holdsCapture(syntax: ast.Type) bool {
 fn anyCapture(list: []const ast.Type) bool {
     for (list) |syntax| if (holdsCapture(syntax)) return true;
     return false;
+}
+
+fn readInput(mc: *MethodChecker, name: []const u8) Error!?[]const u8 {
+    const beside = std.fs.path.dirname(mc.path) orelse ".";
+    if (try readFrom(mc, beside, name)) |content| return content;
+    const roots = mc.c.roots orelse return null;
+    for (roots.inputs) |input| {
+        const folder = std.mem.trimEnd(u8, input, "/");
+        if (!std.mem.startsWith(u8, name, folder)) continue;
+        if (name.len > folder.len and name[folder.len] != '/') continue;
+        return readFrom(mc, roots.project orelse ".", name);
+    }
+    return null;
+}
+
+fn readFrom(mc: *MethodChecker, directory: []const u8, name: []const u8) Error!?[]const u8 {
+    const path = try std.fs.path.join(mc.c.arena, &.{ directory, name });
+    return std.Io.Dir.cwd().readFileAlloc(mc.c.io, path, mc.c.arena, .unlimited) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
 }

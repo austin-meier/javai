@@ -196,6 +196,12 @@ const MethodSpecialization = struct {
     method: tir.MethodId,
 };
 
+const base_packages = [_]ImportedName{
+    .{ .package = "java.util", .name = null },
+    .{ .package = "java.util.function", .name = null },
+    .{ .package = "java.io", .name = null },
+};
+
 const ImportedName = struct {
     package: []const u8,
     name: ?[]const u8,
@@ -1017,9 +1023,13 @@ pub const Checker = struct {
         if (std.mem.endsWith(u8, source.path, ".javai") or std.mem.startsWith(u8, source.path, "javai:javai/")) c.uses_comptime = true;
         const package = if (source.unit.package) |declared| try joinNames(c.arena, declared.name.parts) else "";
         const first_class = c.classes.items.len;
+        const compact = for (source.unit.members) |member| {
+            if (member != .type) break true;
+        } else false;
         defer for (c.classes.items[first_class..], first_class..) |*builder, id| {
             builder.imports = c.importedNames(source.unit.imports, .single) catch &.{};
             builder.static_imports = c.importedNames(source.unit.imports, .static) catch &.{};
+            if (compact) builder.imports = std.mem.concat(c.arena, ImportedName, &.{ builder.imports, &base_packages }) catch &.{};
             builder.source_text = source.text;
             builder.superset = source.library or std.mem.endsWith(u8, source.path, ".javai");
             c.unsettled.append(c.arena, @intCast(id)) catch {};
@@ -1648,9 +1658,16 @@ pub const Checker = struct {
     }
 
     fn findUnlisted(c: *Checker, package: []const u8, name: []const u8) Allocator.Error!?ClassId {
-        if (c.roots == null or !std.ascii.isUpper(name[0])) return null;
-        try c.loadPackage(package);
-        return c.declaredTopLevel(package, name);
+        const roots = c.roots orelse return null;
+        if (!std.ascii.isUpper(name[0])) return null;
+        for ((try roots.package(package)).files) |*file| {
+            if (file.loaded) continue;
+            const text = try roots.text(file) orelse continue;
+            if (std.mem.indexOf(u8, text, name) == null or !declaresType((try parser.parse(c.arena, text)).unit, name)) continue;
+            try c.loadFile(package, file);
+            return c.declaredTopLevel(package, name);
+        }
+        return null;
     }
 
     fn findImported(c: *Checker, container: []const u8, name: []const u8) Allocator.Error!?ClassId {
@@ -2506,6 +2523,11 @@ const Inference = struct {
         return solved;
     }
 };
+
+fn declaresType(unit: ast.CompilationUnit, name: []const u8) bool {
+    for (unit.members) |member| if (member == .type and std.mem.eql(u8, member.type.name.text, name)) return true;
+    return false;
+}
 
 fn packageLabel(package: []const u8) []const u8 {
     return if (package.len == 0) "the unnamed package" else package;

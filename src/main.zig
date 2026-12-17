@@ -6,15 +6,21 @@ const syntax = javai.syntax;
 const usage =
     \\usage: javai <command>
     \\
-    \\commands:
+    \\in a project (a folder with a build.java):
+    \\  new <name>               start a project
+    \\  run [arguments]          run the program
+    \\  check                    look for errors in everything, without running it
+    \\  do [task]                run a task from build.java, or list them
+    \\
+    \\on a single file or folder:
     \\  run <file> [arguments]   run a program, along with the files it uses
-    \\  check [file or folder]   look for errors in everything, without running it
+    \\  check <file or folder>   look for errors, without running it
     \\  tokens <file>            print the tokens in a file
     \\  parse <file>             print the syntax tree of a file
     \\
 ;
 
-const Command = enum { run, check, tokens, parse };
+const Command = enum { new, run, check, do, tokens, parse };
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -33,15 +39,22 @@ pub fn main(init: std.process.Init) !void {
     if (exit_code != 0) std.process.exit(exit_code);
 }
 
-fn dispatch(init: std.process.Init, arena: std.mem.Allocator, args: []const [:0]const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+fn dispatch(init: std.process.Init, arena: std.mem.Allocator, all: []const [:0]const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     const output: javai.run.Output = .{ .out = out, .err = err };
+    const args = try arena.alloc([]const u8, all.len);
+    for (all, args) |given, *slot| slot.* = given;
     const command = if (args.len > 0) std.meta.stringToEnum(Command, args[0]) else null;
     const path: ?[]const u8 = if (args.len > 1) args[1] else null;
-    if (command == .check and args.len <= 2) return javai.run.checkPath(init.gpa, init.io, path orelse ".", output);
-    if (command == .run and path != null) {
-        const arguments = try arena.alloc([]const u8, args.len - 2);
-        for (args[2..], arguments) |argument, *slot| slot.* = argument;
-        return javai.run.runFile(init.gpa, init.io, path.?, arguments, output);
+    if (command == .new and args.len == 2) return javai.project.create(arena, init.io, .cwd(), path.?, output);
+    if (command == .check and args.len == 2) return javai.run.checkPath(init.gpa, init.io, path.?, output);
+    if (command == .run and path != null and javai.sources.isSource(path.?)) return javai.run.runFile(init.gpa, init.io, path.?, args[2..], output);
+    if (command == .run or command == .do or (command == .check and args.len == 1)) {
+        var project = try javai.project.Project.open(init.gpa, arena, init.io, ".", output) orelse return 1;
+        return switch (command.?) {
+            .run => project.runProgram(args[1..]),
+            .check => project.check(),
+            else => project.do(args[1..]),
+        };
     }
     if (command == null or args.len != 2) {
         try err.writeAll(usage);
@@ -54,7 +67,7 @@ fn dispatch(init: std.process.Init, arena: std.mem.Allocator, args: []const [:0]
     return switch (command.?) {
         .tokens => printTokens(out, source),
         .parse => printTree(out, err, arena, path.?, source),
-        .run, .check => unreachable,
+        else => unreachable,
     };
 }
 

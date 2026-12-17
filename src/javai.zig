@@ -3,6 +3,7 @@ pub const check = @import("check.zig");
 pub const vm = @import("vm.zig");
 pub const run = @import("run.zig");
 pub const sources = @import("sources.zig");
+pub const project = @import("project.zig");
 
 test {
     const testing = @import("std").testing;
@@ -11,4 +12,5 @@ test {
     testing.refAllDecls(vm);
     testing.refAllDecls(run);
     testing.refAllDecls(sources);
+    testing.refAllDecls(project);
 }

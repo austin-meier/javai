@@ -57,6 +57,7 @@ pub const Native = enum {
     @"java.lang.Double.doubleToRawLongBits(double)",
     @"java.lang.Double.parseDecimal(java.lang.String)",
     @"java.io.PrintStream.writeString(int,java.lang.String)",
+    @"javai.build.Build.step(java.lang.String,java.lang.String[])",
     @"java.util.Arrays.copyOfArray(java.lang.Object[],int,int)",
 };
 
@@ -179,6 +180,10 @@ pub fn invoke(vm: *Vm, native: Native, args: []const u64) Error!u64 {
             try copyArray(vm, try vm.nonNull(args[0]), asI32(args[1]), try vm.nonNull(args[2]), asI32(args[3]), asI32(args[4]));
             return 0;
         },
+        .@"javai.build.Build.step(java.lang.String,java.lang.String[])" => {
+            try vm.forbidAtComptime("run build steps");
+            return runStep(vm, try vm.nonNull(args[0]), try vm.nonNull(args[1]));
+        },
         .@"java.lang.JavaiRuntime.clear(java.lang.Object,int,int)" => {
             const array: Ref = @truncate(args[0]);
             const size = vm.classes.items[vm.heap.classOf(array)].element.?.size();
@@ -233,6 +238,24 @@ fn copyArray(vm: *Vm, source: Ref, from: i32, destination: Ref, to: i32, count: 
         }
         std.mem.writeInt(u32, target[offset..][0..4], value, .little);
     }
+}
+
+fn runStep(vm: *Vm, name: Ref, list: Ref) Error!u64 {
+    const host = vm.host orelse return 1;
+    var arena_state = std.heap.ArenaAllocator.init(vm.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const arguments = try arena.alloc([]const u8, vm.heap.arrayLength(list));
+    for (arguments, 0..) |*argument, index| {
+        const item = std.mem.readInt(u32, vm.heap.arrayElements(list)[index * 4 ..][0..4], .little);
+        argument.* = try std.unicode.wtf16LeToWtf8Alloc(arena, vm.heap.stringUnits(try vm.nonNull(item)));
+    }
+    const step = try std.unicode.wtf16LeToWtf8Alloc(arena, vm.heap.stringUnits(name));
+    return host.step(host.context, step, arguments) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.WriteFailed => error.WriteFailed,
+        else => 1,
+    };
 }
 
 fn arrayLabel(element: bytecode.ElementKind) []const u8 {

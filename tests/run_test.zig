@@ -806,3 +806,62 @@ test "a package has to match its folder" {
         \\
     , result.err);
 }
+
+fn inProject(arena: std.mem.Allocator, start: []const u8, comptime action: enum { run, check, do }, arguments: []const []const u8) !Run {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var err: std.Io.Writer.Allocating = .init(arena);
+    var project = try javai.project.Project.open(std.testing.allocator, arena, std.testing.io, start, .{ .out = &out.writer, .err = &err.writer }) orelse
+        return .{ .exit_code = 1, .out = out.written(), .err = err.written() };
+    const exit_code = switch (action) {
+        .run => try project.runProgram(arguments),
+        .check => try project.check(),
+        .do => try project.do(arguments),
+    };
+    return .{ .exit_code = exit_code, .out = out.written(), .err = err.written() };
+}
+
+test "build.java describes the project and its tasks" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const folder = "tests/projects/tasks";
+    const cases = [_]struct { Run, []const u8, []const u8, u8 }{
+        .{ try inProject(arena, folder, .run, &.{ "a", "b" }), "main a,b select * from orders\n", "", 0 },
+        .{ try inProject(arena, folder ++ "/src/app", .run, &.{}), "main  select * from orders\n", "", 0 },
+        .{ try inProject(arena, folder, .check, &.{}), "4 files, no errors\n", "", 0 },
+        .{ try inProject(arena, folder, .do, &.{}), "  javai do greet <name> <times>\n  javai do release [notes...]\n  javai do broken\n  javai do crash\n", "", 0 },
+        .{ try inProject(arena, folder, .do, &.{ "greet", "Ada", "2" }), "hello Ada\nhello Ada\n", "", 0 },
+        .{ try inProject(arena, folder, .do, &.{ "greet", "Ada" }), "", "javai: greet needs a value for times\nusage: javai do greet <name> <times>\n", 1 },
+        .{ try inProject(arena, folder, .do, &.{ "release", "big", "day" }), "4 files, no errors\nmain from,release select * from orders\ntasks 1.2.3 released: big day\n", "", 0 },
+        .{ try inProject(arena, folder, .do, &.{"broken"}), "", "javai: sh ended with exit code 3\n", 1 },
+    };
+    for (cases) |case| {
+        const result, const out, const err, const code = case;
+        try std.testing.expectEqualStrings(err, result.err);
+        try std.testing.expectEqualStrings(out, result.out);
+        try std.testing.expectEqual(code, result.exit_code);
+    }
+}
+
+test "a new project runs right away" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var folder = std.testing.tmpDir(.{});
+    defer folder.cleanup();
+    var ignored: std.Io.Writer.Allocating = .init(arena);
+    const output: javai.run.Output = .{ .out = &ignored.writer, .err = &ignored.writer };
+    try std.testing.expectEqual(0, try javai.project.create(arena, std.testing.io, folder.dir, "demo", output));
+    try std.testing.expectEqual(1, try javai.project.create(arena, std.testing.io, folder.dir, "demo", output));
+    const start = try folder.dir.realPathFileAlloc(std.testing.io, "demo", arena);
+    const result = try inProject(arena, start, .run, &.{});
+    try std.testing.expectEqualStrings("", result.err);
+    try std.testing.expectEqualStrings("Hello from demo!\n", result.out);
+}
+
+test "an unknown name doesn't drag in errors from neighboring files" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try onFile(arena.allocator(), .run, "tests/projects/neighbors/App.java", &.{});
+    try std.testing.expectEqualStrings("tests/projects/neighbors/App.java:3:34: error: cannot find class Nope\n", result.err);
+}

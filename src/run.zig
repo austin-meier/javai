@@ -4,7 +4,8 @@ const syntax = @import("syntax.zig");
 const checker = @import("check/checker.zig");
 const lower = @import("vm/lower.zig");
 const sources = @import("sources.zig");
-const Vm = @import("vm/vm.zig").Vm;
+const vm_module = @import("vm/vm.zig");
+const Vm = vm_module.Vm;
 
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
@@ -14,10 +15,19 @@ pub const Output = struct {
     err: *Writer,
 };
 
+pub const Parsed = checker.Source;
+
+pub const Options = struct {
+    roots: ?*sources.Roots = null,
+    arguments: []const []const u8 = &.{},
+    host: ?vm_module.Host = null,
+};
+
 pub fn runSource(gpa: Allocator, io: std.Io, path: []const u8, source: []const u8, output: Output) !u8 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
-    return runEntry(gpa, arena_state.allocator(), io, path, source, null, &.{}, output);
+    const arena = arena_state.allocator();
+    return runParsed(gpa, arena, io, try parsedSource(arena, path, source, output.err) orelse return 1, .{}, output);
 }
 
 pub fn runFile(gpa: Allocator, io: std.Io, given_path: []const u8, arguments: []const []const u8, output: Output) !u8 {
@@ -27,7 +37,8 @@ pub fn runFile(gpa: Allocator, io: std.Io, given_path: []const u8, arguments: []
     const source = try readSource(arena, io, given_path, output.err) orelse return 1;
     const entry = try entryFor(arena, io, given_path, source, output.err) orelse return 1;
     var roots: sources.Roots = .{ .arena = arena, .io = io, .directories = try arena.dupe([]const u8, &.{entry.root}) };
-    return runEntry(gpa, arena, io, entry.path, source, &roots, arguments, output);
+    const parsed = try parsedSource(arena, entry.path, source, output.err) orelse return 1;
+    return runParsed(gpa, arena, io, parsed, .{ .roots = &roots, .arguments = arguments }, output);
 }
 
 pub fn checkPath(gpa: Allocator, io: std.Io, given_path: []const u8, output: Output) !u8 {
@@ -43,35 +54,46 @@ pub fn checkPath(gpa: Allocator, io: std.Io, given_path: []const u8, output: Out
     const root = place.root;
     var roots: sources.Roots = .{ .arena = arena, .io = io, .directories = try arena.dupe([]const u8, &.{root}) };
     const entry: []const checker.Source = if (source) |text| try arena.dupe(checker.Source, &.{try parsedSource(arena, place.path, text, output.err) orelse return 1}) else &.{};
-    const checked = try checker.check(arena, io, entry, if (single) .reachable_library else .whole_program, &roots);
-    try writeDiagnostics(output.err, checked);
-    if (checked.diagnostics.len > 0) return 1;
+    if (!single) return checkRoots(arena, io, &roots, output);
+    return report(try checker.check(arena, io, entry, .reachable_library, &roots), output);
+}
+
+pub fn checkRoots(arena: Allocator, io: std.Io, roots: *sources.Roots, output: Output) !u8 {
+    const checked = try checker.check(arena, io, &.{}, .whole_program, roots);
     if (checked.sources.len == 0) {
-        try output.err.print("javai: no .java or .javai files in {s}\n", .{root});
+        try output.err.print("javai: no .java or .javai files in {s}\n", .{try std.mem.join(arena, " or ", roots.directories)});
         return 1;
     }
+    return report(checked, output);
+}
+
+fn report(checked: checker.Result, output: Output) !u8 {
+    try writeDiagnostics(output.err, checked);
+    if (checked.diagnostics.len > 0) return 1;
     try output.out.print("{d} file{s}, no errors\n", .{ checked.sources.len, if (checked.sources.len == 1) "" else "s" });
     return 0;
 }
 
-fn runEntry(gpa: Allocator, arena: Allocator, io: std.Io, path: []const u8, text: []const u8, roots: ?*sources.Roots, arguments: []const []const u8, output: Output) !u8 {
-    const entry = [_]checker.Source{try parsedSource(arena, path, text, output.err) orelse return 1};
-    const checked = try checker.check(arena, io, &entry, .reachable_library, roots);
+pub fn runParsed(gpa: Allocator, arena: Allocator, io: std.Io, entry: Parsed, options: Options, output: Output) !u8 {
+    const checked = try checker.check(arena, io, &.{entry}, .reachable_library, options.roots);
     try writeDiagnostics(output.err, checked);
     if (checked.diagnostics.len > 0) return 1;
 
     const main = checked.main orelse {
-        try output.err.print("{s}: error: no main method found\n", .{path});
+        try output.err.print("{s}: error: no main method found\n", .{entry.path});
         return 1;
     };
     const program = try lower.lower(arena, checked.program, main);
     var vm = try Vm.init(gpa, io, &program, output.out, output.err);
     defer vm.deinit();
+    vm.host = options.host;
     try vm.prepare();
-    vm.runMain(arguments) catch |err| switch (err) {
+    vm.runMain(options.arguments) catch |err| switch (err) {
         error.JavaThrow => {
             try output.out.flush();
-            try vm.writeUncaught(output.err);
+            if (std.mem.eql(u8, vm.thrownClass(), "javai.build.BuildFailed")) {
+                try output.err.print("javai: {f}\n", .{std.unicode.fmtUtf16Le(vm.thrownMessage())});
+            } else try vm.writeUncaught(output.err);
             return 1;
         },
         else => return err,
@@ -84,6 +106,10 @@ fn readSource(arena: Allocator, io: std.Io, path: []const u8, err: *Writer) !?[]
         try err.print("javai: cannot read {s}: {t}\n", .{ path, read_error });
         return null;
     };
+}
+
+pub fn readParsed(arena: Allocator, io: std.Io, path: []const u8, err: *Writer) !?Parsed {
+    return parsedSource(arena, path, try readSource(arena, io, path, err) orelse return null, err);
 }
 
 fn parsedSource(arena: Allocator, path: []const u8, text: []const u8, err: *Writer) !?checker.Source {
