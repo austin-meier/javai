@@ -16,24 +16,38 @@ pub const Program = struct {
     fields: []const Field,
 };
 
+pub const ClassKind = enum { class, interface };
+
 pub const Class = struct {
     name: []const u8,
+    binary_name: []const u8,
     package: []const u8,
+    kind: ClassKind,
+    abstract: bool,
     superclass: ?ClassId,
+    interfaces: []const ClassId,
     source_path: ?[]const u8,
     methods: []const MethodId,
     fields: []const FieldId,
     static_init: ?MethodId,
 };
 
+pub const MethodKind = enum { static, instance, constructor };
+
 pub const Method = struct {
     name: []const u8,
     owner: ClassId,
-    static: bool,
+    kind: MethodKind,
+    abstract: bool,
+    private: bool,
     params: []const Type,
     return_type: Type,
     body: Body,
     span: Span,
+
+    pub fn isStatic(method: Method) bool {
+        return method.kind == .static;
+    }
 };
 
 pub const Body = union(enum) {
@@ -58,6 +72,7 @@ pub const Field = struct {
     name: []const u8,
     owner: ClassId,
     type: Type,
+    static: bool,
     builtin_value: ?builtins.StaticValue,
     span: Span,
 };
@@ -72,6 +87,10 @@ pub const Stmt = union(enum) {
     @"break": TargetId,
     @"continue": TargetId,
     @"return": ?*const Expr,
+    throw: *const Expr,
+    @"try": Try,
+    @"switch": Switch,
+    yield: *Yield,
 };
 
 pub const LocalInit = struct {
@@ -99,6 +118,54 @@ pub const Labeled = struct {
     body: *const Stmt,
 };
 
+pub const Try = struct {
+    body: []const Stmt,
+    catches: []const Catch,
+    finally: ?[]const Stmt,
+};
+
+pub const Catch = struct {
+    types: []const Type,
+    local: LocalId,
+    body: []const Stmt,
+};
+
+pub const Switch = struct {
+    target: TargetId,
+    selector: *const Expr,
+    kind: SwitchKind,
+    cases: []const Case,
+    result: ?LocalId,
+};
+
+pub const SwitchKind = enum { integral, string, reference };
+
+pub const Case = struct {
+    labels: []const CaseLabel,
+    guard: ?*const Expr,
+    body: []const Stmt,
+    arrow: bool,
+};
+
+pub const CaseLabel = union(enum) {
+    default,
+    null,
+    int: i32,
+    string: []const u16,
+    constant: *const Expr,
+    type_test: TypeTest,
+};
+
+pub const TypeTest = struct {
+    type: Type,
+    binding: ?LocalId,
+};
+
+pub const Yield = struct {
+    target: TargetId,
+    value: *const Expr,
+};
+
 pub const Expr = struct {
     type: Type,
     span: Span,
@@ -108,6 +175,9 @@ pub const Expr = struct {
         constant: Constant,
         local: LocalId,
         static_field: FieldId,
+        field: FieldAccess,
+        index: Index,
+        array_length: *const Expr,
         convert: *const Expr,
         unary: Unary,
         binary: Binary,
@@ -118,6 +188,12 @@ pub const Expr = struct {
         compound_assign: CompoundAssign,
         increment: Increment,
         call: Call,
+        new_object: NewObject,
+        new_array: NewArray,
+        array_literal: []const *const Expr,
+        instanceof: InstanceOf,
+        cast: *const Expr,
+        switch_value: *const Switch,
     };
 };
 
@@ -130,6 +206,16 @@ pub const Constant = union(enum) {
     double: f64,
     string: []const u16,
     null,
+};
+
+pub const FieldAccess = struct {
+    object: *const Expr,
+    field: FieldId,
+};
+
+pub const Index = struct {
+    array: *const Expr,
+    index: *const Expr,
 };
 
 pub const Unary = struct {
@@ -190,6 +276,8 @@ pub const Conditional = struct {
 pub const Target = union(enum) {
     local: LocalId,
     static_field: FieldId,
+    field: FieldAccess,
+    index: Index,
 };
 
 pub const Assign = struct {
@@ -211,8 +299,27 @@ pub const Increment = struct {
     prefix: bool,
 };
 
+pub const Dispatch = enum { static, special, virtual, interface };
+
 pub const Call = struct {
     method: MethodId,
+    dispatch: Dispatch,
     receiver: ?*const Expr,
     arguments: []const *const Expr,
+};
+
+pub const NewObject = struct {
+    class: ClassId,
+    constructor: MethodId,
+    arguments: []const *const Expr,
+};
+
+pub const NewArray = struct {
+    lengths: []const *const Expr,
+};
+
+pub const InstanceOf = struct {
+    operand: *const Expr,
+    target: Type,
+    binding: ?LocalId,
 };

@@ -1,0 +1,22 @@
+withdrew 30
+failed: short by 10 (10)
+Exceptions$InsufficientFunds: short by 10
+index: Index 5 out of bounds for length 2
+cast failed
+npe caught
+multi: / by zero
+stack overflow after deep recursion: true
+try end finally
+try returned
+try caught boom finally
+finally overrides? 1
+loop body 0
+loop finally 0
+loop finally 1
+loop finally 2
+inner finally
+outer caught inner
+root cause
+java.lang.ArithmeticException: x
+message is null, class UnsupportedOperationException
+done

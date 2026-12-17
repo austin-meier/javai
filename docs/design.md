@@ -403,9 +403,23 @@ of VM, minus the parts that put frames on the native stack.
 
 ### Memory
 
-A precise, non-moving **mark-sweep** collector with a size-classed allocator. No reference counting,
-since Java object graphs are full of cycles. One OS thread runs Java, so GC is stop-the-world with
-no coordination. Serverless processes are short-lived and small, the easiest GC workload there is.
+A non-moving **mark-sweep** collector with segregated free lists for small sizes and first-fit for
+big ones. No reference counting, since Java object graphs are full of cycles. One OS thread runs
+Java, so GC is stop-the-world with no coordination. Serverless processes are short-lived and small,
+the easiest GC workload there is.
+
+How it works today:
+
+- **Collections only happen between instructions.** Allocation never collects, it just bumps a
+  counter. The interpreter loop checks the counter before each instruction, when every live
+  reference is guaranteed to be in a register, a static, or a VM root. That means no rooting of Zig
+  temporaries mid-instruction, ever.
+- **Heap tracing is precise.** Every class knows the byte offsets of its reference fields, and
+  reference arrays are traced element by element.
+- **Root scanning is conservative, for now.** Registers and statics are untagged, so a value counts
+  as a reference only if it lands exactly on an object start (tracked in a start bitmap). Since
+  nothing moves, a false positive only keeps an object alive a little longer. Per-function slot maps
+  can make this precise later without changing anything else.
 
 ## The class library
 
@@ -638,10 +652,12 @@ programs (a JSON parser first) directly in javai.
    non-generic subset. Register bytecode with heap-allocated frames and yield checks. Arena
    everything, no GC yet.
 2. **Objects.** Classes, fields, constructors, inheritance, interfaces, virtual dispatch,
-   exceptions, arrays, enums, records, inner and anonymous classes, the mark-sweep GC.
-3. **Generics.** Reified generics, local inference, lambdas, method references, collections from a
-   class library, `List<int>` specialization, JSpecify null checking. **Deliverable: a hand-written
-   JSON parser in javai.**
+   exceptions, arrays, `switch` (including patterns), enums, records, the mark-sweep GC. The
+   exception hierarchy is the first class library code written in Java and run by javai itself.
+3. **Generics.** Reified generics, local inference, lambdas, method references, inner, local, and
+   anonymous classes (they share closure capture with lambdas), collections from a class library,
+   `List<int>` specialization, JSpecify null checking. **Deliverable: a hand-written JSON parser in
+   javai.**
 4. **Comptime.** `comptime` expressions, `for`, `if`, `switch` on types, per-instantiation checking,
    `Comptime.embed`. **Deliverable: `Json.encode` / `Json.decode` with no reflection.**
 5. **Build and test.** `build.java`, dependency resolution from Maven Central sources, `javai.lock`,

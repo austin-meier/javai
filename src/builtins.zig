@@ -1,6 +1,15 @@
-pub const Kind = enum { void, boolean, char, int, long, float, double, string, object, print_stream };
+pub const Kind = enum { void, boolean, char, int, long, float, double, string, object, print_stream, class };
 
 pub const Native = enum {
+    object_init,
+    object_to_string,
+    object_equals,
+    object_hash_code,
+    object_get_class,
+    class_get_name,
+    class_get_simple_name,
+    string_to_string,
+    string_hash_code,
     print_boolean,
     print_char,
     print_int,
@@ -37,15 +46,17 @@ pub const Native = enum {
     system_current_time_millis,
 };
 
+pub const MethodKind = enum { static, instance, constructor };
+
 pub const Method = struct {
     name: []const u8,
-    static: bool,
+    kind: MethodKind,
     params: []const Kind,
     returns: Kind,
     native: Native,
 };
 
-pub const StaticValue = enum { system_out };
+pub const StaticValue = enum { system_out, system_err };
 
 pub const Field = struct {
     name: []const u8,
@@ -66,9 +77,22 @@ pub const string_id = 1;
 pub const system_id = 2;
 pub const print_stream_id = 3;
 pub const math_id = 4;
+pub const class_id = 5;
 
 pub const classes = [_]Class{
-    .{ .name = "Object", .package = "java.lang", .has_superclass = false, .methods = &.{}, .fields = &.{} },
+    .{
+        .name = "Object",
+        .package = "java.lang",
+        .has_superclass = false,
+        .methods = &.{
+            constructor(&.{}, .object_init),
+            instance("toString", &.{}, .string, .object_to_string),
+            instance("equals", &.{.object}, .boolean, .object_equals),
+            instance("hashCode", &.{}, .int, .object_hash_code),
+            instance("getClass", &.{}, .class, .object_get_class),
+        },
+        .fields = &.{},
+    },
     .{
         .name = "String",
         .package = "java.lang",
@@ -78,6 +102,8 @@ pub const classes = [_]Class{
             instance("charAt", &.{.int}, .char, .string_char_at),
             instance("equals", &.{.object}, .boolean, .string_equals),
             instance("isEmpty", &.{}, .boolean, .string_is_empty),
+            instance("toString", &.{}, .string, .string_to_string),
+            instance("hashCode", &.{}, .int, .string_hash_code),
         },
         .fields = &.{},
     },
@@ -89,7 +115,10 @@ pub const classes = [_]Class{
             static("nanoTime", &.{}, .long, .system_nano_time),
             static("currentTimeMillis", &.{}, .long, .system_current_time_millis),
         },
-        .fields = &.{.{ .name = "out", .type = .print_stream, .value = .system_out }},
+        .fields = &.{
+            .{ .name = "out", .type = .print_stream, .value = .system_out },
+            .{ .name = "err", .type = .print_stream, .value = .system_err },
+        },
     },
     .{
         .name = "PrintStream",
@@ -135,12 +164,26 @@ pub const classes = [_]Class{
         },
         .fields = &.{},
     },
+    .{
+        .name = "Class",
+        .package = "java.lang",
+        .has_superclass = true,
+        .methods = &.{
+            instance("getName", &.{}, .string, .class_get_name),
+            instance("getSimpleName", &.{}, .string, .class_get_simple_name),
+        },
+        .fields = &.{},
+    },
 };
 
 fn instance(name: []const u8, params: []const Kind, returns: Kind, native: Native) Method {
-    return .{ .name = name, .static = false, .params = params, .returns = returns, .native = native };
+    return .{ .name = name, .kind = .instance, .params = params, .returns = returns, .native = native };
 }
 
 fn static(name: []const u8, params: []const Kind, returns: Kind, native: Native) Method {
-    return .{ .name = name, .static = true, .params = params, .returns = returns, .native = native };
+    return .{ .name = name, .kind = .static, .params = params, .returns = returns, .native = native };
+}
+
+fn constructor(params: []const Kind, native: Native) Method {
+    return .{ .name = "<init>", .kind = .constructor, .params = params, .returns = .void, .native = native };
 }

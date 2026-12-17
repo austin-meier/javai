@@ -1,0 +1,20 @@
+RED 0 RED warm
+GREEN 1 GREEN neutral
+BLUE 2 BLUE cool
+true
+-2
+3 true
+No enum constant EnumsRecords.Color.PURPLE
+MERCURY gravity 3.7030267229659395
+EARTH gravity 9.802652743337129
+6 + 7 = 13 (ADD)
+6 * 7 = 42 (MULTIPLY)
+3
+Point[x=3, y=4] 3 4
+true false true 97
+Point[x=6, y=8] Point[x=0, y=0] false false
+rejected: negative x
+Person[name=Ada, age=36, admin=true] Hi Ada (36) Person[name=Bob, age=0, admin=false]
+true false
+Pair[first=Point[x=3, y=4], second=null] true null
+admin Ada

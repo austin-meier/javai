@@ -97,15 +97,54 @@ pub const Op = enum(u8) {
     jump,
     jump_if,
     jump_if_not,
+    jump_if_null,
+    jump_if_not_null,
 
     get_static,
     put_static,
     init_class,
 
+    get_field_i8,
+    get_field_u8,
+    get_field_i16,
+    get_field_u16,
+    get_field_i32,
+    get_field_u32,
+    get_field_u64,
+    put_field_8,
+    put_field_16,
+    put_field_32,
+    put_field_64,
+
+    new_object,
+    new_array,
+    new_multi_array,
+    data,
+    array_length,
+    array_load_i8,
+    array_load_u8,
+    array_load_i16,
+    array_load_u16,
+    array_load_i32,
+    array_load_u32,
+    array_load_u64,
+    array_load_ref,
+    array_store_8,
+    array_store_16,
+    array_store_32,
+    array_store_64,
+    array_store_ref,
+
+    instanceof,
+    checkcast,
+    null_check,
+
     call,
-    call_native,
+    call_virtual,
+    call_interface,
     ret,
     ret_void,
+    throw,
 
     str_i32,
     str_i64,
@@ -132,26 +171,94 @@ pub const Instr = struct {
     }
 };
 
+pub const Handler = struct {
+    start: u32,
+    end: u32,
+    target: u32,
+    class: ?u32,
+    register: Reg,
+};
+
 pub const Function = struct {
     name: []const u8,
     class: u32,
     code: []const Instr,
     constants: []const u64,
+    handlers: []const Handler,
     register_count: u16,
     param_count: u16,
     native: ?builtins.Native,
+    abstract: bool,
+    instance: bool,
+};
+
+pub const ClassKind = enum { class, interface, array };
+
+pub const ElementKind = enum {
+    boolean,
+    byte,
+    short,
+    char,
+    int,
+    float,
+    long,
+    double,
+    ref,
+
+    pub fn size(kind: ElementKind) u32 {
+        return switch (kind) {
+            .boolean, .byte => 1,
+            .short, .char => 2,
+            .int, .float, .ref => 4,
+            .long, .double => 8,
+        };
+    }
+};
+
+pub const ItableEntry = struct {
+    method: u32,
+    function: u32,
 };
 
 pub const Class = struct {
     name: []const u8,
+    simple_name: []const u8,
     source_path: ?[]const u8,
     static_init: ?u32,
+    kind: ClassKind,
+    superclass: ?u32,
+    interfaces: []const u32,
+    instance_size: u32,
+    ref_offsets: []const u32,
+    vtable: []const u32,
+    itable: []const ItableEntry,
+    element: ?ElementKind,
+    element_class: ?u32,
 };
 
 pub const BuiltinStatic = struct {
     field: u32,
     value: builtins.StaticValue,
 };
+
+pub const WellKnown = struct {
+    arithmetic_exception: u32,
+    null_pointer_exception: u32,
+    array_index_exception: u32,
+    string_index_exception: u32,
+    negative_array_size_exception: u32,
+    class_cast_exception: u32,
+    array_store_exception: u32,
+    abstract_method_error: u32,
+    stack_overflow_error: u32,
+    throwable_message_offset: u32,
+    throwable_backtrace_offset: u32,
+    int_array_class: u32,
+    string_array_class: u32,
+    describe_function: u32,
+};
+
+pub const array_header_size = 16;
 
 pub const Program = struct {
     functions: []const Function,
@@ -160,4 +267,6 @@ pub const Program = struct {
     static_count: u32,
     builtin_statics: []const BuiltinStatic,
     main: u32,
+    main_takes_args: bool,
+    well_known: WellKnown,
 };

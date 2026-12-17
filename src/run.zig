@@ -2,6 +2,7 @@ const std = @import("std");
 const syntax = @import("syntax.zig");
 const checker = @import("check/checker.zig");
 const lower = @import("vm/lower.zig");
+const library = @import("library.zig");
 const Vm = @import("vm/vm.zig").Vm;
 
 pub const Output = struct {
@@ -18,8 +19,18 @@ pub fn runSource(gpa: std.mem.Allocator, io: std.Io, path: []const u8, source: [
     for (parsed.diagnostics) |diagnostic| try writeDiagnostic(output.err, path, source, diagnostic.span, diagnostic.message);
     if (parsed.diagnostics.len > 0) return 1;
 
-    const checked = try checker.check(arena, &.{.{ .path = path, .unit = parsed.unit }});
-    for (checked.diagnostics) |diagnostic| try writeDiagnostic(output.err, diagnostic.path, source, diagnostic.span, diagnostic.message);
+    var sources: std.ArrayList(checker.Source) = .empty;
+    for (library.files) |file| {
+        const library_unit = try syntax.parse(arena, file.source);
+        for (library_unit.diagnostics) |diagnostic| try writeDiagnostic(output.err, file.path, file.source, diagnostic.span, diagnostic.message);
+        try sources.append(arena, .{ .path = file.path, .unit = library_unit.unit, .library = true });
+    }
+    try sources.append(arena, .{ .path = path, .unit = parsed.unit });
+    const checked = try checker.check(arena, sources.items);
+    for (checked.diagnostics) |diagnostic| {
+        const diagnostic_source = if (std.mem.eql(u8, diagnostic.path, path)) source else libraryText(diagnostic.path);
+        try writeDiagnostic(output.err, diagnostic.path, diagnostic_source, diagnostic.span, diagnostic.message);
+    }
     if (checked.diagnostics.len > 0) return 1;
 
     const main = checked.main orelse {
@@ -27,17 +38,22 @@ pub fn runSource(gpa: std.mem.Allocator, io: std.Io, path: []const u8, source: [
         return 1;
     };
     const program = try lower.lower(arena, checked.program, main);
-    var vm = try Vm.init(gpa, io, &program, output.out);
+    var vm = try Vm.init(gpa, io, &program, output.out, output.err);
     defer vm.deinit();
     vm.runMain() catch |err| switch (err) {
         error.JavaThrow => {
             try output.out.flush();
-            try vm.writeStackTrace(output.err);
+            try vm.writeUncaught(output.err);
             return 1;
         },
         else => return err,
     };
     return 0;
+}
+
+fn libraryText(path: []const u8) []const u8 {
+    for (library.files) |file| if (std.mem.eql(u8, file.path, path)) return file.source;
+    return "";
 }
 
 fn writeDiagnostic(w: *std.Io.Writer, path: []const u8, source: []const u8, span: syntax.ast.Span, message: []const u8) !void {

@@ -17,15 +17,35 @@ const fromF64 = vm_module.fromF64;
 
 pub fn invoke(vm: *Vm, native: builtins.Native, args: []const u64) Error!u64 {
     switch (native) {
-        .print_boolean, .println_boolean => try vm.out.writeAll(if (args[1] != 0) "true" else "false"),
-        .print_char, .println_char => try writeUtf16(vm.out, &.{@truncate(args[1])}),
-        .print_int, .println_int => try vm.out.print("{d}", .{asI32(args[1])}),
-        .print_long, .println_long => try vm.out.print("{d}", .{asI64(args[1])}),
-        .print_float, .println_float => try writeFloat(vm.out, asF32(args[1])),
-        .print_double, .println_double => try writeFloat(vm.out, asF64(args[1])),
+        .object_init => {},
+        .object_to_string => {
+            const object: Ref = @truncate(args[0]);
+            var buffer: [512]u8 = undefined;
+            const text = std.fmt.bufPrint(&buffer, "{s}@{x}", .{ vm.program.classes[vm.heap.classOf(object)].name, vm.identityHash(object) }) catch unreachable;
+            return vm.stringFromAscii(text);
+        },
+        .object_equals => return @intFromBool(@as(u32, @truncate(args[0])) == @as(u32, @truncate(args[1]))),
+        .object_hash_code => return vm.identityHash(@truncate(args[0])),
+        .object_get_class => return try vm.classObject(vm.heap.classOf(@truncate(args[0]))),
+        .class_get_name, .class_get_simple_name => {
+            const class = vm.program.classes[vm.readU32(@truncate(args[0]), 8)];
+            return vm.stringFromAscii(if (native == .class_get_name) class.name else class.simple_name);
+        },
+        .string_to_string => return args[0],
+        .string_hash_code => {
+            var hash: i32 = 0;
+            for (vm.heap.stringUnits(@truncate(args[0]))) |unit| hash = hash *% 31 +% unit;
+            return fromI32(hash);
+        },
+        .print_boolean, .println_boolean => try stream(vm, args).writeAll(if (args[1] != 0) "true" else "false"),
+        .print_char, .println_char => try writeUtf16(stream(vm, args), &.{@truncate(args[1])}),
+        .print_int, .println_int => try stream(vm, args).print("{d}", .{asI32(args[1])}),
+        .print_long, .println_long => try stream(vm, args).print("{d}", .{asI64(args[1])}),
+        .print_float, .println_float => try writeFloat(stream(vm, args), asF32(args[1])),
+        .print_double, .println_double => try writeFloat(stream(vm, args), asF64(args[1])),
         .print_string, .println_string, .print_object, .println_object => {
-            const text = try vm.toStringRef(@truncate(args[1]));
-            try writeUtf16(vm.out, vm.heap.stringUnits(text));
+            const text = try vm.stringOrNull(@truncate(args[1]));
+            try writeUtf16(stream(vm, args), vm.heap.stringUnits(text));
         },
         .println_empty => {},
         .string_length => return vm.heap.stringLength(try receiver(vm, args, "length()")),
@@ -34,7 +54,7 @@ pub fn invoke(vm: *Vm, native: builtins.Native, args: []const u64) Error!u64 {
             const units = vm.heap.stringUnits(try receiver(vm, args, "charAt(int)"));
             const index = asI32(args[1]);
             if (index < 0 or index >= units.len) {
-                return vm.throw("java.lang.StringIndexOutOfBoundsException", "Index {d} out of bounds for length {d}", .{ index, units.len });
+                return vm.throwKind(vm.program.well_known.string_index_exception, "Index {d} out of bounds for length {d}", .{ index, units.len });
             }
             return units[@intCast(index)];
         },
@@ -74,18 +94,19 @@ pub fn invoke(vm: *Vm, native: builtins.Native, args: []const u64) Error!u64 {
         .println_double,
         .println_string,
         .println_object,
-        => try vm.out.writeByte('\n'),
+        => try stream(vm, args).writeByte('\n'),
         else => {},
     }
     return 0;
 }
 
+fn stream(vm: *Vm, args: []const u64) *std.Io.Writer {
+    return if (vm.readU32(@truncate(args[0]), 8) == 1) vm.err else vm.out;
+}
+
 fn receiver(vm: *Vm, args: []const u64, method: []const u8) Error!Ref {
-    const ref: Ref = @truncate(args[0]);
-    if (ref == heap_module.null_ref) {
-        return vm.throw("java.lang.NullPointerException", "Cannot invoke \"String.{s}\" because value is null", .{method});
-    }
-    return ref;
+    _ = method;
+    return vm.nonNull(args[0]);
 }
 
 fn javaMax(a: f64, b: f64) f64 {

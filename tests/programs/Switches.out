@@ -1,0 +1,13 @@
+0: other 
+1: one two 
+2: two 
+3: three-or-four 
+4: three-or-four 
+5: other 
+score 17
+greeting farewell unknown what
+null! | box of 7 | short string hi | long string hello there | int array of 3 | object
+weekday
+fallthrough 5
+20
+1 2 4 5 
