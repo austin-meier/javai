@@ -1,0 +1,46 @@
+const std = @import("std");
+const syntax = @import("syntax.zig");
+const checker = @import("check/checker.zig");
+const lower = @import("vm/lower.zig");
+const Vm = @import("vm/vm.zig").Vm;
+
+pub const Output = struct {
+    out: *std.Io.Writer,
+    err: *std.Io.Writer,
+};
+
+pub fn runSource(gpa: std.mem.Allocator, io: std.Io, path: []const u8, source: []const u8, output: Output) !u8 {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const parsed = try syntax.parse(arena, source);
+    for (parsed.diagnostics) |diagnostic| try writeDiagnostic(output.err, path, source, diagnostic.span, diagnostic.message);
+    if (parsed.diagnostics.len > 0) return 1;
+
+    const checked = try checker.check(arena, &.{.{ .path = path, .unit = parsed.unit }});
+    for (checked.diagnostics) |diagnostic| try writeDiagnostic(output.err, diagnostic.path, source, diagnostic.span, diagnostic.message);
+    if (checked.diagnostics.len > 0) return 1;
+
+    const main = checked.main orelse {
+        try output.err.print("{s}: error: no main method found\n", .{path});
+        return 1;
+    };
+    const program = try lower.lower(arena, checked.program, main);
+    var vm = try Vm.init(gpa, io, &program, output.out);
+    defer vm.deinit();
+    vm.runMain() catch |err| switch (err) {
+        error.JavaThrow => {
+            try output.out.flush();
+            try vm.writeStackTrace(output.err);
+            return 1;
+        },
+        else => return err,
+    };
+    return 0;
+}
+
+fn writeDiagnostic(w: *std.Io.Writer, path: []const u8, source: []const u8, span: syntax.ast.Span, message: []const u8) !void {
+    const at = syntax.location.locate(source, span.start);
+    try w.print("{s}:{d}:{d}: error: {s}\n", .{ path, at.line, at.column, message });
+}

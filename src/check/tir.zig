@@ -1,0 +1,218 @@
+const ast = @import("../syntax/ast.zig");
+const builtins = @import("../builtins.zig");
+const types = @import("types.zig");
+
+pub const Type = types.Type;
+pub const ClassId = types.ClassId;
+pub const MethodId = u32;
+pub const FieldId = u32;
+pub const LocalId = u32;
+pub const TargetId = u32;
+pub const Span = ast.Span;
+
+pub const Program = struct {
+    classes: []const Class,
+    methods: []const Method,
+    fields: []const Field,
+};
+
+pub const Class = struct {
+    name: []const u8,
+    package: []const u8,
+    superclass: ?ClassId,
+    source_path: ?[]const u8,
+    methods: []const MethodId,
+    fields: []const FieldId,
+    static_init: ?MethodId,
+};
+
+pub const Method = struct {
+    name: []const u8,
+    owner: ClassId,
+    static: bool,
+    params: []const Type,
+    return_type: Type,
+    body: Body,
+    span: Span,
+};
+
+pub const Body = union(enum) {
+    native: builtins.Native,
+    code: Code,
+    unchecked,
+};
+
+pub const Code = struct {
+    locals: []const Local,
+    param_count: u32,
+    statements: []const Stmt,
+    target_count: u32,
+};
+
+pub const Local = struct {
+    name: []const u8,
+    type: Type,
+};
+
+pub const Field = struct {
+    name: []const u8,
+    owner: ClassId,
+    type: Type,
+    builtin_value: ?builtins.StaticValue,
+    span: Span,
+};
+
+pub const Stmt = union(enum) {
+    expr: *const Expr,
+    local: LocalInit,
+    block: []const Stmt,
+    @"if": If,
+    loop: Loop,
+    labeled: Labeled,
+    @"break": TargetId,
+    @"continue": TargetId,
+    @"return": ?*const Expr,
+};
+
+pub const LocalInit = struct {
+    local: LocalId,
+    value: ?*const Expr,
+};
+
+pub const If = struct {
+    condition: *const Expr,
+    then: *const Stmt,
+    otherwise: ?*const Stmt,
+};
+
+pub const Loop = struct {
+    target: TargetId,
+    test_first: bool,
+    init: []const Stmt,
+    condition: ?*const Expr,
+    update: []const *const Expr,
+    body: *const Stmt,
+};
+
+pub const Labeled = struct {
+    target: TargetId,
+    body: *const Stmt,
+};
+
+pub const Expr = struct {
+    type: Type,
+    span: Span,
+    kind: Kind,
+
+    pub const Kind = union(enum) {
+        constant: Constant,
+        local: LocalId,
+        static_field: FieldId,
+        convert: *const Expr,
+        unary: Unary,
+        binary: Binary,
+        logical: Logical,
+        concat: []const *const Expr,
+        conditional: Conditional,
+        assign: Assign,
+        compound_assign: CompoundAssign,
+        increment: Increment,
+        call: Call,
+    };
+};
+
+pub const Constant = union(enum) {
+    boolean: bool,
+    char: u16,
+    int: i32,
+    long: i64,
+    float: f32,
+    double: f64,
+    string: []const u16,
+    null,
+};
+
+pub const Unary = struct {
+    op: enum { negate, complement, not },
+    operand: *const Expr,
+};
+
+pub const BinaryOp = enum {
+    add,
+    subtract,
+    multiply,
+    divide,
+    remainder,
+    bit_and,
+    bit_or,
+    bit_xor,
+    shift_left,
+    shift_right,
+    unsigned_shift_right,
+    equal,
+    not_equal,
+    less,
+    less_equal,
+    greater,
+    greater_equal,
+
+    pub fn isComparison(op: BinaryOp) bool {
+        return switch (op) {
+            .equal, .not_equal, .less, .less_equal, .greater, .greater_equal => true,
+            else => false,
+        };
+    }
+
+    pub fn isShift(op: BinaryOp) bool {
+        return op == .shift_left or op == .shift_right or op == .unsigned_shift_right;
+    }
+};
+
+pub const Binary = struct {
+    op: BinaryOp,
+    operand_type: Type,
+    lhs: *const Expr,
+    rhs: *const Expr,
+};
+
+pub const Logical = struct {
+    op: enum { @"and", @"or" },
+    lhs: *const Expr,
+    rhs: *const Expr,
+};
+
+pub const Conditional = struct {
+    condition: *const Expr,
+    then: *const Expr,
+    otherwise: *const Expr,
+};
+
+pub const Target = union(enum) {
+    local: LocalId,
+    static_field: FieldId,
+};
+
+pub const Assign = struct {
+    target: Target,
+    value: *const Expr,
+};
+
+pub const CompoundAssign = struct {
+    target: Target,
+    op: BinaryOp,
+    operation_type: Type,
+    value: *const Expr,
+    concat: bool,
+};
+
+pub const Increment = struct {
+    target: Target,
+    delta: i8,
+    prefix: bool,
+};
+
+pub const Call = struct {
+    method: MethodId,
+    receiver: ?*const Expr,
+    arguments: []const *const Expr,
+};

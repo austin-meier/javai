@@ -1,0 +1,24 @@
+init Control.counter
+Control static block, LIMIT=3
+main starts, counter=100
+gcd 21
+20! = 2432902008176640000
+ackermann(2, 3) = 9
+2 3 5 7 11 13 17 19 23 29 
+0 1 2 10 11 12 20 21 22 
+do-while 8
+collatz 27 steps 111
+in block
+total 70
+false true false 4
+var 42
+n 21
+first other access:
+Other initializing
+42
+42
+hello from Other
+max 7 2.5 -4
+abs 5 -2147483648 0.5
+sqrt 1.4142135623730951 pow 1024.0
+0.0 -0.0
