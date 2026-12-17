@@ -1,7 +1,9 @@
 const std = @import("std");
 const javai = @import("javai");
 
-const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "Objects", "Arrays", "Exceptions", "Switches", "EnumsRecords", "Garbage", "Generics", "Closures", "NestedClasses" };
+const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "Objects", "Arrays", "Exceptions", "Switches", "EnumsRecords", "Garbage", "Generics", "Closures", "NestedClasses", "Reified" };
+
+const superset_programs = [_][]const u8{"Superset"};
 
 const Run = struct {
     exit_code: u8,
@@ -25,6 +27,46 @@ test "programs print exactly what the JDK prints" {
         try std.testing.expectEqual(@as(u8, 0), result.exit_code);
         try std.testing.expectEqualStrings(@embedFile("programs/" ++ name ++ ".out"), result.out);
     }
+}
+
+test "javai superset programs print their expected output" {
+    inline for (superset_programs) |name| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const result = try runProgram(arena.allocator(), name ++ ".javai", @embedFile("programs/" ++ name ++ ".javai"));
+        if (result.err.len > 0) std.debug.print("{s}: {s}\n", .{ name, result.err });
+        try std.testing.expectEqual(@as(u8, 0), result.exit_code);
+        try std.testing.expectEqualStrings(@embedFile("programs/" ++ name ++ ".out"), result.out);
+    }
+}
+
+test "reified generics beyond javac need a .javai file" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try runProgram(arena.allocator(), "Gated.java",
+        \\class Gated {
+        \\    static class Bag<T> {
+        \\        Object[] raw = new Object[2];
+        \\        T[] make() { return new T[2]; }
+        \\        boolean holds(Object other) { return other instanceof T; }
+        \\        Class<T> type() { return T.class; }
+        \\        T[] all() { return (T[]) raw; }
+        \\    }
+        \\    public static void main(String[] args) {
+        \\        Object object = new Bag<String>();
+        \\        boolean exact = object instanceof Bag<String>;
+        \\    }
+        \\}
+    );
+    try std.testing.expectEqual(@as(u8, 1), result.exit_code);
+    try std.testing.expectEqualStrings(
+        \\Gated.java:4:29: error: generic array creation of T[] needs a .javai file
+        \\Gated.java:5:46: error: instanceof T needs a .javai file; javac can't check it at runtime
+        \\Gated.java:6:34: error: T.class needs a .javai file
+        \\Gated.java:7:28: error: cast from Object[] to T[] always fails once T is known at runtime; keep an Object[] and cast each element, or use new T[n] in a .javai file
+        \\Gated.java:11:25: error: instanceof Bag<String> needs a .javai file; javac can't check it at runtime
+        \\
+    , result.err);
 }
 
 test "uncaught exceptions print a stack trace and exit with 1" {
@@ -84,7 +126,7 @@ test "generic type errors are reported with locations" {
         \\        Box<int> primitive = null;
         \\        Box<Number> numbers = new Box<Integer>();
         \\        Object thing = numbers;
-        \\        Box<String> cast = (Box<String>) thing;
+        \\        Box<? extends Number> cast = (Box<? extends Number>) thing;
         \\        Integer a = 1;
         \\        Integer b = 2;
         \\        boolean same = a == b;
@@ -98,7 +140,7 @@ test "generic type errors are reported with locations" {
         \\BadGenerics.java:5:9: error: wrong number of type arguments for Box; required 1
         \\BadGenerics.java:6:13: error: type argument cannot be a primitive type (use a box like Integer)
         \\BadGenerics.java:7:31: error: incompatible types: Box<Integer> cannot be converted to Box<Number>
-        \\BadGenerics.java:9:28: error: unchecked cast from Object to Box<String> isn't allowed; the type arguments can't be verified at runtime
+        \\BadGenerics.java:9:38: error: unchecked cast from Object to Box<? extends Number> isn't allowed; the type arguments can't be verified at runtime
         \\BadGenerics.java:12:24: error: '==' on boxed Integer values compares identity; use equals() or unbox first
         \\BadGenerics.java:13:23: error: incompatible types: Integer cannot be converted to String
         \\

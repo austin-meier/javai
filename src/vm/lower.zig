@@ -14,6 +14,7 @@ const ElementKind = bytecode.ElementKind;
 pub fn lower(arena: Allocator, program: tir.Program, main: tir.MethodId) Allocator.Error!bytecode.Program {
     var lowering = try Lowering.init(arena, program);
     for (0..program.classes.len) |id| try lowering.buildClass(@intCast(id));
+    for (0..program.classes.len) |id| try lowering.buildTemplates(@intCast(id));
     const functions = try arena.alloc(bytecode.Function, program.methods.len);
     for (program.methods, functions) |method, *function| {
         function.* = switch (method.body) {
@@ -90,6 +91,8 @@ const Lowering = struct {
     classes: std.ArrayList(bytecode.Class) = .empty,
     states: []BuildState,
     array_classes: std.StringHashMapUnmanaged(u32) = .empty,
+    instantiations: std.StringHashMapUnmanaged(u32) = .empty,
+    var_indices: std.AutoHashMapUnmanaged(*const types.TypeVar, u32) = .empty,
     field_offsets: []u32,
     method_slots: []?u32,
 
@@ -196,6 +199,7 @@ const Lowering = struct {
             .itable = itable.items,
             .element = null,
             .element_class = null,
+            .param_count = @intCast(class.type_params.len),
         };
         l.states[id] = .done;
     }
@@ -222,7 +226,15 @@ const Lowering = struct {
             .long => "J",
             .float => "F",
             .double => "D",
-            .class => |class_type| std.fmt.allocPrint(l.arena, "L{s};", .{l.program.classes[class_type.id].binary_name}),
+            .class => |class_type| {
+                if (class_type.args.len == 0) return std.fmt.allocPrint(l.arena, "L{s};", .{l.program.classes[class_type.id].binary_name});
+                var text: std.ArrayList(u8) = .empty;
+                try text.print(l.arena, "L{s}<", .{l.program.classes[class_type.id].binary_name});
+                for (class_type.args) |arg| try text.appendSlice(l.arena, try l.descriptor(arg));
+                try text.appendSlice(l.arena, ">;");
+                return text.items;
+            },
+            .type_var, .wildcard => "Ljava.lang.Object;",
             .array => |element| std.fmt.allocPrint(l.arena, "[{s}", .{try l.descriptor(element.*)}),
             else => unreachable,
         };
@@ -230,10 +242,68 @@ const Lowering = struct {
 
     fn runtimeClass(l: *Lowering, t: Type) Allocator.Error!u32 {
         return switch (t) {
-            .class => |class_type| class_type.id,
+            .class => |class_type| l.instantiationClass(class_type),
             .array => |element| l.arrayClass(element.*),
+            .type_var, .wildcard => types.object_id,
             else => unreachable,
         };
+    }
+
+    fn instantiationClass(l: *Lowering, class_type: types.ClassType) Allocator.Error!u32 {
+        if (class_type.args.len == 0) return class_type.id;
+        for (class_type.args) |arg| if (arg == .wildcard or arg == .type_var) return class_type.id;
+        const key = try l.descriptor(.{ .class = class_type });
+        if (l.instantiations.get(key)) |existing| return existing;
+        const args = try l.arena.alloc(u32, class_type.args.len);
+        for (class_type.args, args) |arg, *slot| slot.* = try l.runtimeClass(arg);
+        var instantiation = l.classes.items[class_type.id];
+        instantiation.base = class_type.id;
+        instantiation.args = args;
+        const id: u32 = @intCast(l.classes.items.len);
+        try l.classes.append(l.arena, instantiation);
+        try l.instantiations.put(l.arena, key, id);
+        return id;
+    }
+
+    fn variableIndex(l: *Lowering, variable: *const types.TypeVar) Allocator.Error!u32 {
+        const entry = try l.var_indices.getOrPut(l.arena, variable);
+        if (!entry.found_existing) entry.value_ptr.* = @intCast(l.var_indices.count() - 1);
+        return entry.value_ptr.*;
+    }
+
+    fn buildTemplates(l: *Lowering, id: tir.ClassId) Allocator.Error!void {
+        const class = l.program.classes[id];
+        const templates = try l.arena.alloc(bytecode.VarTemplate, class.var_types.len);
+        for (class.var_types, templates) |entry, *slot| {
+            slot.* = .{ .variable = try l.variableIndex(entry.variable), .template = try l.template(entry.type, class.type_params) };
+        }
+        l.classes.items[id].templates = templates;
+    }
+
+    fn template(l: *Lowering, t: Type, params: []const *const types.TypeVar) Allocator.Error!bytecode.Template {
+        switch (t) {
+            .type_var => |variable| {
+                const index = std.mem.indexOfScalar(*const types.TypeVar, params, variable) orelse return .{ .fixed = types.object_id };
+                return .{ .param = @intCast(index) };
+            },
+            .class => |class_type| {
+                var dynamic = false;
+                for (class_type.args) |arg| if (mentionsAny(arg)) {
+                    dynamic = true;
+                };
+                if (!dynamic) return .{ .fixed = try l.runtimeClass(t) };
+                const args = try l.arena.alloc(bytecode.Template, class_type.args.len);
+                for (class_type.args, args) |arg, *slot| slot.* = try l.template(arg, params);
+                return .{ .instantiate = .{ .class = class_type.id, .args = args } };
+            },
+            .array => |element| {
+                if (!mentionsAny(element.*)) return .{ .fixed = try l.runtimeClass(t) };
+                const inner = try l.arena.create(bytecode.Template);
+                inner.* = try l.template(element.*, params);
+                return .{ .array = inner };
+            },
+            else => return .{ .fixed = types.object_id },
+        }
     }
 
     fn arrayClass(l: *Lowering, element: Type) Allocator.Error!u32 {
@@ -357,6 +427,23 @@ const Lowering = struct {
         };
     }
 };
+
+fn isDynamic(runtime: ?tir.RuntimeType) bool {
+    const known = runtime orelse return false;
+    return known != .fixed;
+}
+
+fn mentionsAny(t: Type) bool {
+    return switch (t) {
+        .type_var => true,
+        .class => |class_type| for (class_type.args) |arg| {
+            if (mentionsAny(arg)) break true;
+        } else false,
+        .array => |element| mentionsAny(element.*),
+        .wildcard => |wildcard| wildcard.kind != .unbounded and mentionsAny(wildcard.bound),
+        else => false,
+    };
+}
 
 fn implementationIn(implementations: []const tir.Implementation, interface_method: tir.MethodId) ?u32 {
     for (implementations) |entry| if (entry.interface_method == interface_method) return entry.method;
@@ -842,7 +929,14 @@ const Builder = struct {
                 const dest = b.into(want);
                 const mark = b.next_reg;
                 try b.ensureInit(new.class);
-                try b.emit(.{ .op = .new_object, .a = dest, .b = @intCast(new.class) });
+                if (new.runtime) |runtime| {
+                    if (runtime == .fixed) {
+                        try b.emit(.{ .op = .new_object, .a = dest, .b = @intCast(try b.l.runtimeClass(runtime.fixed)) });
+                    } else {
+                        const class = try b.lowerRuntimeType(runtime, null);
+                        try b.emit(.{ .op = .new_object_dyn, .a = dest, .b = class });
+                    }
+                } else try b.emit(.{ .op = .new_object, .a = dest, .b = @intCast(new.class) });
                 const first = b.temps(1 + new.arguments.len);
                 try b.emit(.{ .op = .mov, .a = first, .b = dest });
                 for (new.arguments, 0..) |argument, index| _ = try b.lowerExpr(argument, @intCast(first + 1 + index));
@@ -853,6 +947,15 @@ const Builder = struct {
             .new_array => |new| {
                 const dest = b.into(want);
                 const mark = b.next_reg;
+                if (new.element) |element| if (element != .fixed) {
+                    const element_class = try b.lowerRuntimeType(element, null);
+                    const array_class = b.temp();
+                    try b.emit(.{ .op = .array_class, .a = array_class, .b = element_class });
+                    const length = try b.lowerExpr(new.lengths[0], null);
+                    try b.emit(.{ .op = .new_array_dyn, .a = dest, .b = array_class, .c = length });
+                    b.next_reg = mark;
+                    return dest;
+                };
                 const class = try b.l.runtimeClass(value.type);
                 const first = b.temps(new.lengths.len);
                 for (new.lengths, 0..) |length, index| _ = try b.lowerExpr(length, @intCast(first + index));
@@ -887,7 +990,10 @@ const Builder = struct {
                 const dest = b.into(want);
                 const mark = b.next_reg;
                 const operand = try b.lowerExpr(test_expr.operand, null);
-                try b.emit(.{ .op = .instanceof, .a = dest, .b = @intCast(try b.l.runtimeClass(test_expr.target)), .c = operand });
+                if (test_expr.runtime) |runtime| {
+                    const class = try b.lowerRuntimeType(runtime, null);
+                    try b.emit(.{ .op = .instanceof_dyn, .a = dest, .b = class, .c = operand });
+                } else try b.emit(.{ .op = .instanceof, .a = dest, .b = @intCast(try b.l.runtimeClass(test_expr.target)), .c = operand });
                 if (test_expr.binding) |binding| try b.emit(.{ .op = .mov, .a = @intCast(binding), .b = operand });
                 b.next_reg = mark;
                 return dest;
@@ -897,6 +1003,31 @@ const Builder = struct {
                 const mark = b.next_reg;
                 const source = try b.lowerExpr(operand, null);
                 try b.emit(.{ .op = .checkcast, .a = dest, .b = @intCast(try b.l.runtimeClass(value.type)), .c = source });
+                b.next_reg = mark;
+                return dest;
+            },
+            .cast_runtime => |cast| {
+                const dest = b.into(want);
+                const mark = b.next_reg;
+                const source = try b.lowerExpr(cast.operand, null);
+                const class = try b.lowerRuntimeType(cast.target, null);
+                try b.emit(.{ .op = .checkcast_dyn, .a = dest, .b = class, .c = source });
+                b.next_reg = mark;
+                return dest;
+            },
+            .type_arg => |type_arg| {
+                const dest = b.into(want);
+                const mark = b.next_reg;
+                const object = try b.lowerExpr(type_arg.object, null);
+                try b.emit(.{ .op = .type_arg, .a = dest, .b = object, .c = @intCast(try b.l.variableIndex(type_arg.variable)) });
+                b.next_reg = mark;
+                return dest;
+            },
+            .class_literal => |runtime| {
+                const dest = b.into(want);
+                const mark = b.next_reg;
+                const class = try b.lowerRuntimeType(runtime, null);
+                try b.emit(.{ .op = .class_object, .a = dest, .b = class });
                 b.next_reg = mark;
                 return dest;
             },
@@ -1145,14 +1276,46 @@ const Builder = struct {
         return dest;
     }
 
+    fn lowerRuntimeType(b: *Builder, runtime: tir.RuntimeType, want: ?Reg) Allocator.Error!Reg {
+        switch (runtime) {
+            .fixed => |t| {
+                const dest = b.into(want);
+                try b.loadInt(dest, @intCast(try b.l.runtimeClass(t)));
+                return dest;
+            },
+            .dynamic => |value| return b.lowerExpr(value, want),
+            .instantiate => |instantiate| {
+                const dest = b.into(want);
+                const mark = b.next_reg;
+                const first = b.temps(instantiate.args.len);
+                for (instantiate.args, 0..) |arg, index| _ = try b.lowerRuntimeType(arg, @intCast(first + index));
+                try b.emit(.{ .op = .instantiate, .a = dest, .b = @intCast(instantiate.class), .c = first });
+                try b.emit(.{ .op = .data, .a = @intCast(instantiate.args.len) });
+                b.next_reg = mark;
+                return dest;
+            },
+            .array => |element| {
+                const dest = b.into(want);
+                const mark = b.next_reg;
+                const element_class = try b.lowerRuntimeType(element.*, null);
+                try b.emit(.{ .op = .array_class, .a = dest, .b = element_class });
+                b.next_reg = mark;
+                return dest;
+            },
+        }
+    }
+
     fn lowerCall(b: *Builder, invocation: tir.Call, want: ?Reg) Allocator.Error!Reg {
         const dest = b.into(want);
         const mark = b.next_reg;
         const receiver_count: usize = if (invocation.receiver != null) 1 else 0;
-        const first = b.temps(receiver_count + invocation.arguments.len);
+        const first = b.temps(receiver_count + invocation.arguments.len + invocation.type_arguments.len);
         if (invocation.receiver) |receiver| _ = try b.lowerExpr(receiver, first);
         for (invocation.arguments, 0..) |argument, index| {
             _ = try b.lowerExpr(argument, @intCast(first + receiver_count + index));
+        }
+        for (invocation.type_arguments, 0..) |runtime, index| {
+            _ = try b.lowerRuntimeType(runtime, @intCast(first + receiver_count + invocation.arguments.len + index));
         }
         const method = b.l.program.methods[invocation.method];
         switch (invocation.dispatch) {
@@ -1206,17 +1369,17 @@ fn readsLocal(value: *const tir.Expr, local: tir.LocalId) bool {
         .conditional => |conditional| readsLocal(conditional.condition, local) or readsLocal(conditional.then, local) or readsLocal(conditional.otherwise, local),
         .field => |access| readsLocal(access.object, local),
         .index => |index| readsLocal(index.array, local) or readsLocal(index.index, local),
-        .instanceof, .switch_value => true,
+        .instanceof, .switch_value, .cast_runtime, .type_arg, .class_literal => true,
         .concat, .array_literal => |parts| for (parts) |part| {
             if (readsLocal(part, local)) break true;
         } else false,
-        .call => |invocation| for (invocation.arguments) |argument| {
+        .call => |invocation| invocation.type_arguments.len > 0 or for (invocation.arguments) |argument| {
             if (readsLocal(argument, local)) break true;
         } else if (invocation.receiver) |receiver| readsLocal(receiver, local) else false,
-        .new_object => |new| for (new.arguments) |argument| {
+        .new_object => |new| isDynamic(new.runtime) or for (new.arguments) |argument| {
             if (readsLocal(argument, local)) break true;
         } else false,
-        .new_array => |new| for (new.lengths) |length| {
+        .new_array => |new| isDynamic(new.element) or for (new.lengths) |length| {
             if (readsLocal(length, local)) break true;
         } else false,
     };
@@ -1244,17 +1407,17 @@ fn writesLocals(value: *const tir.Expr) bool {
         .conditional => |conditional| writesLocals(conditional.condition) or writesLocals(conditional.then) or writesLocals(conditional.otherwise),
         .field => |access| writesLocals(access.object),
         .index => |index| writesLocals(index.array) or writesLocals(index.index),
-        .instanceof, .switch_value => true,
+        .instanceof, .switch_value, .cast_runtime, .type_arg, .class_literal => true,
         .concat, .array_literal => |parts| for (parts) |part| {
             if (writesLocals(part)) break true;
         } else false,
-        .call => |invocation| for (invocation.arguments) |argument| {
+        .call => |invocation| invocation.type_arguments.len > 0 or for (invocation.arguments) |argument| {
             if (writesLocals(argument)) break true;
         } else false,
-        .new_object => |new| for (new.arguments) |argument| {
+        .new_object => |new| isDynamic(new.runtime) or for (new.arguments) |argument| {
             if (writesLocals(argument)) break true;
         } else false,
-        .new_array => |new| for (new.lengths) |length| {
+        .new_array => |new| isDynamic(new.element) or for (new.lengths) |length| {
             if (writesLocals(length)) break true;
         } else false,
     };

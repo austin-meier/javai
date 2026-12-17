@@ -31,6 +31,34 @@ pub const Class = struct {
     static_init: ?MethodId,
     type_params: []const *const types.TypeVar,
     implementations: []const Implementation,
+    var_types: []const VarType,
+};
+
+pub const VarType = struct {
+    variable: *const types.TypeVar,
+    type: Type,
+};
+
+pub const RuntimeType = union(enum) {
+    fixed: Type,
+    dynamic: *const Expr,
+    instantiate: Instantiate,
+    array: *const RuntimeType,
+
+    pub const Instantiate = struct {
+        class: ClassId,
+        args: []const RuntimeType,
+    };
+};
+
+pub const TypeArg = struct {
+    object: *const Expr,
+    variable: *const types.TypeVar,
+};
+
+pub const CastRuntime = struct {
+    operand: *const Expr,
+    target: RuntimeType,
 };
 
 pub const Implementation = struct {
@@ -200,6 +228,9 @@ pub const Expr = struct {
         array_literal: []const *const Expr,
         instanceof: InstanceOf,
         cast: *const Expr,
+        cast_runtime: CastRuntime,
+        type_arg: TypeArg,
+        class_literal: RuntimeType,
         switch_value: *const Switch,
     };
 };
@@ -313,20 +344,24 @@ pub const Call = struct {
     dispatch: Dispatch,
     receiver: ?*const Expr,
     arguments: []const *const Expr,
+    type_arguments: []const RuntimeType = &.{},
 };
 
 pub const NewObject = struct {
     class: ClassId,
     constructor: MethodId,
     arguments: []const *const Expr,
+    runtime: ?RuntimeType = null,
 };
 
 pub const NewArray = struct {
     lengths: []const *const Expr,
+    element: ?RuntimeType = null,
 };
 
 pub const InstanceOf = struct {
     operand: *const Expr,
     target: Type,
     binding: ?LocalId,
+    runtime: ?RuntimeType = null,
 };

@@ -1,0 +1,11 @@
+a
+[Ljava.lang.String;
+java.lang.String
+true false
+true false
+caught class java.lang.String cannot be cast to class java.lang.Integer
+store blocked java.lang.Integer
+3z
+[Ljava.lang.Integer;
+[LSuperset$Bag;
+true false

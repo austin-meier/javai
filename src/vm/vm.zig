@@ -34,7 +34,11 @@ pub const Vm = struct {
     statics: []u64,
     class_states: []ClassState,
     string_refs: []Ref,
-    class_objects: []Ref,
+    class_objects: std.ArrayList(Ref),
+    classes: std.ArrayList(bytecode.Class),
+    class_arena: std.heap.ArenaAllocator,
+    instances: std.StringHashMapUnmanaged(u32) = .empty,
+    arrays_of: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     registers: std.ArrayList(u64) = .empty,
     frames: std.ArrayList(Frame) = .empty,
     thrown: Ref = 0,
@@ -48,8 +52,10 @@ pub const Vm = struct {
         @memset(statics, 0);
         const class_states = try gpa.alloc(ClassState, program.classes.len);
         @memset(class_states, .uninitialized);
-        const class_objects = try gpa.alloc(Ref, program.classes.len);
-        @memset(class_objects, 0);
+        var class_objects: std.ArrayList(Ref) = .empty;
+        try class_objects.appendNTimes(gpa, 0, program.classes.len);
+        var classes: std.ArrayList(bytecode.Class) = .empty;
+        try classes.appendSlice(gpa, program.classes);
         const string_refs = try gpa.alloc(Ref, program.strings.len);
         for (program.strings, string_refs) |units, *ref| ref.* = try heap.newString(types.string_id, units);
         return .{
@@ -63,7 +69,95 @@ pub const Vm = struct {
             .class_states = class_states,
             .string_refs = string_refs,
             .class_objects = class_objects,
+            .classes = classes,
+            .class_arena = .init(gpa),
         };
+    }
+
+    pub fn prepare(vm: *Vm) Allocator.Error!void {
+        const static_count = vm.classes.items.len;
+        for (0..static_count) |id| {
+            const class = vm.classes.items[id];
+            if (class.kind == .array and class.element.? == .ref) try vm.arrays_of.put(vm.gpa, class.element_class.?, @intCast(id));
+            if (class.base) |base| try vm.instances.put(vm.gpa, try vm.instanceKey(base, class.args), @intCast(id));
+        }
+        for (0..static_count) |id| {
+            const class = vm.classes.items[id];
+            if (class.base) |base| {
+                vm.classes.items[id].bindings = try vm.bindingsFor(base, class.args);
+            } else if (class.param_count == 0) {
+                vm.classes.items[id].bindings = try vm.bindingsFor(@intCast(id), &.{});
+            }
+        }
+    }
+
+    fn instanceKey(vm: *Vm, base: u32, args: []const u32) Allocator.Error![]const u8 {
+        const key = try vm.class_arena.allocator().alloc(u32, args.len + 1);
+        key[0] = base;
+        @memcpy(key[1..], args);
+        return std.mem.sliceAsBytes(key);
+    }
+
+    fn bindingsFor(vm: *Vm, generic: u32, args: []const u32) Allocator.Error![]const bytecode.Binding {
+        const templates = vm.classes.items[generic].templates;
+        const bindings = try vm.class_arena.allocator().alloc(bytecode.Binding, templates.len);
+        for (templates, bindings) |entry, *slot| slot.* = .{ .variable = entry.variable, .class = try vm.evaluate(entry.template, args) };
+        return bindings;
+    }
+
+    fn evaluate(vm: *Vm, template: bytecode.Template, args: []const u32) Allocator.Error!u32 {
+        return switch (template) {
+            .param => |index| if (index < args.len) args[index] else types.object_id,
+            .fixed => |id| id,
+            .array => |inner| vm.arrayOf(try vm.evaluate(inner.*, args)),
+            .instantiate => |generic| {
+                var values: [16]u32 = undefined;
+                for (generic.args, values[0..generic.args.len]) |arg, *slot| slot.* = try vm.evaluate(arg, args);
+                return vm.instantiate(generic.class, values[0..generic.args.len]);
+            },
+        };
+    }
+
+    pub fn instantiate(vm: *Vm, base: u32, args: []const u32) Allocator.Error!u32 {
+        var buffer: [17]u32 = undefined;
+        buffer[0] = base;
+        @memcpy(buffer[1..][0..args.len], args);
+        if (vm.instances.get(std.mem.sliceAsBytes(buffer[0 .. args.len + 1]))) |existing| return existing;
+        const key = try vm.instanceKey(base, args);
+        const owned = try vm.class_arena.allocator().dupe(u32, args);
+        var class = vm.classes.items[base];
+        class.base = base;
+        class.args = owned;
+        class.bindings = &.{};
+        const id: u32 = @intCast(vm.classes.items.len);
+        try vm.classes.append(vm.gpa, class);
+        try vm.class_objects.append(vm.gpa, 0);
+        try vm.instances.put(vm.gpa, key, id);
+        vm.classes.items[id].bindings = try vm.bindingsFor(base, owned);
+        return id;
+    }
+
+    pub fn arrayOf(vm: *Vm, element_id: u32) Allocator.Error!u32 {
+        if (vm.arrays_of.get(element_id)) |existing| return existing;
+        const element_class = vm.classes.items[element_id];
+        var class = vm.classes.items[vm.program.well_known.string_array_class];
+        const arena = vm.class_arena.allocator();
+        class.name = if (element_class.kind == .array)
+            try std.fmt.allocPrint(arena, "[{s}", .{element_class.name})
+        else
+            try std.fmt.allocPrint(arena, "[L{s};", .{element_class.name});
+        class.simple_name = try std.fmt.allocPrint(arena, "{s}[]", .{element_class.simple_name});
+        class.element_class = element_id;
+        const id: u32 = @intCast(vm.classes.items.len);
+        try vm.classes.append(vm.gpa, class);
+        try vm.class_objects.append(vm.gpa, 0);
+        try vm.arrays_of.put(vm.gpa, element_id, id);
+        return id;
+    }
+
+    fn bindingOf(vm: *const Vm, class: u32, variable: u32) ?u32 {
+        for (vm.classes.items[class].bindings) |binding| if (binding.variable == variable) return binding.class;
+        return null;
     }
 
     pub fn deinit(vm: *Vm) void {
@@ -71,7 +165,11 @@ pub const Vm = struct {
         vm.gpa.free(vm.statics);
         vm.gpa.free(vm.class_states);
         vm.gpa.free(vm.string_refs);
-        vm.gpa.free(vm.class_objects);
+        vm.class_objects.deinit(vm.gpa);
+        vm.classes.deinit(vm.gpa);
+        vm.instances.deinit(vm.gpa);
+        vm.arrays_of.deinit(vm.gpa);
+        vm.class_arena.deinit();
         vm.registers.deinit(vm.gpa);
         vm.frames.deinit(vm.gpa);
     }
@@ -93,7 +191,7 @@ pub const Vm = struct {
         if (vm.callJava(vm.program.well_known.describe_function, &.{thrown})) |description| {
             try natives.writeUtf16(w, vm.heap.stringUnits(@truncate(description)));
         } else |err| switch (err) {
-            error.JavaThrow => try w.writeAll(vm.program.classes[vm.heap.classOf(thrown)].name),
+            error.JavaThrow => try w.writeAll(vm.classes.items[vm.heap.classOf(thrown)].name),
             else => return err,
         }
         try w.writeByte('\n');
@@ -103,7 +201,7 @@ pub const Vm = struct {
         for (0..length) |index| {
             const function_id = std.mem.readInt(u32, vm.heap.arrayElements(backtrace)[index * 4 ..][0..4], .little);
             const function = vm.program.functions[function_id];
-            const class = vm.program.classes[function.class];
+            const class = vm.classes.items[function.class];
             const file = if (class.source_path) |path| std.fs.path.basename(path) else "Unknown Source";
             try w.print("\tat {s}.{s}({s})\n", .{ class.name, function.name, file });
         }
@@ -131,8 +229,8 @@ pub const Vm = struct {
 
     fn initClass(vm: *Vm, class: u32) Error!void {
         if (vm.class_states[class] != .uninitialized) return;
-        if (vm.program.classes[class].superclass) |super| try vm.initClass(super);
-        const static_init = vm.program.classes[class].static_init orelse {
+        if (vm.classes.items[class].superclass) |super| try vm.initClass(super);
+        const static_init = vm.classes.items[class].static_init orelse {
             vm.class_states[class] = .initialized;
             return;
         };
@@ -166,13 +264,13 @@ pub const Vm = struct {
     }
 
     pub fn classObject(vm: *Vm, class: u32) Allocator.Error!Ref {
-        if (vm.class_objects[class] == 0) {
+        if (vm.class_objects.items[class] == 0) {
             const class_class = vm.program.well_known.class_class;
-            const object = try vm.heap.allocate(class_class, vm.program.classes[class_class].instance_size - 8);
+            const object = try vm.heap.allocate(class_class, vm.classes.items[class_class].instance_size - 8);
             vm.writeU32(object, vm.program.well_known.class_id_offset, class);
-            vm.class_objects[class] = object;
+            vm.class_objects.items[class] = object;
         }
-        return vm.class_objects[class];
+        return vm.class_objects.items[class];
     }
 
     pub fn readU32(vm: *const Vm, object: Ref, offset: u32) u32 {
@@ -193,7 +291,7 @@ pub const Vm = struct {
         var buffer: [256]u8 = undefined;
         const text = std.fmt.bufPrint(&buffer, message_format, args) catch buffer[0..];
         const message: Ref = if (text.len == 0) 0 else try vm.heap.newStringFromAscii(types.string_id, text);
-        const exception = try vm.heap.allocate(class, vm.program.classes[class].instance_size - 8);
+        const exception = try vm.heap.allocate(class, vm.classes.items[class].instance_size - 8);
         vm.writeU32(exception, vm.program.well_known.throwable_message_offset, message);
         return vm.raise(exception);
     }
@@ -220,9 +318,19 @@ pub const Vm = struct {
 
     pub fn isInstance(vm: *const Vm, from: u32, to: u32) bool {
         if (from == to or to == types.object_id) return true;
-        const classes = vm.program.classes;
+        const classes = vm.classes.items;
         const source = classes[from];
         const target = classes[to];
+        if (target.base) |base| {
+            if (!vm.isInstance(from, base)) return false;
+            for (classes[base].templates) |entry| {
+                if (entry.template != .param) continue;
+                const actual = vm.bindingOf(from, entry.variable) orelse return false;
+                if (actual != target.args[entry.template.param]) return false;
+            }
+            return true;
+        }
+        if (source.base == to) return true;
         switch (target.kind) {
             .interface => return std.mem.indexOfScalar(u32, source.interfaces, to) != null,
             .array => {
@@ -278,7 +386,7 @@ pub const Vm = struct {
             return;
         }
         if (function.abstract) return vm.throwKind(vm.program.well_known.abstract_method_error, "{s}", .{function.name});
-        if (function.code.len == 0) std.debug.panic("{s}.{s} was never checked", .{ vm.program.classes[function.class].name, function.name });
+        if (function.code.len == 0) std.debug.panic("{s}.{s} was never checked", .{ vm.classes.items[function.class].name, function.name });
         if (function.instance) _ = try vm.nonNull(vm.registers.items[first_arg]);
         try vm.pushFrame(function_id, dest, null);
         const base = vm.frames.items[vm.frames.items.len - 1].base;
@@ -293,10 +401,10 @@ pub const Vm = struct {
         for (vm.registers.items) |value| try vm.markCandidate(&pending, value);
         for (vm.statics) |value| try vm.markCandidate(&pending, value);
         for (vm.string_refs) |ref| try vm.markRef(&pending, ref);
-        for (vm.class_objects) |ref| try vm.markRef(&pending, ref);
+        for (vm.class_objects.items) |ref| try vm.markRef(&pending, ref);
         try vm.markRef(&pending, vm.thrown);
         while (pending.pop()) |ref| {
-            const class = vm.program.classes[vm.heap.classOf(ref)];
+            const class = vm.classes.items[vm.heap.classOf(ref)];
             if (class.kind == .array) {
                 if (class.element.? != .ref) continue;
                 const elements = vm.heap.arrayElements(ref);
@@ -327,7 +435,7 @@ pub const Vm = struct {
     fn objectWords(vm: *const Vm, ref: Ref) u32 {
         const class_id = vm.heap.classOf(ref);
         if (class_id == heap_module.free_class) return vm.heap.header(ref).hash;
-        const class = vm.program.classes[class_id];
+        const class = vm.classes.items[class_id];
         const bytes: usize = if (class.kind == .array)
             bytecode.array_header_size + @as(usize, vm.heap.arrayLength(ref)) * class.element.?.size()
         else if (class_id == types.string_id)
@@ -488,7 +596,7 @@ pub const Vm = struct {
                 .put_field_32 => std.mem.writeInt(u32, (try vm.fieldBytes(r[b], c))[0..4], @truncate(r[a]), .little),
                 .put_field_64 => std.mem.writeInt(u64, (try vm.fieldBytes(r[b], c))[0..8], r[a], .little),
 
-                .new_object => r[a] = try vm.heap.allocate(b, vm.program.classes[b].instance_size - 8),
+                .new_object => r[a] = try vm.heap.allocate(b, vm.classes.items[b].instance_size - 8),
                 .new_array => r[a] = try vm.newArray(b, asI32(r[c])),
                 .new_multi_array => {
                     const count = function.code[frame.pc].a;
@@ -512,10 +620,10 @@ pub const Vm = struct {
                     const slot = try vm.element(r[b], r[c], 4);
                     const value: Ref = @truncate(r[a]);
                     if (value != 0) {
-                        const element_class = vm.program.classes[vm.heap.classOf(@truncate(r[b]))].element_class.?;
+                        const element_class = vm.classes.items[vm.heap.classOf(@truncate(r[b]))].element_class.?;
                         const value_class = vm.heap.classOf(value);
                         if (!vm.isInstance(value_class, element_class)) {
-                            return vm.throwKind(vm.program.well_known.array_store_exception, "{s}", .{vm.program.classes[value_class].name});
+                            return vm.throwKind(vm.program.well_known.array_store_exception, "{s}", .{vm.classes.items[value_class].name});
                         }
                     }
                     std.mem.writeInt(u32, slot[0..4], value, .little);
@@ -528,22 +636,50 @@ pub const Vm = struct {
                 .checkcast => {
                     const ref: Ref = @truncate(r[c]);
                     if (ref != 0 and !vm.isInstance(vm.heap.classOf(ref), b)) {
-                        const classes = vm.program.classes;
+                        const classes = vm.classes.items;
                         return vm.throwKind(vm.program.well_known.class_cast_exception, "class {s} cannot be cast to class {s}", .{ classes[vm.heap.classOf(ref)].name, classes[b].name });
                     }
                     r[a] = ref;
                 },
                 .null_check => _ = try vm.nonNull(r[a]),
+                .type_arg => r[a] = vm.bindingOf(vm.heap.classOf(try vm.nonNull(r[b])), c) orelse types.object_id,
+                .instantiate => {
+                    const count = function.code[frame.pc].a;
+                    frame.pc += 1;
+                    var args: [16]u32 = undefined;
+                    for (r[c..][0..count], args[0..count]) |value, *slot| slot.* = @truncate(value);
+                    r[a] = try vm.instantiate(b, args[0..count]);
+                },
+                .array_class => r[a] = try vm.arrayOf(@truncate(r[b])),
+                .new_object_dyn => {
+                    const class: u32 = @truncate(r[b]);
+                    r[a] = try vm.heap.allocate(class, vm.classes.items[class].instance_size - 8);
+                },
+                .new_array_dyn => r[a] = try vm.newArray(@truncate(r[b]), asI32(r[c])),
+                .instanceof_dyn => {
+                    const ref: Ref = @truncate(r[c]);
+                    r[a] = @intFromBool(ref != 0 and vm.isInstance(vm.heap.classOf(ref), @truncate(r[b])));
+                },
+                .checkcast_dyn => {
+                    const ref: Ref = @truncate(r[c]);
+                    const class: u32 = @truncate(r[b]);
+                    if (ref != 0 and !vm.isInstance(vm.heap.classOf(ref), class)) {
+                        const classes = vm.classes.items;
+                        return vm.throwKind(vm.program.well_known.class_cast_exception, "class {s} cannot be cast to class {s}", .{ classes[vm.heap.classOf(ref)].name, classes[class].name });
+                    }
+                    r[a] = ref;
+                },
+                .class_object => r[a] = try vm.classObject(@truncate(r[b])),
 
                 .call => try vm.invoke(b, frame.base + a, frame.base + c),
                 .call_virtual => {
                     const receiver = try vm.nonNull(r[c]);
-                    const function_id = vm.program.classes[vm.heap.classOf(receiver)].vtable[b];
+                    const function_id = vm.classes.items[vm.heap.classOf(receiver)].vtable[b];
                     try vm.invoke(function_id, frame.base + a, frame.base + c);
                 },
                 .call_interface => {
                     const receiver = try vm.nonNull(r[c]);
-                    const class = vm.program.classes[vm.heap.classOf(receiver)];
+                    const class = vm.classes.items[vm.heap.classOf(receiver)];
                     const function_id = for (class.itable) |entry| {
                         if (entry.method == b) break entry.function;
                     } else b;
@@ -590,7 +726,7 @@ pub const Vm = struct {
 
     fn newArray(vm: *Vm, class: u32, length: i32) Error!u64 {
         if (length < 0) return vm.throwKind(vm.program.well_known.negative_array_size_exception, "{d}", .{length});
-        return try vm.heap.allocateArray(class, @intCast(length), vm.program.classes[class].element.?.size());
+        return try vm.heap.allocateArray(class, @intCast(length), vm.classes.items[class].element.?.size());
     }
 
     fn newMultiArray(vm: *Vm, class: u32, lengths: []const u64) Error!u64 {
@@ -603,7 +739,7 @@ pub const Vm = struct {
     fn allocateNested(vm: *Vm, class: u32, lengths: []const u64) Error!u64 {
         const outer: Ref = @truncate(try vm.newArray(class, asI32(lengths[0])));
         if (lengths.len == 1) return outer;
-        const element_class = vm.program.classes[class].element_class.?;
+        const element_class = vm.classes.items[class].element_class.?;
         for (0..@intCast(asI32(lengths[0]))) |index| {
             const inner: Ref = @truncate(try vm.allocateNested(element_class, lengths[1..]));
             std.mem.writeInt(u32, (vm.heap.arrayElements(outer) + index * 4)[0..4], inner, .little);

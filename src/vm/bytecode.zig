@@ -139,6 +139,15 @@ pub const Op = enum(u8) {
     checkcast,
     null_check,
 
+    type_arg,
+    instantiate,
+    array_class,
+    new_object_dyn,
+    new_array_dyn,
+    instanceof_dyn,
+    checkcast_dyn,
+    class_object,
+
     call,
     call_virtual,
     call_interface,
@@ -234,6 +243,33 @@ pub const Class = struct {
     itable: []const ItableEntry,
     element: ?ElementKind,
     element_class: ?u32,
+    base: ?u32 = null,
+    param_count: u32 = 0,
+    args: []const u32 = &.{},
+    bindings: []const Binding = &.{},
+    templates: []const VarTemplate = &.{},
+};
+
+pub const Binding = struct {
+    variable: u32,
+    class: u32,
+};
+
+pub const VarTemplate = struct {
+    variable: u32,
+    template: Template,
+};
+
+pub const Template = union(enum) {
+    param: u32,
+    fixed: u32,
+    instantiate: Instantiate,
+    array: *const Template,
+
+    pub const Instantiate = struct {
+        class: u32,
+        args: []const Template,
+    };
 };
 
 pub const WellKnown = struct {

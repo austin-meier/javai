@@ -202,6 +202,23 @@ How it works, borrowed from .NET:
 
 Lowering is lazy, so you only pay for specializations you actually use.
 
+What's built so far, and the decisions that came out of building it:
+
+- **Where `T` comes from at runtime.** A class's type variables are read off `this`'s runtime
+  class. Each instantiation carries a binding for every type variable in its ancestry, computed
+  from per-class templates when it's interned. A generic method's type variables are hidden
+  trailing parameters, so lambdas and local classes capture them like any other local.
+- **`.java` files only get what javac accepts.** In a `.java` file the visible change is that
+  `(T) x` and `(List<String>) x` are real checked casts instead of unchecked ones. `new T[n]`,
+  `T.class`, `instanceof T` and `instanceof List<String>` need a `.javai` file.
+- **`(T[]) objectArray` is an error.** With reification it would always throw once `T` is known, and
+  it's the classic `ArrayList` trick, so the checker says so up front.
+- **`getClass()` returns the erased class.** `box.getClass() == Box.class` stays true, because plenty
+  of `equals` methods depend on it. The instantiation is internal for now and will be exposed
+  through a `javai.*` API.
+- **Primitive specialization (`List<int>`) waits for the core library.** It needs real generic
+  library code to specialize, so it lands after `ArrayList` and friends in step 4.
+
 ## Comptime
 
 Comptime is the superpower everything else leans on, so it gets the full Zig treatment, not an
@@ -734,7 +751,11 @@ won't touch. Anything step 3 does cover (inner and anonymous classes, lambdas, `
 | Diamond on an anonymous class (`new Foo<>() { ... }`), and type arguments in a qualified `outer.new Inner<X>()` | Checker error | Not scheduled |
 | A lambda whose parameter types only come from later arguments | Error asking for explicit parameter types, where javac sometimes manages | Deliberate, per local inference |
 | Lambdas in an instance context always hold the enclosing `this` | Keeps the outer object alive even when the lambda never uses it | When it shows up in a heap profile |
-| The whole class library is parsed on every run | Hello takes about 1.8 ms and grows with the library | The startup image, milestone 8 |
+| Anonymous classes and lambdas created inside a generic method don't know that method's `T` as a type binding | `instanceof Function<String, Integer>` on such a lambda can't see its real type arguments | Not scheduled |
+| Casts and `instanceof` against bounded wildcards (`List<? extends Number>`) | Checker error, since there's no runtime check for them yet | Not scheduled |
+| Primitive class literals (`int.class`), multi-dimensional `new T[a][b]`, array initializers of `T` | Checker error | Not scheduled |
+| Primitive specialization, `List<int>` | Not built yet | After step 4's collections |
+| The whole class library is parsed on every run | Hello takes about 1.9 ms and grows with the library | The startup image, milestone 8 |
 
 ## Open questions
 

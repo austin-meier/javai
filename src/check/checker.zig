@@ -51,6 +51,7 @@ pub fn check(arena: Allocator, sources: []const Source, scope: Scope) Allocator.
     try checker.drainReachable();
 
     const classes = try arena.alloc(tir.Class, checker.classes.items.len);
+    for (0..checker.classes.items.len) |id| try checker.computeVarTypes(@intCast(id));
     for (checker.classes.items, classes) |builder, *class| class.* = .{
         .name = builder.name,
         .binary_name = builder.binary_name,
@@ -65,6 +66,7 @@ pub fn check(arena: Allocator, sources: []const Source, scope: Scope) Allocator.
         .static_init = builder.static_init,
         .type_params = builder.type_params,
         .implementations = builder.implementations.items,
+        .var_types = builder.var_types,
     };
     std.mem.sort(Diagnostic, checker.diagnostics.items, {}, diagnosticBefore);
     return .{
@@ -127,6 +129,8 @@ const ClassBuilder = struct {
     anonymous_count: u32 = 0,
     lambda_count: u32 = 0,
     outer_param_count: usize = 0,
+    var_types: []const tir.VarType = &.{},
+    superset: bool = false,
     type_params: []const *const TypeVar = &.{},
     super_type: ?Type = null,
     interface_types: std.ArrayList(Type) = .empty,
@@ -159,6 +163,7 @@ const LocalFlags = struct {
     assignments: u32 = 0,
     captured_at: ?ast.Span = null,
     captured_by_lambda: bool = false,
+    type_var: bool = false,
 };
 
 const ImportedName = struct {
@@ -306,6 +311,25 @@ const Checker = struct {
         return null;
     }
 
+    fn computeVarTypes(c: *Checker, id: ClassId) Allocator.Error!void {
+        const this_type = try c.thisType(id);
+        var entries: std.ArrayList(tir.VarType) = .empty;
+        const classes = try std.mem.concat(c.arena, ClassId, &.{ &.{id}, try c.ancestorsOf(id) });
+        for (classes) |ancestor| {
+            const vars = c.classes.items[ancestor].type_params;
+            if (vars.len == 0) continue;
+            const view = try c.asSuper(this_type, ancestor) orelse continue;
+            if (view.args.len != vars.len) continue;
+            for (vars, view.args) |variable, arg| {
+                const already = for (entries.items) |entry| {
+                    if (entry.variable == variable) break true;
+                } else false;
+                if (!already) try entries.append(c.arena, .{ .variable = variable, .type = generics.upperBound(arg) });
+            }
+        }
+        c.classes.items[id].var_types = entries.items;
+    }
+
     fn ancestorsOf(c: *Checker, id: ClassId) Allocator.Error![]const ClassId {
         var found: std.ArrayList(ClassId) = .empty;
         var index: usize = 0;
@@ -422,6 +446,7 @@ const Checker = struct {
         defer for (c.classes.items[first_class..]) |*builder| {
             builder.imports = c.importedNames(source.unit.imports) catch &.{};
             builder.source_text = source.text;
+            builder.superset = std.mem.endsWith(u8, source.path, ".javai");
         };
         var implicit_members: std.ArrayList(ast.Member) = .empty;
         for (source.unit.members) |member| switch (member) {
@@ -916,6 +941,11 @@ const Checker = struct {
     fn findTypeVar(c: *const Checker, context: ClassId, method_vars: []const *const TypeVar, name: []const u8) ?*const TypeVar {
         for (method_vars) |variable| if (std.mem.eql(u8, variable.name, name)) return variable;
         for (c.classes.items[context].type_params) |variable| if (std.mem.eql(u8, variable.name, name)) return variable;
+        var scope = c.type_scope;
+        while (scope) |checker| : (scope = checker.parent) {
+            for (checker.type_params) |variable| if (std.mem.eql(u8, variable.name, name)) return variable;
+            for (c.classes.items[checker.class].type_params) |variable| if (std.mem.eql(u8, variable.name, name)) return variable;
+        }
         return null;
     }
 
@@ -1062,6 +1092,14 @@ const Checker = struct {
         return t == .class and c.classes.items[t.class.id].kind == .interface;
     }
 
+    fn erasureWithWildcards(c: *Checker, t: Type) Allocator.Error!Type {
+        return switch (t) {
+            .class => |class| if (class.args.len == 0) t else .{ .class = .{ .id = class.id, .args = try c.unboundedArgs(class.args.len) } },
+            .array => |element| c.arrayOf(try c.erasureWithWildcards(element.*), 1),
+            else => t,
+        };
+    }
+
     fn erasure(c: *Checker, t: Type) Allocator.Error!Type {
         return switch (t) {
             .class => |class| Type.of(class.id),
@@ -1165,6 +1203,7 @@ const Checker = struct {
                 c.type_scope = &mc;
                 defer c.type_scope = saved;
                 try mc.declareParams(decl.params);
+                try mc.declareTypeParams();
                 break :blk try mc.finish(try mc.checkStatements(body.statements));
             } else null,
             .constructor => |decl| try c.checkConstructor(id, path, method, c.constructorParams(id, decl), decl.body.statements, decl.params == null, parent),
@@ -1562,6 +1601,7 @@ const MethodChecker = struct {
     flags: std.ArrayList(LocalFlags) = .empty,
     lambda: bool = false,
     inferred_returns: ?*std.ArrayList(Type) = null,
+    type_locals: []const tir.LocalId = &.{},
 
     fn start(c: *Checker, class: ClassId, path: []const u8, method: tir.Method, parent: ?*MethodChecker) Allocator.Error!MethodChecker {
         var mc: MethodChecker = .{
@@ -1579,6 +1619,72 @@ const MethodChecker = struct {
             mc.param_count = 1;
         }
         return mc;
+    }
+
+    fn declareTypeParams(mc: *MethodChecker) Allocator.Error!void {
+        const locals = try mc.c.arena.alloc(tir.LocalId, mc.type_params.len);
+        for (mc.type_params, locals) |variable, *slot| {
+            slot.* = try mc.declareLocal(variable.name, .int);
+            mc.flags.items[slot.*].type_var = true;
+        }
+        mc.type_locals = locals;
+        mc.param_count = @intCast(mc.locals.items.len);
+    }
+
+    fn hasTypeVars(t: Type) bool {
+        return switch (t) {
+            .type_var => true,
+            .class => |class| for (class.args) |arg| {
+                if (hasTypeVars(arg)) break true;
+            } else false,
+            .array => |element| hasTypeVars(element.*),
+            .wildcard => |wildcard| wildcard.kind != .unbounded and hasTypeVars(wildcard.bound),
+            else => false,
+        };
+    }
+
+    fn runtimeType(mc: *MethodChecker, span: ast.Span, t: Type) Error!tir.RuntimeType {
+        if (!hasTypeVars(t)) return .{ .fixed = t };
+        switch (t) {
+            .type_var => |variable| return .{ .dynamic = try mc.typeVarValue(span, variable) },
+            .wildcard => return mc.runtimeType(span, generics.upperBound(t)),
+            .array => |element| {
+                const inner = try mc.c.arena.create(tir.RuntimeType);
+                inner.* = try mc.runtimeType(span, element.*);
+                return .{ .array = inner };
+            },
+            .class => |class| {
+                const args = try mc.c.arena.alloc(tir.RuntimeType, class.args.len);
+                for (class.args, args) |arg, *slot| slot.* = try mc.runtimeType(span, arg);
+                return .{ .instantiate = .{ .class = class.id, .args = args } };
+            },
+            else => return .{ .fixed = t },
+        }
+    }
+
+    fn runtimeTypes(mc: *MethodChecker, span: ast.Span, list: []const Type) Error![]const tir.RuntimeType {
+        const result = try mc.c.arena.alloc(tir.RuntimeType, list.len);
+        for (list, result) |t, *slot| slot.* = try mc.runtimeType(span, t);
+        return result;
+    }
+
+    fn typeVarValue(mc: *MethodChecker, span: ast.Span, variable: *const TypeVar) Error!*const tir.Expr {
+        var checker: ?*MethodChecker = mc;
+        while (checker) |current| : (checker = current.parent) {
+            const index = std.mem.indexOfScalar(*const TypeVar, current.type_params, variable) orelse continue;
+            if (index < current.type_locals.len) return mc.readVariable(span, current, current.type_locals[index]);
+        }
+        var class: ?ClassId = mc.thisClass();
+        while (class) |id| : (class = if (mc.c.classes.items[id].closure) |closure| closure.outer else null) {
+            if (std.mem.indexOfScalar(*const TypeVar, mc.c.classes.items[id].type_params, variable) == null) continue;
+            const object = try mc.outerThis(span, id, "type variable");
+            return mc.makeExpr(span, .int, .{ .type_arg = .{ .object = object, .variable = variable } });
+        }
+        return mc.fail(span, "type variable {s} isn't available at runtime here", .{variable.name});
+    }
+
+    fn superset(mc: *const MethodChecker) bool {
+        return mc.c.classes.items[mc.lexicalClass()].superset;
     }
 
     fn declareHiddenParams(mc: *MethodChecker) Allocator.Error!void {
@@ -1815,6 +1921,15 @@ const MethodChecker = struct {
                     if (!present and variable.owner != null) try mc.addCapture(id, closure, variable);
                 }
             };
+        }
+        var checker: ?*MethodChecker = mc;
+        while (checker) |current| : (checker = current.parent) {
+            for (current.type_locals) |local| {
+                const present = for (closure.captures.items) |existing| {
+                    if (existing.owner == current and existing.local == local) break true;
+                } else false;
+                if (!present) try mc.addCapture(id, closure, .{ .owner = current, .local = local, .field = 0 });
+            }
         }
         if (closure.outer) |outer| {
             closure.outer_field = @intCast(c.fields.items.len);
@@ -2197,7 +2312,12 @@ const MethodChecker = struct {
             try rm.convertArguments(params, chosen.params);
             const created_type: Type = if (diamond) .{ .class = .{ .id = class_id, .args = chosen.class_args } } else created;
             const hidden = try rm.closureArguments(span, class_id, null);
-            return rm.makeExpr(span, created_type, .{ .new_object = .{ .class = class_id, .constructor = chosen.method, .arguments = try std.mem.concat(c.arena, *const tir.Expr, &.{ hidden, params }) } });
+            return rm.makeExpr(span, created_type, .{ .new_object = .{
+                .class = class_id,
+                .constructor = chosen.method,
+                .arguments = try std.mem.concat(c.arena, *const tir.Expr, &.{ hidden, params }),
+                .runtime = if (c.classes.items[class_id].type_params.len > 0) try rm.runtimeType(span, created_type) else null,
+            } });
         }
         if (receiver) |object| {
             const class = try c.receiverClass(object.type) orelse return rm.fail(span, "cannot call methods on {s}", .{try rm.typeName(object.type)});
@@ -2246,6 +2366,7 @@ const MethodChecker = struct {
             .dispatch = dispatch,
             .receiver = if (method.kind == .static) null else receiver,
             .arguments = arguments,
+            .type_arguments = try mc.runtimeTypes(span, chosen.type_args),
         } });
     }
 
@@ -2864,7 +2985,9 @@ const MethodChecker = struct {
 
     fn resolveSimpleName(mc: *MethodChecker, span: ast.Span, name: []const u8) Error!Operand {
         if (mc.lookupName(name)) |found| switch (found) {
-            .local => |variable| return .{ .value = try mc.readVariable(span, variable.owner, variable.local) },
+            .local => |variable| if (!variable.owner.flags.items[variable.local].type_var) {
+                return .{ .value = try mc.readVariable(span, variable.owner, variable.local) };
+            },
             .field => |member| {
                 const field = mc.c.fields.items[member.field];
                 if (field.static) return .{ .value = try mc.makeExpr(span, field.type, .{ .static_field = member.field }) };
@@ -2926,6 +3049,7 @@ const MethodChecker = struct {
                     else => mc.fail(span, "qualified this needs a class name", .{}),
                 };
             },
+            .class_literal => |syntax| return mc.checkClassLiteral(span, syntax),
             .lambda, .method_ref => return mc.fail(span, "{s} needs a target type; assign it to a functional interface", .{if (value.kind == .lambda) "a lambda expression" else "a method reference"}),
             .new => |new| return mc.checkNew(span, new, null),
             .new_array => |new| return mc.checkNewArray(span, new),
@@ -2986,6 +3110,7 @@ const MethodChecker = struct {
             .class = id,
             .constructor = chosen.method,
             .arguments = try std.mem.concat(mc.c.arena, *const tir.Expr, &.{ hidden, arguments }),
+            .runtime = if (class.type_params.len > 0) try mc.runtimeType(span, created_type) else null,
         } });
     }
 
@@ -3014,9 +3139,18 @@ const MethodChecker = struct {
     fn checkNewArray(mc: *MethodChecker, span: ast.Span, new: ast.Expr.NewArray) Error!*const tir.Expr {
         const element = try mc.resolveType(new.element);
         const array_type = try mc.c.arrayOf(element, @intCast(new.dimensions.len + new.extra_dimensions));
-        if (new.initializer) |elements| return mc.checkArrayLiteral(span, array_type, elements);
+        const generic = isGenericArrayElement(element);
+        if (generic and !mc.superset()) return mc.fail(span, "generic array creation of {s} needs a .javai file", .{try mc.typeName(array_type)});
+        if (new.initializer) |elements| {
+            if (generic and hasTypeVars(element)) return mc.fail(span, "array initializers of type variables aren't supported yet", .{});
+            return mc.checkArrayLiteral(span, array_type, elements);
+        }
         const lengths = try mc.c.arena.alloc(*const tir.Expr, new.dimensions.len);
         for (new.dimensions, lengths) |dimension, *length| length.* = try mc.convertIndex(try mc.checkExpression(dimension));
+        if (hasTypeVars(element)) {
+            if (lengths.len != 1 or new.extra_dimensions != 0) return mc.fail(span, "multi-dimensional arrays of type variables aren't supported yet", .{});
+            return mc.makeExpr(span, array_type, .{ .new_array = .{ .lengths = lengths, .element = try mc.runtimeType(span, element) } });
+        }
         return mc.makeExpr(span, array_type, .{ .new_array = .{ .lengths = lengths } });
     }
 
@@ -3032,9 +3166,13 @@ const MethodChecker = struct {
         };
         const tested = try mc.c.resolveTypeWith(mc.class, mc.type_params, tested_syntax, .wildcards);
         if (!try mc.c.castable(operand.type, tested)) return mc.fail(span, "incompatible types: {s} cannot be converted to {s}", .{ try mc.typeName(operand.type), try mc.typeName(tested) });
-        if (!try mc.c.checkedAtRuntime(operand.type, tested)) return mc.uncheckedCast(span, operand.type, tested);
+        if (hasBoundedWildcard(tested)) return mc.uncheckedCast(span, operand.type, tested);
+        if (!mc.superset() and !try mc.c.checkedAtRuntime(operand.type, tested)) {
+            return mc.fail(span, "instanceof {s} needs a .javai file; javac can't check it at runtime", .{try mc.typeName(tested)});
+        }
+        const runtime: ?tir.RuntimeType = if (hasTypeVars(tested)) try mc.runtimeType(span, tested) else null;
         const binding: ?tir.LocalId = if (binding_name) |name| try mc.declareLocal(name, tested) else null;
-        return mc.makeExpr(span, .boolean, .{ .instanceof = .{ .operand = operand, .target = tested, .binding = binding } });
+        return mc.makeExpr(span, .boolean, .{ .instanceof = .{ .operand = operand, .target = tested, .binding = binding, .runtime = runtime } });
     }
 
     fn checkLiteral(mc: *MethodChecker, span: ast.Span, literal: ast.Expr.Literal) Error!*const tir.Expr {
@@ -3273,10 +3411,25 @@ const MethodChecker = struct {
         if (target.isReference() and operand.type.isReference()) {
             if (try mc.c.isSubtype(operand.type, target)) return operand;
             if (!try mc.c.castable(operand.type, target)) return mc.fail(span, "incompatible types: {s} cannot be converted to {s}", .{ try mc.typeName(operand.type), try mc.typeName(target) });
-            if (!try mc.c.checkedAtRuntime(operand.type, target)) return mc.uncheckedCast(span, operand.type, target);
+            if (hasBoundedWildcard(target)) return mc.uncheckedCast(span, operand.type, target);
+            if (target == .array and target.array.* == .type_var and operand.type == .array and operand.type.array.* != .type_var) {
+                return mc.fail(span, "cast from {s} to {s} always fails once {s} is known at runtime; keep an Object[] and cast each element, or use new {s}[n] in a .javai file", .{ try mc.typeName(operand.type), try mc.typeName(target), target.array.type_var.name, target.array.type_var.name });
+            }
+            if (hasTypeVars(target)) return mc.makeExpr(span, target, .{ .cast_runtime = .{ .operand = operand, .target = try mc.runtimeType(span, target) } });
             return mc.makeExpr(span, target, .{ .cast = operand });
         }
         return mc.fail(span, "incompatible types: {s} cannot be converted to {s}", .{ try mc.typeName(operand.type), try mc.typeName(target) });
+    }
+
+    fn checkClassLiteral(mc: *MethodChecker, span: ast.Span, syntax: ast.Type) Error!*const tir.Expr {
+        const c = mc.c;
+        const target = try c.resolveTypeWith(mc.class, mc.type_params, syntax, .wildcards);
+        if (target.isPrimitive() or target == .void) return mc.fail(span, "primitive class literals aren't supported yet", .{});
+        if (hasTypeVars(target) and !mc.superset()) return mc.fail(span, "{s}.class needs a .javai file", .{try mc.typeName(target)});
+        const class_id = c.findClassByQualifiedName("java.lang.Class") orelse return mc.fail(span, "java.lang.Class is missing", .{});
+        const erased = if (hasTypeVars(target)) target else try c.erasureWithWildcards(target);
+        const literal_type: Type = .{ .class = .{ .id = class_id, .args = try c.arena.dupe(Type, &.{erased}) } };
+        return mc.makeExpr(span, literal_type, .{ .class_literal = try mc.runtimeType(span, erased) });
     }
 
     fn uncheckedCast(mc: *MethodChecker, span: ast.Span, from: Type, to: Type) Error {
@@ -3346,6 +3499,7 @@ const MethodChecker = struct {
             .dispatch = dispatch,
             .receiver = if (method.kind == .static) null else receiver,
             .arguments = arguments,
+            .type_arguments = try mc.runtimeTypes(span, chosen.type_args),
         } });
     }
 
@@ -3449,6 +3603,7 @@ const MethodChecker = struct {
         params: []const Type,
         return_type: Type,
         class_args: []const Type = &.{},
+        type_args: []const Type = &.{},
         phase: Phase = .strict,
     };
 
@@ -3537,6 +3692,7 @@ const MethodChecker = struct {
             .params = instantiated,
             .return_type = generics.upperBound(try generics.substitute(c.arena, return_type, s)),
             .class_args = class_args,
+            .type_args = if (method.type_params.len > 0 and s.args.len >= method.type_params.len) s.args[0..method.type_params.len] else &.{},
             .phase = phase,
         };
     }
@@ -3643,6 +3799,28 @@ fn diagnosticBefore(_: void, a: Diagnostic, b: Diagnostic) bool {
     const order = std.mem.order(u8, a.path, b.path);
     if (order != .eq) return order == .lt;
     return a.span.start < b.span.start;
+}
+
+fn hasBoundedWildcard(t: Type) bool {
+    return switch (t) {
+        .class => |class| for (class.args) |arg| {
+            if (arg == .wildcard and arg.wildcard.kind != .unbounded) break true;
+            if (hasBoundedWildcard(arg)) break true;
+        } else false,
+        .array => |element| hasBoundedWildcard(element.*),
+        else => false,
+    };
+}
+
+fn isGenericArrayElement(t: Type) bool {
+    return switch (t) {
+        .type_var => true,
+        .class => |class| for (class.args) |arg| {
+            if (arg != .wildcard or arg.wildcard.kind != .unbounded) break true;
+        } else false,
+        .array => |element| isGenericArrayElement(element.*),
+        else => false,
+    };
 }
 
 fn isFunctionalSyntax(value: *const ast.Expr) bool {

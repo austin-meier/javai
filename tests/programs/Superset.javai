@@ -1,0 +1,68 @@
+import java.util.function.Supplier;
+
+public class Superset {
+    static class Bag<T> {
+        final T[] items = new T[4];
+        int size;
+
+        void add(T item) {
+            items[size++] = item;
+        }
+
+        T get(int index) {
+            return items[index];
+        }
+
+        Class<T> type() {
+            return T.class;
+        }
+
+        boolean holds(Object other) {
+            return other instanceof T;
+        }
+
+        T coerce(Object other) {
+            return (T) other;
+        }
+    }
+
+    static <T> T[] fill(T value, int count) {
+        T[] result = new T[count];
+        for (int i = 0; i < count; i++) result[i] = value;
+        return result;
+    }
+
+    static <T> Supplier<T[]> maker(int count) {
+        return () -> new T[count];
+    }
+
+    public static void main(String[] args) {
+        Bag<String> bag = new Bag<>();
+        bag.add("a");
+        System.out.println(bag.get(0));
+        System.out.println(bag.items.getClass().getName());
+        System.out.println(bag.type().getName());
+        System.out.println(bag.holds("x") + " " + bag.holds(1));
+        Object object = bag;
+        System.out.println((object instanceof Bag<String>) + " " + (object instanceof Bag<Integer>));
+        Bag<Integer> numbers = new Bag<>();
+        try {
+            numbers.coerce("not a number");
+        } catch (ClassCastException e) {
+            System.out.println("caught " + e.getMessage());
+        }
+        Object[] view = bag.items;
+        try {
+            view[1] = 1;
+        } catch (ArrayStoreException e) {
+            System.out.println("store blocked " + e.getMessage());
+        }
+        String[] filled = fill("z", 3);
+        System.out.println(filled.length + filled[2]);
+        System.out.println(Superset.<Integer>maker(2).get().getClass().getName());
+        Bag<Bag<String>> nested = new Bag<>();
+        nested.add(bag);
+        System.out.println(nested.items.getClass().getName());
+        System.out.println(nested.holds(bag) + " " + nested.holds(numbers));
+    }
+}

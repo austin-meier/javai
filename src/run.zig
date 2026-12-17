@@ -40,6 +40,7 @@ pub fn runSource(gpa: std.mem.Allocator, io: std.Io, path: []const u8, source: [
     const program = try lower.lower(arena, checked.program, main);
     var vm = try Vm.init(gpa, io, &program, output.out, output.err);
     defer vm.deinit();
+    try vm.prepare();
     vm.runMain() catch |err| switch (err) {
         error.JavaThrow => {
             try output.out.flush();

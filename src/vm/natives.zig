@@ -45,7 +45,10 @@ pub const Native = enum {
 
 pub fn invoke(vm: *Vm, native: Native, args: []const u64) Error!u64 {
     return switch (native) {
-        .@"java.lang.Object.getClass()" => try vm.classObject(vm.heap.classOf(@truncate(args[0]))),
+        .@"java.lang.Object.getClass()" => {
+            const class = vm.heap.classOf(@truncate(args[0]));
+            return try vm.classObject(vm.classes.items[class].base orelse class);
+        },
         .@"java.lang.Object.hashCode()" => vm.identityHash(@truncate(args[0])),
         .@"java.lang.String.length()" => vm.heap.stringLength(@truncate(args[0])),
         .@"java.lang.String.charAt(int)" => {
@@ -92,7 +95,7 @@ pub fn invoke(vm: *Vm, native: Native, args: []const u64) Error!u64 {
 }
 
 fn classOfMirror(vm: *Vm, args: []const u64) bytecode.Class {
-    return vm.program.classes[vm.readU32(@truncate(args[0]), vm.program.well_known.class_id_offset)];
+    return vm.classes.items[vm.readU32(@truncate(args[0]), vm.program.well_known.class_id_offset)];
 }
 
 fn formatted(vm: *Vm, comptime text_format: []const u8, value: anytype) Error!u64 {
