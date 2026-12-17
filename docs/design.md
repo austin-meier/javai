@@ -427,14 +427,48 @@ The language is maybe a third of the work. The rest is `java.base`: `String`, `S
 collections, streams, `regex`, `java.time`, `BigDecimal`, `java.text`, file and network I/O, JDBC,
 logging.
 
-1. **A small native core in Zig.** `Object`, `String`, arrays, `Throwable`, `Math`, `System`,
-   formatting, hashing, I/O. Anything that must be fast or touch the OS. All natives are leaf
-   functions and tagged pure or effectful.
-2. **Everything else in Java source**, run by javai. Permissively licensed class libraries (TeaVM
-   classlib, GWT's JRE emulation, both Apache-2.0) are directly usable since we run source. **Not
-   OpenJDK's sources**: GPLv2 with Classpath Exception is a licensing conversation we don't need.
-3. **Runtime-internal C libraries** where it pays off (TLS, a Postgres client) via `@cImport`. An
-   implementation detail, not an FFI users can call, and optional so a WASM build can leave them out.
+**Java source is the default.** The library is Java code that javai compiles and runs like any
+other program. That gets the semantics right for free (virtual `toString` on an uncaught exception
+just works), the GC traces library objects like any others, every library line exercises the
+compiler, and permissively licensed Java (TeaVM classlib, GWT's JRE emulation, both Apache-2.0) can
+be ported. **Not OpenJDK's sources**: GPLv2 with Classpath Exception is a licensing conversation we
+don't need.
+
+**Zig only where it has to be.** A method is native only if it:
+
+- touches the OS (I/O, clocks, environment, sockets),
+- needs the raw memory layout (`String` internals, array allocation, `System.arraycopy`), or
+- is a hot primitive loop an interpreter makes painfully slow (`indexOf`, `equals`, `hashCode`,
+  number formatting and parsing).
+
+Natives are leaf functions, tagged pure or effectful.
+
+**One source of truth, OpenJDK-style.** Every library class is declared in Java. Methods that need
+Zig are marked `native`, and the runtime binds them by `Class.method(signature)`. There's no
+separate builtin table: a class's whole API is readable in one place, and moving a method between
+Java and Zig is a one-line change. When a method gets hot, write the Java version first and add a
+Zig intrinsic later (HotSpot's `@IntrinsicCandidate` idea), so the Java version doubles as a
+differential test for the native one.
+
+**Decisions:**
+
+| Question | Decision |
+| --- | --- |
+| API surface | `java.*` is strictly the JDK's API, so ported code just works. Superpowers live in `javai.*`. |
+| Write or port | Hand-write a small, clean core in milestone 3 alongside generics (`String`, `StringBuilder`, `ArrayList`, `HashMap`, boxing classes, `Objects`). Port the long tail later, AI-assisted, with JDK golden tests as the oracle. |
+| Boxing | `Integer` and friends are plain Java classes, `Integer.valueOf` cache and all. Reified primitive generics are what remove boxing, not tricks inside `Integer`. |
+
+**Startup cost, and how it gets paid.** Compiling the library every run costs startup time and
+grows with the library. In order:
+
+1. **Lazy checking.** Parse everything, but only check and lower a method body the first time
+   something calls it. Most of the library is never touched by any given program.
+2. **A precompiled library baked into the binary.** `build.zig` runs javai over the library and
+   embeds the result. This is the deploy image design, applied to the library first.
+3. **Intrinsics** for the hot paths where interpretation is too slow.
+
+**Runtime-internal C libraries** (TLS, a Postgres client) via `@cImport` where they pay off. An
+implementation detail, not an FFI users can call, and optional so a WASM build can leave them out.
 
 ## The build system
 
