@@ -659,8 +659,10 @@ WARNING: slow: 1,234 ms for job
 
 It's written for javai, not ported: TeaVM's version is a stub that writes to the browser console.
 
-**Startup cost, and how it gets paid.** Compiling the library every run costs startup time and
-grows with the library. In order:
+### Startup cost
+
+Compiling the library every run costs startup time, and it grows with the library. Here's how it
+gets paid, in order:
 
 1. **Lazy loading and lazy checking.** Each top-level library class lives in its own file
    (`src/lib/java/util/HashMap.java`, JDK layout), and `src/library.zig` indexes them by binary
@@ -668,7 +670,18 @@ grows with the library. In order:
    method body is checked only once something can call it. It's the JVM's own model: Hello
    touches 28 of the 81 library classes, and adding a class costs nothing until a program uses it.
 2. **A precompiled library baked into the binary.** `build.zig` runs javai over the library and
-   embeds the result. This is the deploy image design, applied to the library first.
+   embeds the result. This is the deploy image design, applied to the library first. It lands in
+   two parts:
+   - **Parsed at build time (done).** `src/precompile.zig` parses every library class and writes
+     the syntax trees with `src/syntax/codec.zig`, a format driven by `@typeInfo` over the AST
+     types, so it can't drift from them. Strings point back into the embedded source, so decoding
+     allocates nothing for text. A class still decodes only when a name resolves to it, and a
+     library file that doesn't parse now fails the build instead of the first program that uses
+     it.
+   - **Checked at build time (next).** Decoding is now about 1.5 ms for a program that logs, and
+     checking method bodies is most of what's left. The plan is a snapshot of the declared library
+     with fixed class and method ids, with each method's checked body decoded the first time it's
+     reached.
 3. **Intrinsics** for the hot paths where interpretation is too slow.
 
 **Runtime-internal C libraries** (TLS, a Postgres client) via `@cImport` where they pay off. An
@@ -1021,7 +1034,8 @@ whoever picks the work up next (or me, on another machine) knows where to start.
 | 13 | Git dependencies: `Git.at`, `javai.lock`, `javai deps` | Done |
 | 14 | Maven dependencies: `Maven.of`, POMs, version rules, source jars. Closes milestone 5 | Done |
 | 15 | Library detour: porting from TeaVM, the language features ported code needed, stack traces, logging | In progress |
-| 16 | **Milestone 6: green threads and I/O** | **Next** |
+| 16 | Precompiled library, see [Startup cost](#startup-cost) | In progress: parsing moved to build time |
+| 17 | **Milestone 6: green threads and I/O** | **Next** |
 
 **The JSON parser** is `tests/programs/JsonParser.java`. A sealed `JsonValue` made of records, with
 rendering, lookups and transforms each written as one pattern switch. The library
@@ -1069,7 +1083,7 @@ Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 | JDK classes that real libraries ask for first: `Spliterator`, `AbstractSequentialList`, `BitSet`, `Reader`, `Charset`, `ByteArrayOutputStream`, `java.lang.reflect.Array`, streams, array `clone()` | The library methods that use them are checker errors | The next round of porting |
 | `Locale` only has languages, countries and the usual constants | No display names or locale-specific formatting, and the default is always `en_US` | When real code asks |
 | `PrintStream` only writes to stdout and stderr | No `new PrintStream(OutputStream)` | Milestone 6, with I/O |
-| The library gets checked on first use, every run | Hello starts in 2.9 ms, but a program that logs takes 11 ms and one that uses `TreeMap` 14 ms, mostly spent checking library classes | Step 2 of the startup plan: a precompiled library baked into the binary |
+| The library gets checked on first use, every run | Parsing moved to build time, but Hello still starts in 2.2 ms, a program that logs in 9.4 ms and one that uses `TreeMap` in 11 ms, mostly spent checking library method bodies | The second half of step 2 of the startup plan: a checked library snapshot |
 | A field whose type doesn't exist disappears | Every use of it says `cannot find symbol: table`, where javac points at the missing class once. Shows up in dependencies that need JDK classes we don't have | Before `javai check` ships |
 | Stack traces of library code don't match the JDK's | The JDK writes `java.base/java.util.TreeMap.put(TreeMap.java:568)`. We print `java.util.TreeMap.put(TreeMap.java:205)`, with our own line numbers | Deliberate. Our library is different source |
 | `StackTraceElement.hashCode` | Different numbers than the JDK's | Deliberate, nothing should depend on it |

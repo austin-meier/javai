@@ -7,6 +7,7 @@ const lexer = @import("../syntax/lexer.zig");
 const literals = @import("literals.zig");
 const nullness = @import("nullness.zig");
 const parser = @import("../syntax/parser.zig");
+const precompiled = @import("../precompiled.zig");
 const sexpr = @import("../syntax/sexpr.zig");
 const sources_module = @import("../sources.zig");
 const tir = @import("tir.zig");
@@ -236,6 +237,9 @@ pub const Checker = struct {
     field_final: std.ArrayList(bool) = .empty,
     constant_guard: std.AutoHashMapUnmanaged(tir.FieldId, void) = .empty,
     reached_methods: std.AutoHashMapUnmanaged(tir.MethodId, void) = .empty,
+    overrides_reached: std.AutoHashMapUnmanaged(tir.MethodId, void) = .empty,
+    classes_by_name: std.StringHashMapUnmanaged(std.ArrayList(ClassId)) = .empty,
+    named_through: usize = 0,
     reached_classes: std.AutoHashMapUnmanaged(ClassId, void) = .empty,
     pending_methods: std.ArrayList(tir.MethodId) = .empty,
     pending_classes: std.ArrayList(ClassId) = .empty,
@@ -268,11 +272,9 @@ pub const Checker = struct {
     fn loadLibrary(c: *Checker, position: usize) Allocator.Error!ClassId {
         if (c.loaded[position]) |id| return id;
         const class = library.classes[position];
-        const parsed = try parser.parse(c.arena, class.source);
-        if (parsed.diagnostics.len > 0) std.debug.panic("{s} failed to parse: {s}", .{ class.path, parsed.diagnostics[0].message });
         const id: ClassId = @intCast(c.classes.items.len);
         c.loaded[position] = id;
-        try c.declareSource(.{ .path = class.path, .unit = parsed.unit, .library = true, .text = class.source });
+        try c.declareSource(.{ .path = class.path, .unit = try precompiled.unit(c.arena, position), .library = true, .text = class.source });
         if (c.classes.items.len == id or !std.mem.eql(u8, c.classes.items[id].binary_name, class.name)) {
             std.debug.panic("{s} must declare {s} first", .{ class.path, class.name });
         }
@@ -1097,7 +1099,7 @@ pub const Checker = struct {
             try std.fmt.allocPrint(c.arena, "{s}.{s}", .{ package, decl.name.text })
         else
             decl.name.text;
-        if (enclosing == null and (!source.library or source.dependency)) if (c.declaredTopLevel(package, decl.name.text)) |existing| {
+        if (enclosing == null and (!source.library or source.dependency)) if (try c.declaredTopLevel(package, decl.name.text)) |existing| {
             return c.note(source.path, decl.name.span, "{s} is already declared in {s}", .{ decl.name.text, c.pathOf(existing) });
         };
         const id: ClassId = @intCast(c.classes.items.len);
@@ -1673,12 +1675,22 @@ pub const Checker = struct {
         return null;
     }
 
-    fn findNested(c: *const Checker, outer_id: ClassId, name: []const u8) ?ClassId {
+    fn findNested(c: *Checker, outer_id: ClassId, name: []const u8) Allocator.Error!?ClassId {
         const outer = c.originOf(outer_id);
-        for (c.classes.items, 0..) |class, id| {
-            if (class.origin == null and class.enclosing == outer and std.mem.eql(u8, class.name, name)) return @intCast(id);
+        for (try c.classesNamed(name)) |id| {
+            const class = c.classes.items[id];
+            if (class.origin == null and class.enclosing == outer) return id;
         }
         return null;
+    }
+
+    fn classesNamed(c: *Checker, name: []const u8) Allocator.Error![]const ClassId {
+        while (c.named_through < c.classes.items.len) : (c.named_through += 1) {
+            const entry = try c.classes_by_name.getOrPut(c.arena, c.classes.items[c.named_through].name);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            try entry.value_ptr.append(c.arena, @intCast(c.named_through));
+        }
+        return if (c.classes_by_name.get(name)) |ids| ids.items else &.{};
     }
 
     fn importedNames(c: *Checker, imports: []const ast.Import, kind: ast.Import.Kind) Allocator.Error![]const ImportedName {
@@ -1751,7 +1763,7 @@ pub const Checker = struct {
             const text = try roots.text(file) orelse continue;
             if (std.mem.indexOf(u8, text, name) == null or !declaresType((try parser.parse(c.arena, text)).unit, name)) continue;
             try c.loadFile(package, file);
-            return c.declaredTopLevel(package, name);
+            return try c.declaredTopLevel(package, name);
         }
         return null;
     }
@@ -1759,14 +1771,14 @@ pub const Checker = struct {
     fn findImported(c: *Checker, container: []const u8, name: []const u8) Allocator.Error!?ClassId {
         if (try c.findTopLevel(container, name)) |found| return found;
         const outer = try c.findDotted(container) orelse return null;
-        return c.findNested(outer, name);
+        return try c.findNested(outer, name);
     }
 
     fn findDotted(c: *Checker, dotted: []const u8) Allocator.Error!?ClassId {
         if (try c.findClassByQualifiedName(dotted)) |id| return id;
         const split = std.mem.lastIndexOfScalar(u8, dotted, '.') orelse return null;
         const outer = try c.findDotted(dotted[0..split]) orelse return null;
-        return c.findNested(outer, dotted[split + 1 ..]);
+        return try c.findNested(outer, dotted[split + 1 ..]);
     }
 
     fn staticImportOwners(c: *Checker, context: ClassId, name: []const u8) Allocator.Error![]const ClassId {
@@ -1783,7 +1795,7 @@ pub const Checker = struct {
     }
 
     fn findMemberType(c: *Checker, id: ClassId, name: []const u8) Allocator.Error!?ClassId {
-        if (c.findNested(id, name)) |nested| return nested;
+        if (try c.findNested(id, name)) |nested| return nested;
         if (c.classes.items[id].supertypes == .unresolved and c.classes.items[id].origin == null) try c.resolveSupertypes(id);
         const class = c.classes.items[id];
         if (class.superclass) |super_id| if (try c.findMemberType(super_id, name)) |found| return found;
@@ -1791,16 +1803,17 @@ pub const Checker = struct {
         return null;
     }
 
-    fn declaredTopLevel(c: *const Checker, package: []const u8, name: []const u8) ?ClassId {
-        for (c.classes.items, 0..) |class, id| {
-            if (class.enclosing == null and (!class.library or class.dependency) and std.mem.eql(u8, class.package, package) and std.mem.eql(u8, class.name, name)) return @intCast(id);
+    fn declaredTopLevel(c: *Checker, package: []const u8, name: []const u8) Allocator.Error!?ClassId {
+        for (try c.classesNamed(name)) |id| {
+            const class = c.classes.items[id];
+            if (class.enclosing == null and (!class.library or class.dependency) and std.mem.eql(u8, class.package, package)) return id;
         }
         return null;
     }
 
     fn findTopLevel(c: *Checker, package: []const u8, name: []const u8) Allocator.Error!?ClassId {
-        if (c.declaredTopLevel(package, name)) |id| return id;
-        if (try c.loadFromRoots(package, name)) if (c.declaredTopLevel(package, name)) |id| return id;
+        if (try c.declaredTopLevel(package, name)) |id| return id;
+        if (try c.loadFromRoots(package, name)) if (try c.declaredTopLevel(package, name)) |id| return id;
         var buffer: [256]u8 = undefined;
         const qualified = std.fmt.bufPrint(&buffer, "{s}.{s}", .{ package, name }) catch return null;
         const position = library.find(qualified) orelse return null;
@@ -2295,6 +2308,7 @@ pub const Checker = struct {
     }
 
     fn reachOverrides(c: *Checker, method_id: tir.MethodId) Allocator.Error!void {
+        if ((try c.overrides_reached.getOrPut(c.arena, method_id)).found_existing) return;
         try c.reachMethod(method_id);
         const method = c.methods.items[method_id];
         for (c.classes.items, 0..) |class, id| {
@@ -4347,7 +4361,7 @@ pub const MethodChecker = struct {
         switch (target) {
             .known => return mc.fail(span, "{s} isn't something a type or field has at comptime; call name(), fields(), type() or get(object)", .{name}),
             .class => |id| {
-                if (mc.c.findNested(id, name)) |nested| return mc.classOperand(span, nested);
+                if (try mc.c.findNested(id, name)) |nested| return mc.classOperand(span, nested);
                 const field_id = mc.c.findField(id, name) orelse
                     return mc.fail(span, "cannot find symbol: {s}.{s}{s}", .{ mc.c.classes.items[id].name, name, try mc.c.whyMissing(id, name) });
                 try mc.requireFieldAccess(span, field_id);

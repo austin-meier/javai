@@ -4,11 +4,23 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const precompile = b.addExecutable(.{
+        .name = "precompile",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/precompile.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    const precompile_run = b.addRunArtifact(precompile);
+    const library_ast = precompile_run.addOutputFileArg("library.ast");
+
     const javai = b.addModule("javai", .{
         .root_source_file = b.path("src/javai.zig"),
         .target = target,
         .optimize = optimize,
     });
+    javai.addAnonymousImport("library.ast", .{ .root_source_file = library_ast });
 
     const exe = b.addExecutable(.{
         .name = "javai",
