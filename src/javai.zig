@@ -6,6 +6,9 @@ pub const sources = @import("sources.zig");
 pub const project = @import("project.zig");
 pub const tests = @import("tests.zig");
 pub const git = @import("git.zig");
+pub const maven = @import("maven.zig");
+pub const xml = @import("xml.zig");
+pub const zip = @import("zip.zig");
 pub const dependencies = @import("dependencies.zig");
 
 test {
@@ -18,5 +21,8 @@ test {
     testing.refAllDecls(project);
     testing.refAllDecls(tests);
     testing.refAllDecls(git);
+    testing.refAllDecls(maven);
+    testing.refAllDecls(xml);
+    testing.refAllDecls(zip);
     testing.refAllDecls(dependencies);
 }

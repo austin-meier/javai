@@ -64,6 +64,7 @@ pub const Cache = struct {
             if (!direct) try cache.fetchAll(db, url);
             break :blk try cache.find(db, wanted) orelse return cache.fail("{s} has no commit {s}", .{ url, wanted });
         };
+        if (wanted.len == 40 and !std.mem.eql(u8, wanted, commit)) return cache.fail("{s} is the hash of a tag; the commit it points at is {s}", .{ short(wanted), commit });
         const path = try std.fs.path.join(cache.arena, &.{ folder, commit });
         const sha256 = if (cache.has(path)) try cache.savedHash(path) else try cache.extract(db, commit, path);
         return .{ .commit = commit, .path = path, .sha256 = sha256 };
@@ -183,7 +184,7 @@ pub fn short(commit: []const u8) []const u8 {
     return commit[0..@min(commit.len, 7)];
 }
 
-fn staysInside(path: []const u8) bool {
+pub fn staysInside(path: []const u8) bool {
     if (path.len == 0 or std.fs.path.isAbsolute(path)) return false;
     var parts = std.mem.splitAny(u8, path, "/\\");
     while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) return false;

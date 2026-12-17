@@ -1079,6 +1079,10 @@ test "git dependencies resolve, lock and get checked lazily" {
     try r.build("app", try std.mem.concat(arena, u8, &.{ try r.dep("money", money), ", ", try r.dep("late", late), ", ", own }));
     try std.testing.expectEqualStrings(" 5c\n", (try r.act("home", .run)).out);
 
+    _ = try r.git("money", &.{ "tag", "--annotate", "--message", "x", "v1" });
+    try r.build("app", try r.dep("money", try r.git("money", &.{ "rev-parse", "v1" })));
+    try std.testing.expect(std.mem.endsWith(u8, (try r.act("home", .run)).err, try std.fmt.allocPrint(arena, "is the hash of a tag; the commit it points at is {s}\n", .{money})));
+
     try r.build("app", try r.dep("money", "main"));
     const moving = try std.fmt.allocPrint(arena, "javai: main can move, so pin the commit it's at now: {s}\n", .{money});
     try std.testing.expectEqualStrings(moving, (try r.act("home", .run)).err);
@@ -1102,4 +1106,70 @@ test "a function named after a command takes its place" {
     try std.testing.expectEqualStrings("javai: run doesn't know what to do with x\nusage: javai run\n", extra.err);
     const checked = try inProject(arena, folder, .check, &.{});
     try std.testing.expectEqualStrings("2 files, no errors\n", checked.out);
+}
+
+fn publish(r: *const Repositories, name: []const u8, version: []const u8, inside: []const u8, class: ?javai.zip.Item) !void {
+    const colon = std.mem.indexOfScalar(u8, name, ':').?;
+    const group = try r.arena.dupe(u8, name[0..colon]);
+    std.mem.replaceScalar(u8, group, '.', '/');
+    const base = try std.fmt.allocPrint(r.arena, "repo/{s}/{s}/{s}/{s}-{s}", .{ group, name[colon + 1 ..], version, name[colon + 1 ..], version });
+    const pom = try std.fmt.allocPrint(r.arena, "<project><groupId>{s}</groupId><artifactId>{s}</artifactId><version>{s}</version>{s}</project>", .{ name[0..colon], name[colon + 1 ..], version, inside });
+    try r.write(try std.mem.concat(r.arena, u8, &.{ base, ".pom" }), pom);
+    if (class) |item| try r.write(try std.mem.concat(r.arena, u8, &.{ base, "-sources.jar" }), try javai.zip.create(r.arena, &.{item}));
+}
+
+test "maven dependencies follow parents, managed versions, scopes and exclusions" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var r = try Repositories.init(arena);
+    defer r.folder.cleanup();
+
+    const needs = struct {
+        inline fn one(comptime name: []const u8, comptime extra: []const u8) []const u8 {
+            return "<dependency><groupId>acme</groupId><artifactId>" ++ name ++ "</artifactId>" ++ extra ++ "</dependency>";
+        }
+    }.one;
+    const class = struct {
+        fn named(comptime name: []const u8, comptime body: []const u8) javai.zip.Item {
+            return .{ .name = name ++ "/Lib.java", .content = "package " ++ name ++ "; public class Lib { public static String go() { return " ++ body ++ "; } }" };
+        }
+    }.named;
+
+    try publish(&r, "acme:parent", "1", "<packaging>pom</packaging><properties><leaf.version>1.0</leaf.version></properties><dependencyManagement><dependencies>" ++
+        needs("leaf", "<version>${leaf.version}</version>") ++ needs("bom", "<version>3</version><type>pom</type><scope>import</scope>") ++ "</dependencies></dependencyManagement>", null);
+    try publish(&r, "acme:bom", "3", "<packaging>pom</packaging><dependencyManagement><dependencies>" ++ needs("side", "<version>[2.0,3.0)</version>") ++ "</dependencies></dependencyManagement>", null);
+    try publish(&r, "acme:top", "1.0", "<parent><groupId>acme</groupId><artifactId>parent</artifactId><version>1</version></parent><properties><leaf.version>1.9</leaf.version></properties><dependencies>" ++
+        needs("leaf", "") ++ needs("side", "") ++ needs("never", "<version>1</version><scope>test</scope>") ++ needs("maybe", "<version>1</version><optional>true</optional>") ++ "</dependencies>", class("top", "leaf.Lib.go() + side.Lib.go()"));
+    try publish(&r, "acme:leaf", "1.9", "", class("leaf", "\"old\""));
+    try publish(&r, "acme:leaf", "1.10", "", class("leaf", "\"new\""));
+    try publish(&r, "acme:side", "2.0", "<dependencies>" ++ needs("leaf", "<version>1.10</version>") ++ needs("hidden", "<version>1</version>") ++ "</dependencies>", class("side", "\"side\""));
+    try publish(&r, "acme:hidden", "1", "", null);
+    try r.write("app/src/Main.java", "void main() { IO.println(top.Lib.go()); }");
+    const top = try std.fmt.allocPrint(arena, "Maven.of(\"acme:top:1.0\").from(\"file://{s}/repo\")", .{r.root});
+
+    try r.build("app", top);
+    try std.testing.expectEqualStrings("newside\n", (try r.act("home", .run)).out);
+    try std.testing.expectEqualStrings(
+        \\acme:top 1.0
+        \\  acme:leaf 1.10  (asked for 1.9)
+        \\  acme:side 2.0
+        \\    acme:leaf 1.10
+        \\    acme:hidden 1  (no sources)
+        \\
+    , (try r.act("home", .deps)).out);
+    try std.testing.expectEqualStrings("", (try r.act("home", .run)).err);
+
+    const own = try std.fmt.allocPrint(arena, "{s}.without(\"acme:hidden\"), Maven.of(\"acme:leaf:1.9\").from(\"file://{s}/repo\")", .{ top, r.root });
+    try r.build("app", own);
+    try std.testing.expectEqualStrings("oldside\n", (try r.act("home", .run)).out);
+    try std.testing.expect(std.mem.indexOf(u8, (try r.act("home", .deps)).out, "hidden") == null);
+
+    try publish(&r, "acme:leaf", "1.9", "", class("leaf", "\"swapped\""));
+    const refused = try r.act("other", .run);
+    try std.testing.expectEqual(1, refused.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, refused.err, "acme:leaf 1.9 isn't what javai.lock says it should be") != null);
+
+    try r.build("app", try std.fmt.allocPrint(arena, "Maven.of(\"acme:hidden:1\").from(\"file://{s}/repo\")", .{r.root}));
+    try std.testing.expect(std.mem.endsWith(u8, (try r.act("home", .run)).err, "javai: acme:hidden 1 doesn't publish its sources, and javai runs source code\n"));
 }

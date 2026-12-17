@@ -81,8 +81,11 @@ pub const Project = struct {
             \\    System.out.print("\0" + project.name() + "\0" + project.version() + "\0" + (project.main() == null ? "" : project.main())
             \\        + "\0" + String.join("\1", project.sources()) + "\0" + String.join("\1", project.tests()) + "\0" + String.join("\1", project.comptimeInputs()) + "\0");
             \\    for (javai.build.Dependency dependency : project.dependencies()) {
-            \\        if (dependency instanceof javai.build.Git(String url, String commit, String folder, boolean onlyForTests))
-            \\            System.out.print(url + "\2" + commit + "\2" + folder + "\2" + onlyForTests + "\1");
+            \\        System.out.print(switch (dependency) {
+            \\            case javai.build.Git(var url, var commit, var folder, var tests) -> "git\2\2" + url + "\2" + commit + "\2" + folder + "\2" + tests + "\2";
+            \\            case javai.build.Maven(var name, var version, var repository, var excludes, var tests) ->
+            \\                "maven\2" + name + "\2" + repository + "\2" + version + "\2\2" + tests + "\2" + String.join("\3", excludes);
+            \\        } + "\1");
             \\    }
             \\}
         ;
@@ -117,10 +120,21 @@ pub const Project = struct {
         const requests = try arena.alloc(dependencies.Request, entries.len);
         for (entries, requests) |entry, *request| {
             var parts = std.mem.splitScalar(u8, entry, 2);
-            const url = parts.next().?;
-            const commit = parts.next().?;
+            const kind = std.meta.stringToEnum(dependencies.Kind, parts.next().?).?;
+            const name = parts.next().?;
+            const from = parts.next().?;
+            const version = parts.next().?;
             const folder = parts.next().?;
-            request.* = .{ .name = git.nameOf(url, folder), .url = url, .commit = commit, .folder = folder, .forTests = std.mem.eql(u8, parts.next().?, "true") };
+            const for_tests = std.mem.eql(u8, parts.next().?, "true");
+            request.* = .{
+                .kind = kind,
+                .name = if (kind == .git) git.nameOf(from, folder) else name,
+                .from = from,
+                .version = version,
+                .folder = folder,
+                .forTests = for_tests,
+                .excludes = try pieces(arena, parts.next().?, 3),
+            };
         }
         return requests;
     }
@@ -133,22 +147,27 @@ pub const Project = struct {
             try project.output.err.writeAll("javai: set HOME or JAVAI_HOME, so dependencies have somewhere to go\n");
             return null;
         };
-        var cache = project.cacheIn(home);
+        var store = project.storeIn(home);
+        defer store.maven.close();
         const path = try std.fs.path.join(arena, &.{ project.directory, "javai.lock" });
         if (try project.readLock(path)) |saved| if (dependencies.sameRequests(saved.requested, requested)) {
-            project.restore(&cache, saved) catch |err| return project.reportDependency(&cache, err);
+            project.restore(&store, saved) catch |err| return project.reportDependency(&store, err);
             return saved;
         };
-        var resolver: dependencies.Resolver = .{ .arena = arena, .cache = &cache, .reader = .{ .context = @constCast(project), .read = readLibrary } };
-        const resolved = resolver.resolve(project.description.name, requested) catch |err| return project.reportDependency(&cache, err);
+        var resolver: dependencies.Resolver = .{ .arena = arena, .store = &store, .reader = .{ .context = @constCast(project), .read = readLibrary } };
+        const resolved = resolver.resolve(project.description.name, requested) catch |err| return project.reportDependency(&store, err);
         const made: dependencies.Lock = .{ .requested = requested, .resolved = resolved };
         const text = try std.json.Stringify.valueAlloc(arena, made, .{ .whitespace = .indent_2 });
         try Dir.cwd().writeFile(project.io, .{ .sub_path = path, .data = try std.mem.concat(arena, u8, &.{ text, "\n" }) });
         return made;
     }
 
-    fn cacheIn(project: *const Project, home: []const u8) git.Cache {
-        return .{ .arena = project.arena, .io = project.io, .home = home, .directory = project.directory, .environ = project.setup.environ, .out = project.output.err };
+    fn storeIn(project: *const Project, home: []const u8) dependencies.Store {
+        const setup = project.setup;
+        return .{
+            .git = .{ .arena = project.arena, .io = project.io, .home = home, .directory = project.directory, .environ = setup.environ, .out = project.output.err },
+            .maven = .{ .arena = project.arena, .io = project.io, .home = home, .environ = setup.environ, .out = project.output.err },
+        };
     }
 
     fn readLock(project: *const Project, path: []const u8) !?dependencies.Lock {
@@ -159,20 +178,19 @@ pub const Project = struct {
         };
     }
 
-    fn restore(project: *const Project, cache: *git.Cache, saved: dependencies.Lock) !void {
+    fn restore(project: *const Project, store: *dependencies.Store, saved: dependencies.Lock) !void {
         _ = project;
         for (saved.resolved) |entry| {
-            const path = try cache.treePath(entry.url, entry.commit);
-            const sha256 = if (cache.has(path)) try cache.savedHash(path) else (try cache.fetch(entry.url, entry.commit)).sha256;
+            if (entry.sources.len == 0) continue;
+            const sha256 = try store.hash(entry);
             if (std.mem.eql(u8, sha256, entry.sha256)) continue;
-            cache.problem = try std.fmt.allocPrint(cache.arena, "{s} at {s} isn't what javai.lock says it should be: expected sha256 {s}, got {s}", .{ entry.name, git.short(entry.commit), entry.sha256, sha256 });
-            return error.GitFailed;
+            return store.fail("{s} {s} isn't what javai.lock says it should be: expected sha256 {s}, got {s}", .{ entry.name, entry.version, entry.sha256, sha256 });
         }
     }
 
-    fn reportDependency(project: *const Project, cache: *const git.Cache, err: anyerror) !?dependencies.Lock {
+    fn reportDependency(project: *const Project, store: *const dependencies.Store, err: anyerror) !?dependencies.Lock {
         switch (err) {
-            error.GitFailed => try project.output.err.print("javai: {s}\n", .{cache.problem}),
+            error.GitFailed, error.MavenFailed => try project.output.err.print("javai: {s}\n", .{store.problem()}),
             error.Reported => {},
             else => return err,
         }
@@ -203,10 +221,10 @@ pub const Project = struct {
     fn libraryFolders(project: *const Project, locked: dependencies.Lock, for_tests: bool) ![]const []const u8 {
         const arena = project.arena;
         var folders: std.ArrayList([]const u8) = .empty;
-        const cache = project.cacheIn(project.setup.home orelse return &.{});
+        var store = project.storeIn(project.setup.home orelse return &.{});
         for (locked.resolved) |entry| {
             if (entry.onlyForTests and !for_tests) continue;
-            const tree = try cache.treePath(entry.url, entry.commit);
+            const tree = try store.path(entry);
             for (entry.sources) |source| try folders.append(arena, try std.fs.path.resolve(arena, &.{ tree, entry.folder, source }));
         }
         return folders.items;
@@ -215,13 +233,19 @@ pub const Project = struct {
     pub fn showDependencies(project: *const Project) !u8 {
         const locked = try project.lock() orelse return 1;
         if (locked.resolved.len == 0) try project.output.out.print("{s} has no dependencies\n", .{project.description.name});
-        try dependencies.writeTree(project.output.out, &project.cacheIn(project.setup.home orelse ""), locked);
+        const store = project.storeIn(project.setup.home orelse "");
+        var tree: dependencies.Tree = .{ .arena = project.arena, .w = project.output.out, .store = &store, .lock = locked };
+        try tree.write();
         return 0;
     }
 
     fn listed(arena: Allocator, text: []const u8) ![]const []const u8 {
+        return pieces(arena, text, 1);
+    }
+
+    fn pieces(arena: Allocator, text: []const u8, separator: u8) ![]const []const u8 {
         var items: std.ArrayList([]const u8) = .empty;
-        var parts = std.mem.splitScalar(u8, text, 1);
+        var parts = std.mem.splitScalar(u8, text, separator);
         while (parts.next()) |part| if (part.len > 0) try items.append(arena, part);
         return items.items;
     }

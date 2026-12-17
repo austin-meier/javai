@@ -696,43 +696,43 @@ today:
 
 | API | Needs first | Lands with |
 | --- | --- | --- |
-| `Maven.of("group:name:version")` | Fetching `-sources.jar` files and POMs from Maven Central, comparing Maven versions, and unzipping. The cache, `javai.lock`, conflict handling and lazy library checking are already there from git | Milestone 5, dependencies |
 | `build.image(path, handler)` and `javai build` | Writing bytecode and a heap snapshot to a file, deciding which static initializers are safe to run ahead of time, and a runtime that starts from that file. See [Deploying](#deploying-the-image) | Milestone 8 |
 
-**Git dependencies** work:
+**Dependencies** come from git or Maven Central:
 
 ```java
 List<Dependency> deps() {
     return List.of(
-        Git.at("https://github.com/apache/commons-lang", "7d4b7ab12eb570a03b9dee5e62037ea5d753acbd"),
+        Maven.of("org.apache.commons:commons-lang3:3.17.0"),
+        Maven.of("com.acme:billing:2.1").from("https://maven.acme.com/releases").without("commons-logging:commons-logging"),
+        Git.at("https://github.com/acme/money", "a1b2c3d"),
         Git.at("git@github.com:acme/fakes.git", "a1b2c3d").folder("modules/core").forTests());
 }
 ```
 
-- **Only commits.** Ask for `main` and the error tells you which commit it's at right now, ready to
+- **Maven libraries run from their `-sources.jar`.** Parents, properties, managed versions, BOMs,
+  scopes, optional dependencies and exclusions all count. If a library you asked for has no sources,
+  that's an error. If it's one further down, `javai deps` says `(no sources)` and you only find out if
+  your code gets there.
+- **Git takes only commits.** Ask for `main` and the error tells you which commit it's at right now, ready to
   paste.
-- **`javai.lock` is what gets used.** It has full commits and a SHA-256 of every file, so a run with
-  a good lock never starts git or touches the network. If the content doesn't match, javai refuses.
+- **`javai.lock` is what gets used.** It has exact versions, full commits and a SHA-256 for each
+  library, so a run with a good lock never starts git or touches the network. If the content doesn't match, javai refuses.
   Commit it.
 - **Libraries bring their own dependencies** if they have a `build.java`. Otherwise javai looks for
   `src/main/java`, then `src`.
-- **One version of each.** The newer commit wins when one comes after the other, your own
-  `build.java` always wins, and if two commits are unrelated you have to pick. `javai deps` shows who
+- **One version of each.** The newest one asked for wins, not the one closest to you like in Maven.
+  Your own `build.java` always wins, and if two git commits are unrelated you have to pick. `javai deps` shows who
   asked for what.
 - **A library only has to work where you use it.** Its methods get checked when something reaches
   them, so one that needs a class we don't have doesn't stop you from using the rest. Chunks of
   Apache's `StringUtils` run unmodified today.
-- Files live in `~/.javai/git`, or `JAVAI_HOME` if you set it.
+- Files live in `~/.javai`, or `JAVAI_HOME` if you set it.
+- JUnit is built in, so declaring it does nothing. Ours gets used.
 
-**Dependencies:**
-
-- **Maven Central coordinates resolve to `-sources.jar` files.** We run source, so that's what we
-  fetch. Libraries without published sources can't be used (they'd need bytecode anyway).
-- **Git dependencies pinned to a commit**, like deps.edn. These are natural for a source runtime.
-- **One version per library, newest requested wins**, the tools.deps rule. No Maven nearest-wins
-  surprises. `javai deps` explains every choice.
-- **`javai.lock`** records exact versions and content hashes. Commit it.
-- Downloads land in a content-addressed cache in `~/.javai`.
+Checked against real Maven with seven libraries, from Guava to Spring Boot's web starter and the AWS S3
+client (43 libraries). They agree everywhere except one version in Hibernate, where newest wins picks
+2.1.1 and Maven picks 2.1.0.
 
 `build.java` is checked and run by javai itself, and javai starts in milliseconds, so evaluating the
 build file costs about 3 ms. Caching the description by content hash would get rid of most of that.
@@ -930,7 +930,7 @@ programs (a JSON parser first) directly in javai.
 
 ## Where we are
 
-Milestones 1 to 4 are done, and milestone 5, build and test, is underway. Update this section whenever a step lands, so
+Milestones 1 to 5 are done. Next up is milestone 6, green threads and I/O. Update this section whenever a step lands, so
 whoever picks the work up next (or me, on another machine) knows where to start.
 
 | Step | What | Status |
@@ -948,7 +948,8 @@ whoever picks the work up next (or me, on another machine) knows where to start.
 | 11 | `build.java`: `javai.build.Project`, tasks with arguments, `javai new`, `run`, `check` and `do` inside a project | Done |
 | 12 | `javai test`: the JUnit subset, table tests, structural diffs, plus line numbers in stack traces | Done |
 | 13 | Git dependencies: `Git.at`, `javai.lock`, `javai deps` | Done |
-| 14 | **Maven Central dependencies**. The TODO table in [The build system](#the-build-system) has the pieces | **Next**, closes milestone 5 |
+| 14 | Maven dependencies: `Maven.of`, POMs, version rules, source jars. Closes milestone 5 | Done |
+| 15 | **Milestone 6: green threads and I/O** | **Next** |
 
 **The JSON parser** is `tests/programs/JsonParser.java`. A sealed `JsonValue` made of records, with
 rendering, lookups and transforms each written as one pattern switch. The library
@@ -993,8 +994,10 @@ Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 | An exception thrown inside an inlined `finally` can be caught by the same `try` | Wrong control flow in a rare case | Not scheduled |
 | `\uXXXX` escapes outside string and char literals | Lexer doesn't translate them | Not scheduled |
 | `Character` only knows ASCII letters, digits and case | `Character.isLetter('é')` is false | Needs Unicode tables |
+| Maven version ranges | `[1.0,2.0)` uses 1.0, since we don't ask the server what exists | When a library needs it |
+| Private Maven repositories with a login, classifiers, snapshots | Not supported | When somebody needs one |
 | A dependency's `comptimeInputs`, git submodules and LFS | Not read, so a library can only embed files next to its source | When a library needs it |
-| JDK classes that real libraries ask for first: `StringBuffer`, `Appendable`, `Reader`, `Writer`, `Locale`, `Charset`, `ListIterator`, `java.lang.reflect.Array`, streams, array `clone()` | The library methods that use them are checker errors | Good candidates for the next round of library work |
+| JDK classes that real libraries ask for first: `StringBuffer`, `java.util.logging`, `Appendable`, `Reader`, `Writer`, `Locale`, `Charset`, `ListIterator`, `java.lang.reflect.Array`, streams, array `clone()` | The library methods that use them are checker errors | Good candidates for the next round of library work |
 | JUnit features that aren't there: `@Tag`, `@Timeout`, `@TestInstance`, `@NullSource`, `@CsvFileSource`, `Assumptions`, `assertTimeout`, the value-returning `assertDoesNotThrow` | `@Tag` and `@Timeout` are ignored, the rest are checker errors | When real tests ask |
 | Test output isn't captured | What a test prints shows up above its class's result | Not scheduled |
 | GC scans registers and statics conservatively | A dead object can survive if a stale value looks like a pointer to it | Not scheduled, harmless so far |

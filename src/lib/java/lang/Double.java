@@ -1,6 +1,8 @@
 package java.lang;
 
 public final class Double extends Number implements Comparable<Double> {
+    public static final int SIZE = 64;
+    public static final int BYTES = 8;
     public static final double MAX_VALUE = 1.7976931348623157E308;
     public static final double MIN_VALUE = 4.9E-324;
     public static final double POSITIVE_INFINITY = 1.0 / 0.0;

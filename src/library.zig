@@ -97,6 +97,7 @@ pub const classes = index(&.{
     "javai.build.BuildFailed",
     "javai.build.Dependency",
     "javai.build.Git",
+    "javai.build.Maven",
     "javai.build.Project",
     "javai.test.Diff",
     "javai.test.Runner",

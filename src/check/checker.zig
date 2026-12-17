@@ -313,13 +313,18 @@ pub const Checker = struct {
         for (known.files) |*file| if (file != known.info and !file.dependency) try c.loadFile(package, file);
     }
 
+    fn provided(c: *Checker, package: []const u8, name: []const u8) Allocator.Error!bool {
+        return library.find(try std.fmt.allocPrint(c.arena, "{s}.{s}", .{ package, name })) != null;
+    }
+
     fn loadFromRoots(c: *Checker, package: []const u8, name: []const u8) Allocator.Error!bool {
         const roots = c.roots orelse return false;
         if (std.mem.startsWith(u8, package, "java.")) return false;
         const known = try roots.package(package);
         var found = false;
         for (known.files) |*file| {
-            if (!std.mem.eql(u8, file.name, name) or file.loaded or (file.dependency and found)) continue;
+            if (!std.mem.eql(u8, file.name, name) or file.loaded) continue;
+            if (file.dependency and (found or try c.provided(package, name))) continue;
             try c.loadFile(package, file);
             found = true;
         }

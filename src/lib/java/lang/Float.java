@@ -1,6 +1,8 @@
 package java.lang;
 
 public final class Float extends Number implements Comparable<Float> {
+    public static final int SIZE = 32;
+    public static final int BYTES = 4;
     public static final float MAX_VALUE = 3.4028235E38f;
     public static final float MIN_VALUE = 1.4E-45f;
     public static final float POSITIVE_INFINITY = 1.0f / 0.0f;
