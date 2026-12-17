@@ -247,6 +247,7 @@ pub const Expr = struct {
         type_arg: TypeArg,
         class_literal: RuntimeType,
         bind: Bind,
+        baked: *const Baked,
         switch_value: *const Switch,
     };
 };
@@ -381,6 +382,24 @@ pub const NewObject = struct {
 pub const NewArray = struct {
     lengths: []const *const Expr,
     element: ?RuntimeType = null,
+};
+
+pub const Baked = struct {
+    nodes: []const Node,
+    root: u32,
+
+    pub const Node = union(enum) {
+        string: []const u16,
+        object: struct { type: Type, fields: []const FieldValue },
+        bytes: struct { type: Type, length: u32, bytes: []const u8 },
+        refs: struct { type: Type, items: []const ?u32 },
+        static: FieldId,
+    };
+
+    pub const FieldValue = struct {
+        field: FieldId,
+        value: union(enum) { bits: u64, node: ?u32 },
+    };
 };
 
 pub const Bind = struct {

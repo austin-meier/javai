@@ -1,0 +1,8 @@
+cbf43926
+{else=1, while=2, if=0} 2 false
+{else=1, for=9, while=2, if=0} [Rate[zone=east, price=1.5], Rate[zone=west, price=2.25]] 2.25
+5 ===== 003.1 GREEN true true
+6765
+55 3
+lucky
+east west ab45

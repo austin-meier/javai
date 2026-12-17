@@ -134,8 +134,14 @@ pub fn invoke(vm: *Vm, native: Native, args: []const u64) Error!u64 {
         .@"java.lang.Class.getName()" => try vm.stringFromAscii(classOfMirror(vm, args).name),
         .@"java.lang.Class.getSimpleName()" => try vm.stringFromAscii(try simpleName(vm, classOfMirror(vm, args))),
         .@"java.lang.Class.isInterface()" => @intFromBool(classOfMirror(vm, args).kind == .interface),
-        .@"java.lang.System.nanoTime()" => fromI64(@truncate(std.Io.Clock.now(.awake, vm.io).nanoseconds)),
-        .@"java.lang.System.currentTimeMillis()" => fromI64(@truncate(@divFloor(std.Io.Clock.now(.real, vm.io).nanoseconds, std.time.ns_per_ms))),
+        .@"java.lang.System.nanoTime()" => {
+            try vm.forbidAtComptime("read the clock");
+            return fromI64(@truncate(std.Io.Clock.now(.awake, vm.io).nanoseconds));
+        },
+        .@"java.lang.System.currentTimeMillis()" => {
+            try vm.forbidAtComptime("read the clock");
+            return fromI64(@truncate(@divFloor(std.Io.Clock.now(.real, vm.io).nanoseconds, std.time.ns_per_ms)));
+        },
         .@"java.lang.Math.max(double,double)" => fromF64(javaMax(asF64(args[0]), asF64(args[1]))),
         .@"java.lang.Math.min(double,double)" => fromF64(javaMin(asF64(args[0]), asF64(args[1]))),
         .@"java.lang.Math.sqrt(double)" => fromF64(@sqrt(asF64(args[0]))),
@@ -182,6 +188,7 @@ pub fn invoke(vm: *Vm, native: Native, args: []const u64) Error!u64 {
             return 0;
         },
         .@"java.io.PrintStream.writeString(int,java.lang.String)" => {
+            try vm.forbidAtComptime("print");
             const stream = if (asI32(args[0]) == 2) vm.err else vm.out;
             try writeUtf16(stream, vm.heap.stringUnits(try vm.nonNull(args[1])));
             return 0;

@@ -7,6 +7,7 @@ pub const Op = enum(u8) {
     load_const,
     load_string,
     load_null,
+    load_baked,
 
     add_i32,
     sub_i32,
@@ -294,10 +295,31 @@ pub const WellKnown = struct {
 
 pub const array_header_size = 16;
 
+pub const Baked = struct {
+    nodes: []const Node,
+    root: u32,
+
+    pub const Node = union(enum) {
+        string: []const u16,
+        object: struct { class: u32, slots: []const Slot },
+        bytes: struct { class: u32, length: u32, bytes: []const u8 },
+        refs: struct { class: u32, items: []const ?u32 },
+        static: u32,
+    };
+
+    pub const Slot = struct {
+        offset: u32,
+        size: u8,
+        value: union(enum) { bits: u64, node: ?u32 },
+    };
+};
+
 pub const Program = struct {
     functions: []const Function,
     classes: []const Class,
     strings: []const []const u16,
+    baked: []const Baked,
+    field_offsets: []const u32,
     static_count: u32,
     main: u32,
     main_takes_args: bool,

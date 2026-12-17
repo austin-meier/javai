@@ -9,7 +9,7 @@ const Allocator = std.mem.Allocator;
 const Heap = heap_module.Heap;
 const Ref = heap_module.Ref;
 
-pub const Error = error{ JavaThrow, OutOfMemory, WriteFailed };
+pub const Error = error{ JavaThrow, OutOfMemory, WriteFailed, Forbidden, TooLong };
 
 const ClassState = enum { uninitialized, initializing, initialized };
 
@@ -22,6 +22,7 @@ const Frame = struct {
 };
 
 const quantum = 10_000;
+pub const comptime_rounds = 50_000_000;
 const max_frames = 12_000;
 
 const cache_size = 256;
@@ -49,6 +50,7 @@ pub const Vm = struct {
     statics: []u64,
     class_states: []ClassState,
     string_refs: []Ref,
+    baked_refs: []Ref,
     class_objects: std.ArrayList(Ref),
     classes: std.ArrayList(bytecode.Class),
     class_arena: std.heap.ArenaAllocator,
@@ -59,6 +61,10 @@ pub const Vm = struct {
     thrown: Ref = 0,
     budget: u32 = quantum,
     next_hash: u32 = 0x2545F491,
+    at_comptime: bool = false,
+    expired: bool = false,
+    rounds: u64 = 0,
+    forbidden: []const u8 = "",
     instantiated: [cache_size]Instantiated = @splat(.{}),
     tested: [cache_size]Tested = @splat(.{}),
 
@@ -74,6 +80,8 @@ pub const Vm = struct {
         var classes: std.ArrayList(bytecode.Class) = .empty;
         try classes.appendSlice(gpa, program.classes);
         const string_refs = try gpa.alloc(Ref, program.strings.len);
+        const baked_refs = try gpa.alloc(Ref, program.baked.len);
+        @memset(baked_refs, 0);
         for (program.strings, string_refs) |units, *ref| ref.* = try heap.newString(types.string_id, units);
         return .{
             .gpa = gpa,
@@ -85,6 +93,7 @@ pub const Vm = struct {
             .statics = statics,
             .class_states = class_states,
             .string_refs = string_refs,
+            .baked_refs = baked_refs,
             .class_objects = class_objects,
             .classes = classes,
             .class_arena = .init(gpa),
@@ -193,6 +202,7 @@ pub const Vm = struct {
         vm.gpa.free(vm.statics);
         vm.gpa.free(vm.class_states);
         vm.gpa.free(vm.string_refs);
+        vm.gpa.free(vm.baked_refs);
         vm.class_objects.deinit(vm.gpa);
         vm.classes.deinit(vm.gpa);
         vm.instances.deinit(vm.gpa);
@@ -213,16 +223,34 @@ pub const Vm = struct {
         try vm.interpret(0);
     }
 
+    pub fn runFunction(vm: *Vm, function_id: u32) Error!u64 {
+        const slot: u32 = @intCast(vm.registers.items.len);
+        try vm.registers.append(vm.gpa, 0);
+        try vm.pushFrame(function_id, slot, null);
+        try vm.initClass(vm.program.functions[function_id].class);
+        try vm.interpret(0);
+        return vm.registers.items[slot];
+    }
+
     pub fn writeUncaught(vm: *Vm, w: *std.Io.Writer) Error!void {
         const thrown = vm.thrown;
         try w.writeAll("Exception in thread \"main\" ");
+        try vm.describeThrown(w);
+        try w.writeByte('\n');
+        try vm.writeBacktrace(w, thrown);
+    }
+
+    pub fn describeThrown(vm: *Vm, w: *std.Io.Writer) Error!void {
+        const thrown = vm.thrown;
         if (vm.callJava(vm.program.well_known.describe_function, &.{thrown})) |description| {
             try natives.writeUtf16(w, vm.heap.stringUnits(@truncate(description)));
         } else |err| switch (err) {
             error.JavaThrow => try w.writeAll(vm.classes.items[vm.heap.classOf(thrown)].name),
             else => return err,
         }
-        try w.writeByte('\n');
+    }
+
+    fn writeBacktrace(vm: *Vm, w: *std.Io.Writer, thrown: Ref) Error!void {
         const backtrace = vm.readU32(thrown, vm.program.well_known.throwable_backtrace_offset);
         if (backtrace == 0) return;
         const length = vm.heap.arrayLength(backtrace);
@@ -267,7 +295,53 @@ pub const Vm = struct {
 
     fn tick(vm: *Vm) void {
         vm.budget -= 1;
-        if (vm.budget == 0) vm.budget = quantum;
+        if (vm.budget == 0) {
+            vm.budget = quantum;
+            vm.rounds += quantum;
+            if (vm.at_comptime and vm.rounds >= comptime_rounds) vm.expire();
+        }
+    }
+
+    fn expire(vm: *Vm) void {
+        vm.expired = true;
+        vm.heap.threshold = 0;
+    }
+
+    pub fn forbidAtComptime(vm: *Vm, what: []const u8) Error!void {
+        if (!vm.at_comptime) return;
+        vm.forbidden = what;
+        return error.Forbidden;
+    }
+
+    fn loadBaked(vm: *Vm, value: bytecode.Baked) Allocator.Error!Ref {
+        const refs = try vm.gpa.alloc(Ref, value.nodes.len);
+        defer vm.gpa.free(refs);
+        for (value.nodes, refs) |node, *ref| ref.* = switch (node) {
+            .string => |units| try vm.heap.newString(types.string_id, units),
+            .static => |field| @truncate(vm.statics[field]),
+            .object => |object| try vm.heap.allocate(object.class, vm.classes.items[object.class].instance_size - 8),
+            .bytes => |bytes| blk: {
+                const ref_to_array = try vm.heap.allocateArray(bytes.class, bytes.length, vm.classes.items[bytes.class].element.?.size());
+                @memcpy(vm.heap.arrayElements(ref_to_array)[0..bytes.bytes.len], bytes.bytes);
+                break :blk ref_to_array;
+            },
+            .refs => |list| try vm.heap.allocateArray(list.class, @intCast(list.items.len), 4),
+        };
+        for (value.nodes, refs) |node, ref| switch (node) {
+            .object => |object| for (object.slots) |slot| {
+                const bits: u64 = switch (slot.value) {
+                    .bits => |bits| bits,
+                    .node => |index| if (index) |found| refs[found] else 0,
+                };
+                const raw = std.mem.toBytes(std.mem.nativeToLittle(u64, bits));
+                @memcpy((vm.heap.bytes(ref) + slot.offset)[0..slot.size], raw[0..slot.size]);
+            },
+            .refs => |list| for (list.items, 0..) |item, index| {
+                std.mem.writeInt(u32, (vm.heap.arrayElements(ref) + index * 4)[0..4], if (item) |found| refs[found] else 0, .little);
+            },
+            else => {},
+        };
+        return refs[value.root];
     }
 
     pub fn identityHash(vm: *Vm, ref: Ref) u32 {
@@ -436,6 +510,7 @@ pub const Vm = struct {
         for (vm.registers.items) |value| try vm.markCandidate(&pending, value);
         for (vm.statics) |value| try vm.markCandidate(&pending, value);
         for (vm.string_refs) |ref| try vm.markRef(&pending, ref);
+        for (vm.baked_refs) |ref| try vm.markRef(&pending, ref);
         for (vm.class_objects.items) |ref| try vm.markRef(&pending, ref);
         try vm.markRef(&pending, vm.thrown);
         while (pending.pop()) |ref| {
@@ -508,7 +583,10 @@ pub const Vm = struct {
 
     fn run(vm: *Vm, stop_depth: usize) Error!void {
         while (vm.frames.items.len > stop_depth) {
-            if (vm.heap.wantsCollection()) try vm.collect();
+            if (vm.heap.wantsCollection()) {
+                if (vm.expired) return error.TooLong;
+                try vm.collect();
+            }
             const frame = &vm.frames.items[vm.frames.items.len - 1];
             const function = &vm.program.functions[frame.function];
             const instr = function.code[frame.pc];
@@ -522,6 +600,11 @@ pub const Vm = struct {
                 .load_const => r[a] = function.constants[b],
                 .load_string => r[a] = vm.string_refs[instr.wide()],
                 .load_null => r[a] = 0,
+                .load_baked => {
+                    const ref = &vm.baked_refs[instr.wide()];
+                    if (ref.* == 0) ref.* = try vm.loadBaked(vm.program.baked[instr.wide()]);
+                    r[a] = ref.*;
+                },
 
                 .add_i32 => r[a] = fromI32(asI32(r[b]) +% asI32(r[c])),
                 .sub_i32 => r[a] = fromI32(asI32(r[b]) -% asI32(r[c])),
@@ -721,7 +804,7 @@ pub const Vm = struct {
                     try vm.invoke(function_id, frame.base + a, frame.base + c);
                 },
                 .ret, .ret_void => {
-                    const value = r[a];
+                    const value = if (instr.op == .ret) r[a] else 0;
                     const finished = vm.frames.pop().?;
                     vm.registers.shrinkRetainingCapacity(finished.base);
                     if (instr.op == .ret) if (finished.return_to) |slot| {

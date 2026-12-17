@@ -3,7 +3,7 @@ const javai = @import("javai");
 
 const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "Objects", "Arrays", "Exceptions", "Switches", "EnumsRecords", "Garbage", "Generics", "Closures", "NestedClasses", "Reified", "Varargs", "CollectionsDemo", "HashOrder", "Boxing", "StaticImports", "NumberText", "FormatFuzz", "Patterns", "JsonParser" };
 
-const superset_programs = [_][]const u8{ "Superset", "PrimitiveGenerics", "SpecializedClasses", "SpecializedMethods", "JsonEncode", "ComptimeTypes" };
+const superset_programs = [_][]const u8{ "Superset", "PrimitiveGenerics", "SpecializedClasses", "SpecializedMethods", "JsonEncode", "ComptimeTypes", "ComptimeValues", "ComptimeParameters" };
 
 const Run = struct {
     exit_code: u8,
@@ -33,7 +33,7 @@ test "javai superset programs print their expected output" {
     inline for (superset_programs) |name| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
-        const result = try runProgram(arena.allocator(), name ++ ".javai", @embedFile("programs/" ++ name ++ ".javai"));
+        const result = try runProgram(arena.allocator(), "tests/programs/" ++ name ++ ".javai", @embedFile("programs/" ++ name ++ ".javai"));
         if (result.err.len > 0) std.debug.print("{s}: {s}\n", .{ name, result.err });
         try std.testing.expectEqual(@as(u8, 0), result.exit_code);
         try std.testing.expectEqualStrings(@embedFile("programs/" ++ name ++ ".out"), result.out);
@@ -527,7 +527,7 @@ test "comptime errors name the type and the call that asked for it" {
         \\Bad.javai:8:93: error: List<Integer> has no fields to list, since it's an interface; give it its own case (with T = List<Integer>, called from Bad.javai:66:28)
         \\Bad.javai:16:24: error: can't encode Thread (with T = Thread, called from Bad.javai:57:9)
         \\Bad.javai:21:16: error: no case matches String; add one, or a default (with T = String, called from Bad.javai:58:9)
-        \\Bad.javai:27:22: error: this isn't known at comptime; only constants, types and their fields are so far (with T = int, called from Bad.javai:59:9)
+        \\Bad.javai:27:22: error: n is only known when the program runs, so it can't be used at comptime (with T = int, called from Bad.javai:59:9)
         \\Bad.javai:31:16: error: T is a type, not a value; use comptime switch (T), T.name() or T.fields()
         \\Bad.javai:35:28: error: at comptime a type has name() and fields(), and size() isn't one of them (with T = String, called from Bad.javai:61:9)
         \\Bad.javai:40:29: error: deep keeps calling itself with a bigger type, so there would be no end to the versions of it (with T = List<List<List<List<List<List<List<List<List<Integer>>>>>>>>>, called from Bad.javai:62:9)
@@ -535,7 +535,7 @@ test "comptime errors name the type and the call that asked for it" {
         \\Bad.javai:49:32: error: T isn't known at comptime here; only a method's own type parameters are
         \\Bad.javai:50:23: error: encode needs to know its type at comptime, and T isn't known here
         \\Bad.javai:64:28: error: tag uses comptime, so it can't override or be overridden: every call has to know exactly which version it gets
-        \\Bad.javai:67:30: error: this isn't known at comptime; only constants, types and their fields are so far
+        \\Bad.javai:67:30: error: args is only known when the program runs, so it can't be used at comptime
         \\
     , result.err);
 }
@@ -558,7 +558,7 @@ test "comptime needs a .javai file" {
         \\Plain.java:2:39: error: comptime needs a .javai file
         \\Plain.java:3:29: error: comptime needs a .javai file
         \\Plain.java:4:29: error: comptime needs a .javai file
-        \\Plain.java:5:31: error: comptime parameters aren't supported yet
+        \\Plain.java:5:31: error: comptime needs a .javai file
         \\
     , result.err);
 }
@@ -605,6 +605,83 @@ test "comptime field reads keep their nullness" {
     try std.testing.expectEqual(@as(u8, 1), result.exit_code);
     try std.testing.expectEqualStrings(
         \\Nulls.javai:8:90: error: passing 'text', which may be null, as non-null parameter 1 of length()
+        \\
+    , result.err);
+}
+
+test "code that can't run at comptime says why" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\import java.util.*;
+        \\import javai.Comptime;
+        \\
+        \\public class BadRun {
+        \\    enum Mode { A }
+        \\    static int counter = 0;
+        \\    static final int[] MANUAL;
+        \\    static { MANUAL = new int[] { 1 }; }
+        \\
+        \\    static int noisy() { System.out.println("hi"); return 1; }
+        \\    static long clock() { return System.nanoTime(); }
+        \\    static int boom(int[] a) { return a[3]; }
+        \\    static int broken() { return "x"; }
+        \\    static Map<Mode, String> byMode() { Map<Mode, String> m = new HashMap<>(); m.put(Mode.A, "a"); return m; }
+        \\    static final comptime int LOOP = Other.BACK + 1;
+        \\    static class Other { static final comptime int BACK = LOOP + 1; }
+        \\    static comptime int loose = 3;
+        \\    static int power(int base, comptime int exponent) { return base * power(base, exponent - 1); }
+        \\    static int sized(comptime int size) { comptime if (size > 2) Comptime.error("too big: " + size); return size; }
+        \\    static class Box { Box(comptime int n) {} }
+        \\
+        \\    static void run(int n) {
+        \\        comptime int a = noisy();
+        \\        comptime int b = (int) clock();
+        \\        comptime int c = boom(new int[] { 1 });
+        \\        comptime int e = broken();
+        \\        comptime var f = byMode();
+        \\        comptime int g = MANUAL[0];
+        \\        comptime int h = n * 2;
+        \\        comptime int i = Integer.parseInt("12x");
+        \\        comptime var k = Mode.A.getClass();
+        \\        int j = sized(n);
+        \\        int l = sized(3);
+        \\        int m = power(2, 3);
+        \\        String s = Comptime.embed("nope.txt") + Comptime.embed("../secret");
+        \\        comptime for (int x : n) {}
+        \\        comptime for (int x = 0; ; x++) {}
+        \\        comptime for (int x = 0; x < 3; n++) {}
+        \\        comptime List<String> names = null;
+        \\        comptime for (String name : names) {}
+        \\    }
+        \\
+        \\    public static void main(String[] args) { run(1); }
+        \\}
+    ;
+    const result = try runProgram(arena.allocator(), "BadRun.javai", source);
+    try std.testing.expectEqual(@as(u8, 1), result.exit_code);
+    try std.testing.expectEqualStrings(
+        \\BadRun.javai:13:34: error: incompatible types: String cannot be converted to int
+        \\BadRun.javai:15:38: error: BACK needs its own value to work out its value
+        \\BadRun.javai:16:59: error: LOOP needs its own value to work out its value
+        \\BadRun.javai:17:25: error: a comptime field has to be static final
+        \\BadRun.javai:18:71: error: power already has 1000 versions and keeps asking for more; does it ever stop calling itself? (with exponent = -996, called from BadRun.javai:34:17)
+        \\BadRun.javai:19:66: error: too big: 3 (with size = 3, called from BadRun.javai:33:17)
+        \\BadRun.javai:20:41: error: constructors can't have comptime parameters; use a static method
+        \\BadRun.javai:23:26: error: code running at comptime can't print
+        \\BadRun.javai:24:32: error: code running at comptime can't read the clock
+        \\BadRun.javai:25:26: error: this threw java.lang.ArrayIndexOutOfBoundsException: Index 3 out of bounds for length 1 at comptime
+        \\BadRun.javai:27:26: error: the result holds something hashed by its identity, like an enum or a plain object used as a HashMap key, which can't be kept after comptime
+        \\BadRun.javai:28:26: error: MANUAL gets its value in a static block, and those don't run at comptime
+        \\BadRun.javai:29:26: error: n is only known when the program runs, so it can't be used at comptime
+        \\BadRun.javai:30:26: error: this threw java.lang.NumberFormatException: For input string: "12x" at comptime
+        \\BadRun.javai:31:26: error: the result holds a Class, which can't be kept after comptime
+        \\BadRun.javai:32:23: error: n is only known when the program runs, so it can't be used at comptime
+        \\BadRun.javai:35:35: error: can't embed nope.txt: there's no such file
+        \\BadRun.javai:36:31: error: comptime for goes over an array, a collection or T.fields(), not int
+        \\BadRun.javai:37:18: error: a comptime for needs a condition, or it never ends
+        \\BadRun.javai:38:41: error: a comptime for can only update its own variable
+        \\BadRun.javai:40:37: error: comptime for goes over an array, a collection or T.fields(), not <null>
         \\
     , result.err);
 }

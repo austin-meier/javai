@@ -325,6 +325,11 @@ reflection version running on the JDK.
 | `T.name()`, `T.fields()` | The type's name, and its fields |
 | `f.name()`, `f.index()`, `f.type()`, `f.get(object)` | One field. `get` has the field's real type, so an `int` stays an `int` |
 | `comptime var fields = T.fields();` | A name for something known at comptime |
+| `static final comptime int[] CRC = crcTable();` | Runs `crcTable()` while checking and keeps the result |
+| `comptime fib(20)` | The same thing in the middle of an expression |
+| `static int power(int base, comptime int exponent)` | A version of the method per `exponent`, which is a constant inside it |
+| `comptime for (int i = 0; i < size; i++)`, `comptime for (String name : NAMES)` | Unrolls over a count, an array or a collection |
+| `Comptime.embed("query.sql")` | The text of a file next to the source, or below it |
 | `Comptime.error("...")` | Your own checker error, like Zig's `@compileError` |
 
 How it behaves, so nothing here is a surprise:
@@ -347,28 +352,35 @@ How it behaves, so nothing here is a surprise:
 - **`comptime` is still a normal name.** It only means something in front of `if`, `for`, `switch`,
   a declaration or a value, and only in `.javai` files.
 
-### Other shapes
+### Running code while checking
 
-Not built yet, apart from constants simple enough to fold (`static final comptime int MAX = 4 * 8;`).
-The rest needs the checker to run code.
+When something isn't a simple constant, the checker wraps it in a little method, finds every method
+it can reach, and runs it in the same VM your program uses. The result goes into the program as data.
+That's the whole trick, and it has some nice consequences:
 
-```java
-// comptime parameters: values known at check time
-static int[] lookupTable(comptime int size) { ... }
+- **It's just your code.** No separate comptime language. Delete the word `comptime` and you get the
+  same output, only computed later. `ComptimeValues` in `tests/programs` is checked against the JDK
+  that way.
+- **Real objects come through**: arrays, strings, records, lists, maps, enum constants. A `HashMap`
+  keeps its buckets, so it iterates in the same order.
+- **A comptime value is one object**, like any `static final`. If you change the list, everybody sees
+  it.
+- **Reading a local is an error.** `n is only known when the program runs, so it can't be used at
+  comptime`.
+- **Static fields get initialized one at a time, when something needs them.** Static blocks don't run.
+- **Exceptions and endless loops are checker errors**, pointing at the line that asked.
+- **Code after a comptime return doesn't exist.** `comptime if (exponent == 0) return 1;` ends that
+  version, which is how a comptime recursion stops.
 
-// comptime constants, computed once, baked into the image
-static final comptime int[] CRC_TABLE = buildCrcTable();
-
-// embedding files (Zig's @embedFile)
-static final comptime String SCHEMA = Comptime.embed("db/schema.sql");
-```
+Each value that needs running costs about a millisecond of checking.
 
 ### Rules
 
 - **Full language, no I/O.** Comptime code can call anything in the program and the class library.
   Calls into effectful natives (clock, env, random, network, filesystem) are checker errors.
-- **Files come in through `Comptime.embed`**, and only from paths declared as `comptimeInputs` in
-  `build.java`. Builds stay deterministic and cacheable.
+- **Files come in through `Comptime.embed`**, and only from the source file's own folder or below.
+  Once `build.java` exists they'll have to be declared as `comptimeInputs` too, so builds stay
+  deterministic and cacheable.
 - **Comptime doesn't add members to existing classes.** The Zig way is generic functions specialized
   per type (`Json.encode(order)`), not injecting `order.toJson()`. That sidesteps the "generated
   members are invisible to every other tool" problem completely.
@@ -793,7 +805,7 @@ programs (a JSON parser first) directly in javai.
 
 ## Where we are
 
-Milestone 4, comptime, is about half done: `Json.encode` works. Update this section whenever a step lands, so
+Milestone 4, comptime, has one step left: `Json.decode`. Update this section whenever a step lands, so
 whoever picks the work up next (or me, on another machine) knows where to start.
 
 | Step | What | Status |
@@ -805,16 +817,16 @@ whoever picks the work up next (or me, on another machine) knows where to start.
 | 5 | `List<int>` primitive specialization, see [Reified generics](#reified-generics) | Done |
 | 6 | JSON parser written in javai, the milestone deliverable, plus the record patterns and sealed exhaustiveness it needed | Done |
 | 7 | `comptime switch`, `if` and `for`, `T.fields()`, a version of the method per type, see [Comptime](#what-works-today) | Done |
-| 8 | **Running code while checking**: comptime constants and parameters, `Comptime.embed` | **Next** |
-| 9 | Building a record from its fields, then `Json.decode`, which closes milestone 4 | After that |
+| 8 | Running code while checking: comptime constants, parameters and loops, `Comptime.embed` | Done |
+| 9 | **Building a record from its fields, listing a sealed type's records, then `Json.decode`**, which closes milestone 4 | **Next** |
 
 **The JSON parser** is `tests/programs/JsonParser.java`. A sealed `JsonValue` made of records, with
 rendering, lookups and transforms each written as one pattern switch. Keep it handy: milestone 4's
 comptime `Json.encode` / `Json.decode` gets compared against it.
 
-**Running code while checking** means the checker lowers a method, runs it in the VM and turns the
-result back into a constant. `src/check/comptime.zig` is where it plugs in: `requireConstant` is the
-one place that says "this isn't known at comptime".
+**`Json.decode`** needs two new things at comptime: a way to make a `T` out of values for its fields,
+and a way to list the types a sealed interface permits. The second one also lets `Json.encode` take
+sealed types. `src/check/comptime.zig` has the language side and `src/check/evaluate.zig` runs code.
 
 **How we verify a step**, the same every time:
 
@@ -864,6 +876,9 @@ Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 | Primitive class literals (`int.class`, and `T.class` when `T = int`), multi-dimensional `new T[a][b]`, array initializers of `T` | Checker error | Not scheduled |
 | Methods that take `Object` box a primitive argument | `map.get(5)` on a `Map<int, V>` allocates an `Integer` for the call. Storage and `T`-typed parameters never box | Not scheduled |
 | Diamond without a target type in specialized code | `var copy = new Box<>(value)` infers `Box<Integer>` when `T = int`, so write `new Box<T>(value)` | When real code trips on it |
+| Comptime results that hold identity hashes | A `HashMap` or `HashSet` keyed by enums can't be kept, since the hash would be different at runtime. Checker error | When real code asks, probably with stable enum hashes |
+| Every comptime evaluation lowers the whole program again | About a millisecond each, so hundreds of them would be slow | Lower only what's reachable |
+| Comptime parameters on constructors and in local classes | Checker error | Not scheduled |
 | Comptime on a class's own type parameter (`class Codec<T>` calling `T.fields()`) | Checker error, since only generic methods get a version per type | When real code asks |
 | Comptime on sealed interfaces | `T.fields()` is an error and there's no way to list the permitted types, so `Json.encode` can't take a sealed type yet | With `Json.decode`, which needs it too |
 | Annotations on fields at comptime | No way to read them, so no renaming a JSON key | When real code asks |

@@ -1,0 +1,56 @@
+import java.util.*;
+
+public class ComptimeValues {
+    record Rate(String zone, double price) {}
+    enum Color { RED, GREEN }
+
+    static final int SIZE = 16;
+    static final comptime int[] CRC = crcTable();
+    static final comptime Map<String, int> KEYWORDS = keywords("if", "else", "while");
+    static final comptime List<Rate> RATES = List.of(new Rate("east", 1.5), new Rate("west", 2.25));
+    static final comptime long[][] GRID = { { 1, 2 }, { 3L } };
+    static final comptime String BANNER = "=".repeat(5) + String.format(" %05.1f ", 3.14159) + Color.GREEN;
+    static final comptime Color FAVORITE = Color.valueOf("GREEN");
+    static final comptime int TOTAL = Arrays.hashCode(CRC) + SIZE;
+
+    static int[] crcTable() {
+        int[] table = new int[256];
+        for (int n = 0; n < table.length; n++) {
+            int c = n;
+            for (int k = 0; k < 8; k++) c = (c & 1) != 0 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+            table[n] = c;
+        }
+        return table;
+    }
+
+    static Map<String, int> keywords(String... words) {
+        Map<String, int> map = new HashMap<>();
+        for (String word : words) map.put(word, map.size());
+        return map;
+    }
+
+    static int crc(String text) {
+        int c = -1;
+        for (char ch : text.toCharArray()) c = CRC[(c ^ ch) & 0xFF] ^ (c >>> 8);
+        return ~c;
+    }
+
+    static int fib(int n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+
+    public static void main(String[] args) {
+        System.out.println(Integer.toHexString(crc("123456789")));
+        System.out.println(KEYWORDS + " " + KEYWORDS.get("while") + " " + KEYWORDS.containsKey("for"));
+        KEYWORDS.put("for", 9);
+        System.out.println(KEYWORDS + " " + RATES + " " + RATES.get(1).price());
+        System.out.println(GRID[1][0] + GRID[0].length + " " + BANNER + " " + (FAVORITE == Color.GREEN) + " " + (TOTAL == Arrays.hashCode(crcTable()) + 16));
+        System.out.println(comptime fib(20));
+        comptime int tenth = fib(10);
+        comptime var sorted = new ArrayList<>(List.of(3, 1, 2));
+        System.out.println(tenth + " " + sorted.size());
+        comptime if (fib(7) == 13) System.out.println("lucky");
+        comptime for (var rate : RATES) System.out.print(rate.zone() + " ");
+        comptime for (String word : List.of("a", "b")) System.out.print(word);
+        comptime for (int n : new int[] { 4, 5 }) System.out.print(n);
+        System.out.println();
+    }
+}

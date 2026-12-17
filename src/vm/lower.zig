@@ -28,6 +28,8 @@ pub fn lower(arena: Allocator, program: tir.Program, main: tir.MethodId) Allocat
         .functions = functions,
         .classes = lowering.classes.items,
         .strings = lowering.strings.list.items,
+        .baked = lowering.baked.items,
+        .field_offsets = lowering.field_offsets,
         .static_count = @intCast(program.fields.len),
         .main = main,
         .main_takes_args = program.methods[main].params.len == 1,
@@ -50,7 +52,7 @@ fn placeholder(method: tir.Method, native: ?natives.Native) bytecode.Function {
     };
 }
 
-fn elementKind(t: Type) ElementKind {
+pub fn elementKind(t: Type) ElementKind {
     return switch (t) {
         .boolean => .boolean,
         .byte => .byte,
@@ -88,6 +90,8 @@ const Lowering = struct {
     arena: Allocator,
     program: tir.Program,
     strings: StringPool,
+    baked: std.ArrayList(bytecode.Baked) = .empty,
+    baked_indices: std.AutoHashMapUnmanaged(*const tir.Baked, u32) = .empty,
     classes: std.ArrayList(bytecode.Class) = .empty,
     states: []BuildState,
     array_classes: std.StringHashMapUnmanaged(u32) = .empty,
@@ -399,6 +403,33 @@ const Lowering = struct {
             .type_var => |variable| if (variable.bounds.len > 0) try l.writeTypeName(w, variable.bounds[0]) else try w.writeAll("java.lang.Object"),
             else => try w.writeAll(@tagName(t)),
         }
+    }
+
+    fn bakedValue(l: *Lowering, value: *const tir.Baked) Allocator.Error!u32 {
+        if (l.baked_indices.get(value)) |existing| return existing;
+        const nodes = try l.arena.alloc(bytecode.Baked.Node, value.nodes.len);
+        for (value.nodes, nodes) |node, *slot| slot.* = switch (node) {
+            .string => |units| .{ .string = units },
+            .static => |field| .{ .static = field },
+            .bytes => |bytes| .{ .bytes = .{ .class = try l.runtimeClass(bytes.type), .length = bytes.length, .bytes = bytes.bytes } },
+            .refs => |refs| .{ .refs = .{ .class = try l.runtimeClass(refs.type), .items = refs.items } },
+            .object => |object| blk: {
+                const slots = try l.arena.alloc(bytecode.Baked.Slot, object.fields.len);
+                for (object.fields, slots) |entry, *target| target.* = .{
+                    .offset = l.field_offsets[entry.field],
+                    .size = @intCast(elementKind(l.program.fields[entry.field].type).size()),
+                    .value = switch (entry.value) {
+                        .bits => |bits| .{ .bits = bits },
+                        .node => |index| .{ .node = index },
+                    },
+                };
+                break :blk .{ .object = .{ .class = try l.runtimeClass(object.type), .slots = slots } };
+            },
+        };
+        try l.baked.append(l.arena, .{ .nodes = nodes, .root = value.root });
+        const index: u32 = @intCast(l.baked.items.len - 1);
+        try l.baked_indices.put(l.arena, value, index);
+        return index;
     }
 
     fn lowerMethod(l: *Lowering, method: tir.Method, code: tir.Code) Allocator.Error!bytecode.Function {
@@ -891,6 +922,12 @@ const Builder = struct {
                 const rhs = try b.lowerExpr(binary.rhs, null);
                 try b.emit(.{ .op = binaryOpcode(binary.op, reprOf(binary.operand_type)), .a = dest, .b = lhs, .c = rhs });
                 b.next_reg = mark;
+                return dest;
+            },
+            .baked => |baked| {
+                const dest = b.into(want);
+                for (baked.nodes) |node| if (node == .static) try b.ensureInit(b.l.program.fields[node.static].owner);
+                try b.emit(Instr.withWide(.load_baked, dest, try b.l.bakedValue(baked)));
                 return dest;
             },
             .bind => |bind| {
@@ -1397,7 +1434,7 @@ fn arrayStoreOp(kind: ElementKind) Op {
 
 fn readsLocal(value: *const tir.Expr, local: tir.LocalId) bool {
     return switch (value.kind) {
-        .constant, .static_field => false,
+        .constant, .static_field, .baked => false,
         .local => |id| id == local,
         .assign => |assign| targetReads(assign.target, local) or readsLocal(assign.value, local),
         .compound_assign => |compound| targetReads(compound.target, local) or readsLocal(compound.value, local),
@@ -1436,7 +1473,7 @@ fn targetReads(target: tir.Target, local: tir.LocalId) bool {
 
 fn writesLocals(value: *const tir.Expr) bool {
     return switch (value.kind) {
-        .constant, .local, .static_field => false,
+        .constant, .local, .static_field, .baked => false,
         .assign => |assign| assign.target == .local or writesLocals(assign.value),
         .compound_assign => |compound| compound.target == .local or writesLocals(compound.value),
         .increment => |increment| increment.target == .local,

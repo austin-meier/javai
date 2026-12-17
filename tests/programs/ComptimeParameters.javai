@@ -1,0 +1,78 @@
+import java.util.*;
+import javai.Comptime;
+
+public class ComptimeParameters {
+    enum Mode { FAST, SAFE }
+
+    static final comptime String QUERY = Comptime.embed("embedded/query.sql");
+    static final comptime int LINES = QUERY.split("\n").length;
+
+    static int power(int base, comptime int exponent) {
+        comptime if (exponent == 0) return 1;
+        return base * power(base, exponent - 1);
+    }
+
+    static long sumOfSquares(comptime int count) {
+        long total = 0;
+        comptime for (int i = 1; i <= count; i++) total += i * i;
+        return total;
+    }
+
+    static String log(comptime Mode mode, String text) {
+        return comptime switch (mode) {
+            case FAST -> text;
+            case SAFE -> "[" + text.trim() + "]";
+        };
+    }
+
+    static <T> String column(T row, comptime String name) {
+        comptime for (var f : T.fields()) {
+            comptime if (f.name().equals(name)) return String.valueOf(f.get(row));
+        }
+        Comptime.error(T.name() + " has no field called " + name);
+        return null;
+    }
+
+    record User(String name, int age) {}
+
+    static String steps(comptime int from, comptime boolean down) {
+        StringBuilder out = new StringBuilder();
+        comptime for (int i = from; i > 0 && i < 100; i = down ? i - 3 : i * 2) {
+            comptime if (i % 2 == 0) continue;
+            comptime if (i == 1 && down) break;
+            out.append(i).append(' ');
+        }
+        comptime for (int i = 0, j = 10; i < j; i += 3, j--) out.append(i).append(':').append(j).append(' ');
+        return out.toString();
+    }
+
+    static boolean isPrime(int n) {
+        for (int i = 2; i * i <= n; i++) if (n % i == 0) return false;
+        return n > 1;
+    }
+
+    static List<int> primesBelow(int limit) {
+        List<int> primes = new ArrayList<>();
+        for (int n = 2; n < limit; n++) if (isPrime(n)) primes.add(n);
+        return primes;
+    }
+
+    static List<int> shared() {
+        comptime List<int> primes = primesBelow(30);
+        return primes;
+    }
+
+    public static void main(String[] args) {
+        System.out.println(power(3, 4) + " " + sumOfSquares(5) + " " + LINES + " " + QUERY.contains("café") + " " + QUERY.length());
+        System.out.println(log(Mode.FAST, " a ") + log(Mode.SAFE, " b "));
+        User ada = new User("Ada", 36);
+        System.out.println(column(ada, "name") + " " + column(ada, "age"));
+        System.out.println(steps(7, true) + "| " + steps(3, false));
+        System.out.println(comptime primesBelow(50));
+        comptime for (int prime : primesBelow(12)) System.out.print(prime + " ");
+        shared().add(31);
+        System.out.println(shared());
+        comptime Map<String, Mode> modes = Map.of("quick", Mode.FAST);
+        System.out.println(modes.get("quick") == Mode.FAST);
+    }
+}

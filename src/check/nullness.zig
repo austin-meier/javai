@@ -462,7 +462,7 @@ const Analyzer = struct {
             },
             .cast => |operand| return a.expr(operand, state),
             .cast_runtime => |cast| return a.expr(cast.operand, state),
-            .type_arg, .class_literal => return .non_null,
+            .type_arg, .class_literal, .baked => return .non_null,
             .bind => |bind| {
                 const fact = try a.expr(bind.value, state);
                 state.* = try a.withLocal(state.*, bind.local, fact);

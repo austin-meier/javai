@@ -4,6 +4,7 @@ const checker_module = @import("checker.zig");
 const generics = @import("generics.zig");
 const lexer = @import("../syntax/lexer.zig");
 const location = @import("../syntax/location.zig");
+const evaluate_code = @import("evaluate.zig");
 const tir = @import("tir.zig");
 const types = @import("types.zig");
 
@@ -16,6 +17,8 @@ const Type = types.Type;
 const TypeVar = types.TypeVar;
 
 const max_type_depth = 10;
+const max_rounds = 10_000;
+const max_versions = 1_000;
 
 pub const Known = union(enum) {
     type: Type,
@@ -317,9 +320,17 @@ pub fn constantOf(mc: *MethodChecker, value: *const tir.Expr) ?tir.Constant {
     return mc.constantValue(value);
 }
 
+fn isEnumConstant(mc: *const MethodChecker, value: *const tir.Expr) bool {
+    if (value.kind != .static_field) return false;
+    const c = mc.c;
+    const field = c.fields.items[value.kind.static_field];
+    const owner = c.classes.items[field.owner];
+    return owner.special == .enumeration and c.field_final.items[value.kind.static_field] and field.type.isClass(field.owner);
+}
+
 pub fn requireConstant(mc: *MethodChecker, value: *const tir.Expr) Error!*const tir.Expr {
-    const constant = constantOf(mc, value) orelse
-        return mc.fail(value.span, "this isn't known at comptime; only constants, types and their fields are so far", .{});
+    if (value.kind == .baked or isEnumConstant(mc, value)) return value;
+    const constant = constantOf(mc, value) orelse return evaluate_code.evaluate(mc, value);
     const made = try mc.makeConstant(value.span, constant);
     return mc.create(tir.Expr{ .type = value.type, .span = value.span, .kind = made.kind });
 }
@@ -329,6 +340,7 @@ pub fn checkStatement(mc: *MethodChecker, statement: *const ast.Stmt) Error!tir.
     switch (statement.kind) {
         .@"if" => |branch| return checkIf(mc, branch),
         .for_each => |loop| return checkForEach(mc, statement.span, loop),
+        .@"for" => |loop| return checkFor(mc, statement.span, loop),
         .@"switch" => |syntax| {
             const chosen = try chooseCase(mc, statement.span, syntax);
             const saved = mc.type_names;
@@ -340,7 +352,7 @@ pub fn checkStatement(mc: *MethodChecker, statement: *const ast.Stmt) Error!tir.
             const body = try mc.create(tir.Stmt{ .block = try mc.checkStatements(chosen.case.body) });
             return .{ .labeled = .{ .target = target, .body = body } };
         },
-        else => return mc.fail(statement.span, "comptime for goes over something known at comptime, like T.fields()", .{}),
+        else => unreachable,
     }
 }
 
@@ -353,27 +365,303 @@ fn checkIf(mc: *MethodChecker, branch: ast.If) Error!tir.Stmt {
 
 fn checkForEach(mc: *MethodChecker, span: ast.Span, loop: ast.ForEach) Error!tir.Stmt {
     const arena = mc.c.arena;
-    const iterable = try evaluate(mc, loop.iterable);
-    if (iterable == null or iterable.? != .known or iterable.?.known != .fields) {
-        return mc.fail(loop.iterable.span, "comptime for goes over something known at comptime, like T.fields()", .{});
-    }
-    if (!try checker_module.isVar(mc.c, mc.class, loop.type)) {
-        return mc.fail(loop.type.span, "declare {s} with var; every field is its own type", .{loop.name.text});
-    }
-    const fields = iterable.?.known.fields;
-    const end = mc.newTarget();
-    const rounds = try arena.alloc(tir.Stmt, fields.len);
-    for (fields, rounds) |field, *round| {
-        const next = mc.newTarget();
+    const any_type = try checker_module.isVar(mc.c, mc.class, loop.type);
+    const rounds = if (try fieldsIn(mc, loop.iterable)) |fields| blk: {
+        if (!any_type) return mc.fail(loop.type.span, "declare {s} with var; every field is its own type", .{loop.name.text});
+        const list = try arena.alloc(Known, fields.len);
+        for (fields, list) |field, *slot| slot.* = .{ .field = field };
+        break :blk list;
+    } else blk: {
+        const values = try valuesIn(mc, loop.iterable);
+        const list = try arena.alloc(Known, values.len);
+        const declared: ?Type = if (any_type) null else try mc.resolveType(loop.type);
+        for (values, list) |value, *slot| {
+            slot.* = .{ .constant = if (declared) |t| try requireConstant(mc, try mc.coerce(value, t)) else value };
+        }
+        break :blk list;
+    };
+    var unrolled = try Unrolled.start(mc);
+    defer unrolled.finish();
+    for (rounds) |known| {
         const scope_mark = mc.scope.items.len;
         defer mc.scope.shrinkRetainingCapacity(scope_mark);
-        try mc.scope.append(arena, .{ .name = loop.name.text, .local = 0, .known = .{ .field = field } });
-        try mc.jumps.append(arena, .{ .label = null, .target = end, .kind = .loop, .unrolled_next = next });
-        defer _ = mc.jumps.pop();
-        round.* = .{ .labeled = .{ .target = next, .body = try mc.checkNestedStatement(loop.body) } };
+        try mc.scope.append(arena, .{ .name = loop.name.text, .local = 0, .known = known });
+        if (!try unrolled.round(loop.body)) break;
     }
     _ = span;
-    return .{ .labeled = .{ .target = end, .body = try mc.create(tir.Stmt{ .block = rounds }) } };
+    return unrolled.statement();
+}
+
+fn fieldsIn(mc: *MethodChecker, value: *const ast.Expr) Error!?[]const Field {
+    const operand = try evaluate(mc, value) orelse return null;
+    return if (operand == .known and operand.known == .fields) operand.known.fields else null;
+}
+
+fn valuesIn(mc: *MethodChecker, syntax: *const ast.Expr) Error![]const *const tir.Expr {
+    const c = mc.c;
+    const list = try mc.checkExpression(syntax);
+    if (list.type == .array) {
+        const known = try requireConstant(mc, list);
+        return try evaluate_code.elementsOf(mc, known, list.type.array.*) orelse mc.fail(syntax.span, "this is null", .{});
+    }
+    const iterable = try c.findClassByQualifiedName("java.lang.Iterable") orelse unreachable;
+    const collection = try c.findClassByQualifiedName("java.util.Collection") orelse unreachable;
+    const view = try c.asGeneric(list.type, iterable);
+    if (view == null or try c.asGeneric(list.type, collection) == null) {
+        return mc.fail(syntax.span, "comptime for goes over an array, a collection or T.fields(), not {s}", .{try mc.typeName(list.type)});
+    }
+    const class = (try c.receiverClass(list.type)).?;
+    for (try mc.collectMethods(class, "toArray")) |method_id| {
+        const method = c.methods.items[method_id];
+        if (method.params.len != 0) continue;
+        const dispatch: tir.Dispatch = if (c.classes.items[method.owner].kind == .interface) .interface else .virtual;
+        const array = try mc.makeExpr(syntax.span, method.return_type, .{ .call = .{ .method = method_id, .dispatch = dispatch, .receiver = list, .arguments = &.{} } });
+        const element = generics.upperBound((try c.expandArgs(view.?))[0]);
+        return (try evaluate_code.elementsOf(mc, try requireConstant(mc, array), element)).?;
+    }
+    unreachable;
+}
+
+const Unrolled = struct {
+    mc: *MethodChecker,
+    end: tir.TargetId,
+    rounds: std.ArrayList(tir.Stmt) = .empty,
+
+    fn start(mc: *MethodChecker) Error!Unrolled {
+        const end = mc.newTarget();
+        try mc.jumps.append(mc.c.arena, .{ .label = null, .target = end, .kind = .loop, .unrolled_next = end });
+        return .{ .mc = mc, .end = end };
+    }
+
+    fn finish(unrolled: *Unrolled) void {
+        _ = unrolled.mc.jumps.pop();
+    }
+
+    fn round(unrolled: *Unrolled, body: *const ast.Stmt) Error!bool {
+        const mc = unrolled.mc;
+        const next = mc.newTarget();
+        mc.jumps.items[mc.jumps.items.len - 1].unrolled_next = next;
+        const checked = try mc.checkNestedStatement(body);
+        try unrolled.rounds.append(mc.c.arena, .{ .labeled = .{ .target = next, .body = checked } });
+        return switch (endingOf(checked.*)) {
+            .falls_through => true,
+            .leaves => false,
+            .jumps => |target| target == next,
+        };
+    }
+
+    fn statement(unrolled: *const Unrolled) Error!tir.Stmt {
+        return .{ .labeled = .{ .target = unrolled.end, .body = try unrolled.mc.create(tir.Stmt{ .block = unrolled.rounds.items }) } };
+    }
+};
+
+fn checkFor(mc: *MethodChecker, span: ast.Span, loop: ast.For) Error!tir.Stmt {
+    const scope_mark = mc.scope.items.len;
+    defer mc.scope.shrinkRetainingCapacity(scope_mark);
+    for (loop.init) |init| switch (init.kind) {
+        .local => |local| _ = try mc.declareConstants(local),
+        else => return mc.fail(init.span, "declare the loop variable in the comptime for itself", .{}),
+    };
+    const condition = loop.condition orelse return mc.fail(span, "a comptime for needs a condition, or it never ends", .{});
+    var unrolled = try Unrolled.start(mc);
+    defer unrolled.finish();
+    while ((try requireConstant(mc, try mc.checkCondition(condition))).kind.constant.boolean) {
+        if (unrolled.rounds.items.len == max_rounds) return mc.fail(span, "this comptime for is still going after {d} rounds", .{max_rounds});
+        if (!try unrolled.round(loop.body)) break;
+        for (loop.update) |update| try updateVariable(mc, scope_mark, update);
+    }
+    return unrolled.statement();
+}
+
+fn updateVariable(mc: *MethodChecker, scope_mark: usize, update: *const ast.Expr) Error!void {
+    const target: *const ast.Expr, const op: ?ast.Expr.BinaryOp, const operand: *const ast.Expr = switch (update.kind) {
+        .unary => |unary| .{ unary.operand, switch (unary.op) {
+            .pre_increment, .post_increment => .add,
+            .pre_decrement, .post_decrement => .subtract,
+            else => return mc.fail(update.span, "a comptime for can only update its own variable", .{}),
+        }, try mc.create(ast.Expr{ .span = update.span, .kind = .{ .literal = .{ .kind = .integer, .text = "1" } } }) },
+        .assign => |assign| .{ assign.target, if (assign.op == .assign) null else std.meta.stringToEnum(ast.Expr.BinaryOp, @tagName(assign.op)).?, assign.value },
+        else => return mc.fail(update.span, "a comptime for can only update its own variable", .{}),
+    };
+    const name = if (target.kind == .name) target.kind.name.text else "";
+    for (mc.scope.items[scope_mark..]) |*binding| {
+        if (!std.mem.eql(u8, binding.name, name)) continue;
+        const current = binding.known.?.constant;
+        const value = if (op) |operator| blk: {
+            const combined = try mc.checkExpression(try mc.create(ast.Expr{ .span = update.span, .kind = .{ .binary = .{ .op = operator, .lhs = target, .rhs = operand } } }));
+            break :blk try mc.convert(combined, current.type);
+        } else try mc.coerce(try mc.checkExpression(operand), current.type);
+        binding.known = .{ .constant = try requireConstant(mc, value) };
+        return;
+    }
+    return mc.fail(update.span, "a comptime for can only update its own variable", .{});
+}
+
+const Ending = union(enum) {
+    falls_through,
+    leaves,
+    jumps: tir.TargetId,
+};
+
+pub fn endsHere(statement: tir.Stmt) bool {
+    return endingOf(statement) != .falls_through;
+}
+
+fn endingOf(statement: tir.Stmt) Ending {
+    switch (statement) {
+        .@"return", .throw => return .leaves,
+        .@"break", .@"continue" => |target| return .{ .jumps = target },
+        .yield => |yielded| return .{ .jumps = yielded.target },
+        .block => |list| return if (list.len > 0) endingOf(list[list.len - 1]) else .falls_through,
+        .@"if" => |branch| {
+            const otherwise = branch.otherwise orelse return .falls_through;
+            return if (endingOf(branch.then.*) == .leaves and endingOf(otherwise.*) == .leaves) .leaves else .falls_through;
+        },
+        .labeled => |labeled| {
+            const ending = endingOf(labeled.body.*);
+            return if (ending == .leaves and !jumpsTo(labeled.body.*, labeled.target)) .leaves else .falls_through;
+        },
+        else => return .falls_through,
+    }
+}
+
+fn jumpsTo(statement: tir.Stmt, target: tir.TargetId) bool {
+    return switch (statement) {
+        .@"break", .@"continue" => |found| found == target,
+        .block => |list| anyJumpsTo(list, target),
+        .@"if" => |branch| jumpsTo(branch.then.*, target) or (branch.otherwise != null and jumpsTo(branch.otherwise.?.*, target)),
+        .loop => |loop| jumpsTo(loop.body.*, target),
+        .labeled => |labeled| jumpsTo(labeled.body.*, target),
+        .@"try" => |attempt| anyJumpsTo(attempt.body, target) or anyJumpsTo(attempt.finally orelse &.{}, target) or for (attempt.catches) |clause| {
+            if (anyJumpsTo(clause.body, target)) break true;
+        } else false,
+        .@"switch" => |choice| for (choice.cases) |case| {
+            if (anyJumpsTo(case.body, target)) break true;
+        } else false,
+        else => false,
+    };
+}
+
+fn anyJumpsTo(list: []const tir.Stmt, target: tir.TargetId) bool {
+    for (list) |statement| if (jumpsTo(statement, target)) return true;
+    return false;
+}
+
+pub const Version = struct {
+    origin: tir.MethodId,
+    values: []const ?*const tir.Expr,
+    method: tir.MethodId,
+};
+
+pub fn hasComptimeParams(c: *const Checker, method_id: tir.MethodId) bool {
+    for (parametersOf(c, method_id)) |param| if (param.modifiers.flags.@"comptime") return true;
+    return false;
+}
+
+fn parametersOf(c: *const Checker, method_id: tir.MethodId) []const ast.Param {
+    const decl = c.method_decls.items[method_id];
+    return if (decl == .method) decl.method.params else &.{};
+}
+
+pub fn versionFor(mc: *MethodChecker, span: ast.Span, method_id: tir.MethodId, params: []const Type, arguments: []*const tir.Expr) Error!tir.MethodId {
+    const c = mc.c;
+    const method = c.methods.items[method_id];
+    if (method.abstract) return mc.fail(span, "{s} has a comptime parameter, so it can't be abstract", .{method.name});
+    if (c.classes.items[method.owner].local) return mc.fail(span, "comptime parameters in a local class aren't supported yet", .{});
+    try requireSpecializable(mc, span, method_id, &.{});
+    const declared = parametersOf(c, method_id);
+    const values = try c.arena.alloc(?*const tir.Expr, declared.len);
+    for (declared, values, 0..) |param, *slot, index| {
+        slot.* = null;
+        if (!param.modifiers.flags.@"comptime") continue;
+        if (param.variadic) return mc.fail(span, "a comptime parameter can't be varargs", .{});
+        const value = try requireConstant(mc, try mc.coerce(arguments[index], params[index]));
+        if (value.kind != .constant and value.kind != .static_field) {
+            return mc.fail(arguments[index].span, "a comptime parameter takes a number, boolean, char, string or enum constant, not {s}", .{try mc.typeName(value.type)});
+        }
+        arguments[index] = value;
+        slot.* = value;
+    }
+    var versions: usize = 0;
+    for (c.versions.items) |version| {
+        if (version.origin != method_id) continue;
+        if (sameValues(version.values, values)) return version.method;
+        versions += 1;
+    }
+    if (versions == max_versions) return mc.fail(span, "{s} already has {d} versions and keeps asking for more; does it ever stop calling itself?", .{ method.name, max_versions });
+    var copy = method;
+    copy.name = try std.fmt.allocPrint(c.arena, "{s}<{s}>", .{ method.name, try valuesText(mc, declared, values, false) });
+    copy.body = .unchecked;
+    const id: tir.MethodId = @intCast(c.methods.items.len);
+    try c.addMethod(method.owner, copy, c.method_decls.items[method_id]);
+    try c.versions.append(c.arena, .{ .origin = method_id, .values = values, .method = id });
+    try c.version_notes.put(c.arena, id, try valuesText(mc, declared, values, true));
+    if (c.method_fixed_vars.get(method_id)) |fixed| try c.method_fixed_vars.put(c.arena, id, fixed);
+    try c.call_sites.put(c.arena, id, try callSite(mc, span));
+    try c.pending_methods.append(c.arena, id);
+    return id;
+}
+
+fn sameValues(a: []const ?*const tir.Expr, b: []const ?*const tir.Expr) bool {
+    for (a, b) |left, right| if (left) |value| if (!sameKnown(value, right.?)) return false;
+    return true;
+}
+
+fn valuesText(mc: *MethodChecker, params: []const ast.Param, values: []const ?*const tir.Expr, named: bool) Error![]const u8 {
+    const c = mc.c;
+    var text: std.Io.Writer.Allocating = .init(c.arena);
+    const w = &text.writer;
+    for (params, values) |param, slot| {
+        const value = slot orelse continue;
+        if (text.written().len > 0) w.writeAll(", ") catch return error.OutOfMemory;
+        if (named) w.print("{s} = ", .{param.name.text}) catch return error.OutOfMemory;
+        (switch (value.kind) {
+            .static_field => |field| w.writeAll(c.fields.items[field].name),
+            .constant => |constant| switch (constant) {
+                .string => |units| w.print("\"{f}\"", .{std.unicode.fmtUtf16Le(units)}),
+                .char => |unit| w.print("'{f}'", .{std.unicode.fmtUtf16Le(&.{unit})}),
+                .null => w.writeAll("null"),
+                inline else => |number| w.print("{}", .{number}),
+            },
+            else => unreachable,
+        }) catch return error.OutOfMemory;
+    }
+    return text.written();
+}
+
+pub fn bindParameters(mc: *MethodChecker, method_id: tir.MethodId) Allocator.Error!void {
+    for (mc.c.versions.items) |version| {
+        if (version.method != method_id) continue;
+        for (parametersOf(mc.c, method_id), version.values) |param, slot| {
+            const value = slot orelse continue;
+            try mc.scope.append(mc.c.arena, .{ .name = param.name.text, .local = 0, .known = .{ .constant = value } });
+        }
+        return;
+    }
+}
+
+pub fn isVersion(c: *const Checker, method_id: tir.MethodId) bool {
+    return c.version_notes.contains(method_id);
+}
+
+pub fn callHelper(mc: *MethodChecker, span: ast.Span, name: []const u8, argument: *const tir.Expr) Error!?*const tir.Expr {
+    const known = try requireConstant(mc, argument);
+    if (known.kind != .constant or known.kind.constant != .string) return null;
+    const text = std.unicode.utf16LeToUtf8Alloc(mc.c.arena, known.kind.constant.string) catch return null;
+    if (std.mem.eql(u8, name, "error")) return mc.fail(span, "{s}", .{text});
+    if (!std.mem.eql(u8, name, "embed")) return null;
+    var parts = std.mem.splitAny(u8, text, "/\\");
+    while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) {
+        return mc.fail(argument.span, "embed only reads files next to this one or below it", .{});
+    };
+    if (std.fs.path.isAbsolute(text)) return mc.fail(argument.span, "embed only reads files next to this one or below it", .{});
+    const directory = std.fs.path.dirname(mc.path) orelse ".";
+    const path = try std.fs.path.join(mc.c.arena, &.{ directory, text });
+    const content = std.Io.Dir.cwd().readFileAlloc(mc.c.io, path, mc.c.arena, .unlimited) catch |err| {
+        return mc.fail(argument.span, "can't embed {s}: {s}", .{ text, if (err == error.FileNotFound) "there's no such file" else @errorName(err) });
+    };
+    if (!std.unicode.utf8ValidateSlice(content)) return mc.fail(argument.span, "can't embed {s}: it isn't UTF-8 text", .{text});
+    return try textConstant(mc, span, content);
 }
 
 pub fn checkValue(mc: *MethodChecker, span: ast.Span, value: *const ast.Expr, expected: ?Type) Error!*const tir.Expr {
@@ -457,7 +745,18 @@ fn nameExpression(mc: *MethodChecker, syntax: ast.Type) Error!*const ast.Expr {
 }
 
 fn sameConstant(mc: *MethodChecker, subject: *const tir.Expr, syntax: *const ast.Expr) Error!bool {
-    const label = try requireConstant(mc, try mc.coerce(try mc.checkExpression(syntax), subject.type));
+    const constants = if (subject.type == .class) mc.c.classes.items[subject.type.class.id] else null;
+    if (constants != null and constants.?.special == .enumeration and syntax.kind == .name) {
+        const field = mc.c.findField(subject.type.class.id, syntax.kind.name.text) orelse
+            return mc.fail(syntax.span, "{s} has no constant {s}", .{ constants.?.name, syntax.kind.name.text });
+        return subject.kind == .static_field and subject.kind.static_field == field;
+    }
+    return sameKnown(subject, try requireConstant(mc, try mc.coerce(try mc.checkExpression(syntax), subject.type)));
+}
+
+fn sameKnown(subject: *const tir.Expr, label: *const tir.Expr) bool {
+    if (subject.kind == .static_field) return label.kind == .static_field and label.kind.static_field == subject.kind.static_field;
+    if (subject.kind != .constant or label.kind != .constant) return false;
     const a = subject.kind.constant;
     const b = label.kind.constant;
     if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
@@ -468,8 +767,8 @@ fn sameConstant(mc: *MethodChecker, subject: *const tir.Expr, syntax: *const ast
         .char => |value| value == b.char,
         .int => |value| value == b.int,
         .long => |value| value == b.long,
-        .float => |value| value == b.float,
-        .double => |value| value == b.double,
+        .float => |value| @as(u32, @bitCast(value)) == @as(u32, @bitCast(b.float)),
+        .double => |value| @as(u64, @bitCast(value)) == @as(u64, @bitCast(b.double)),
     };
 }
 
