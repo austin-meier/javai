@@ -1,5 +1,7 @@
 const std = @import("std");
 const ast = @import("syntax/ast.zig");
+const dependencies = @import("dependencies.zig");
+const git = @import("git.zig");
 const run = @import("run.zig");
 const sources = @import("sources.zig");
 const syntax = @import("syntax.zig");
@@ -16,6 +18,16 @@ const Description = struct {
     sources: []const []const u8,
     tests: []const []const u8,
     comptimeInputs: []const []const u8,
+    requests: []const dependencies.Request,
+};
+
+pub const Setup = struct {
+    gpa: Allocator,
+    arena: Allocator,
+    io: std.Io,
+    output: run.Output,
+    home: ?[]const u8 = null,
+    environ: ?*const std.process.Environ.Map = null,
 };
 
 pub const Project = struct {
@@ -23,16 +35,22 @@ pub const Project = struct {
     arena: Allocator,
     io: std.Io,
     output: run.Output,
+    setup: Setup,
     directory: []const u8,
     build: run.Parsed,
     description: Description,
 
-    pub fn open(gpa: Allocator, arena: Allocator, io: std.Io, start: []const u8, output: run.Output) !?Project {
-        const build_path = try findBuildFile(arena, io, start) orelse {
-            try output.err.writeAll("javai: there's no build.java here or in any folder above\n");
+    pub fn open(setup: Setup, start: []const u8) !?Project {
+        const build_path = try findBuildFile(setup.arena, setup.io, start) orelse {
+            try setup.output.err.writeAll("javai: there's no build.java here or in any folder above\n");
             return null;
         };
-        const build = try run.readParsed(arena, io, build_path, output.err) orelse return null;
+        return openAt(setup, build_path);
+    }
+
+    fn openAt(setup: Setup, build_path: []const u8) !?Project {
+        const output = setup.output;
+        const build = try run.readParsed(setup.arena, setup.io, build_path, output.err) orelse return null;
         const declares_project = for (build.unit.members) |member| {
             if (member == .method and isProjectMethod(member.method)) break true;
         } else false;
@@ -41,10 +59,11 @@ pub const Project = struct {
             return null;
         }
         var project: Project = .{
-            .gpa = gpa,
-            .arena = arena,
-            .io = io,
+            .gpa = setup.gpa,
+            .arena = setup.arena,
+            .io = setup.io,
             .output = output,
+            .setup = setup,
             .directory = std.fs.path.dirname(build_path) orelse ".",
             .build = build,
             .description = undefined,
@@ -58,9 +77,13 @@ pub const Project = struct {
         var captured: std.Io.Writer.Allocating = .init(arena);
         const call =
             \\void main() {
-            \\    Project project = project();
+            \\    javai.build.Project project = project();
             \\    System.out.print("\0" + project.name() + "\0" + project.version() + "\0" + (project.main() == null ? "" : project.main())
-            \\        + "\0" + String.join("\1", project.sources()) + "\0" + String.join("\1", project.tests()) + "\0" + String.join("\1", project.comptimeInputs()));
+            \\        + "\0" + String.join("\1", project.sources()) + "\0" + String.join("\1", project.tests()) + "\0" + String.join("\1", project.comptimeInputs()) + "\0");
+            \\    for (javai.build.Dependency dependency : project.dependencies()) {
+            \\        if (dependency instanceof javai.build.Git(String url, String commit, String folder, boolean onlyForTests))
+            \\            System.out.print(url + "\2" + commit + "\2" + folder + "\2" + onlyForTests + "\1");
+            \\    }
             \\}
         ;
         const code = try project.runBuildCode(call, &.{}, .{ .out = &captured.writer, .err = project.output.err }, null);
@@ -70,7 +93,8 @@ pub const Project = struct {
             return null;
         }
         var parts = std.mem.splitBackwardsScalar(u8, text, 0);
-        const inputs = parts.first();
+        const requests = parts.first();
+        const inputs = parts.next().?;
         const test_folders = parts.next().?;
         const folders = parts.next().?;
         const main = parts.next().?;
@@ -84,7 +108,115 @@ pub const Project = struct {
             .sources = try listed(arena, folders),
             .tests = try listed(arena, test_folders),
             .comptimeInputs = try listed(arena, inputs),
+            .requests = try requestsIn(arena, requests),
         };
+    }
+
+    fn requestsIn(arena: Allocator, text: []const u8) ![]const dependencies.Request {
+        const entries = try listed(arena, text);
+        const requests = try arena.alloc(dependencies.Request, entries.len);
+        for (entries, requests) |entry, *request| {
+            var parts = std.mem.splitScalar(u8, entry, 2);
+            const url = parts.next().?;
+            const commit = parts.next().?;
+            const folder = parts.next().?;
+            request.* = .{ .name = git.nameOf(url, folder), .url = url, .commit = commit, .folder = folder, .forTests = std.mem.eql(u8, parts.next().?, "true") };
+        }
+        return requests;
+    }
+
+    fn lock(project: *const Project) !?dependencies.Lock {
+        const arena = project.arena;
+        const requested = project.description.requests;
+        if (requested.len == 0) return .{ .requested = &.{}, .resolved = &.{} };
+        const home = project.setup.home orelse {
+            try project.output.err.writeAll("javai: set HOME or JAVAI_HOME, so dependencies have somewhere to go\n");
+            return null;
+        };
+        var cache = project.cacheIn(home);
+        const path = try std.fs.path.join(arena, &.{ project.directory, "javai.lock" });
+        if (try project.readLock(path)) |saved| if (dependencies.sameRequests(saved.requested, requested)) {
+            project.restore(&cache, saved) catch |err| return project.reportDependency(&cache, err);
+            return saved;
+        };
+        var resolver: dependencies.Resolver = .{ .arena = arena, .cache = &cache, .reader = .{ .context = @constCast(project), .read = readLibrary } };
+        const resolved = resolver.resolve(project.description.name, requested) catch |err| return project.reportDependency(&cache, err);
+        const made: dependencies.Lock = .{ .requested = requested, .resolved = resolved };
+        const text = try std.json.Stringify.valueAlloc(arena, made, .{ .whitespace = .indent_2 });
+        try Dir.cwd().writeFile(project.io, .{ .sub_path = path, .data = try std.mem.concat(arena, u8, &.{ text, "\n" }) });
+        return made;
+    }
+
+    fn cacheIn(project: *const Project, home: []const u8) git.Cache {
+        return .{ .arena = project.arena, .io = project.io, .home = home, .directory = project.directory, .environ = project.setup.environ, .out = project.output.err };
+    }
+
+    fn readLock(project: *const Project, path: []const u8) !?dependencies.Lock {
+        const text = Dir.cwd().readFileAlloc(project.io, path, project.arena, .unlimited) catch return null;
+        return std.json.parseFromSliceLeaky(dependencies.Lock, project.arena, text, .{}) catch {
+            try project.output.err.print("javai: {s} isn't readable, so it's being made again\n", .{path});
+            return null;
+        };
+    }
+
+    fn restore(project: *const Project, cache: *git.Cache, saved: dependencies.Lock) !void {
+        _ = project;
+        for (saved.resolved) |entry| {
+            const path = try cache.treePath(entry.url, entry.commit);
+            const sha256 = if (cache.has(path)) try cache.savedHash(path) else (try cache.fetch(entry.url, entry.commit)).sha256;
+            if (std.mem.eql(u8, sha256, entry.sha256)) continue;
+            cache.problem = try std.fmt.allocPrint(cache.arena, "{s} at {s} isn't what javai.lock says it should be: expected sha256 {s}, got {s}", .{ entry.name, git.short(entry.commit), entry.sha256, sha256 });
+            return error.GitFailed;
+        }
+    }
+
+    fn reportDependency(project: *const Project, cache: *const git.Cache, err: anyerror) !?dependencies.Lock {
+        switch (err) {
+            error.GitFailed => try project.output.err.print("javai: {s}\n", .{cache.problem}),
+            error.Reported => {},
+            else => return err,
+        }
+        return null;
+    }
+
+    fn readLibrary(context: *anyopaque, name: []const u8, directory: []const u8) anyerror!?dependencies.Library {
+        const project: *const Project = @ptrCast(@alignCast(context));
+        const arena = project.arena;
+        for ([_][]const u8{ "build.java", "build.javai" }) |file| {
+            const path = try std.fs.path.join(arena, &.{ directory, file });
+            Dir.cwd().access(project.io, path, .{}) catch continue;
+            const library = try openAt(project.setup, path) orelse {
+                try project.output.err.print("javai: can't read the build file of {s}\n", .{name});
+                return null;
+            };
+            var needs: std.ArrayList(dependencies.Request) = .empty;
+            for (library.description.requests) |request| if (!request.forTests) try needs.append(arena, request);
+            return .{ .sources = library.description.sources, .needs = needs.items };
+        }
+        for ([_][]const u8{ "src/main/java", "src" }) |folder| {
+            Dir.cwd().access(project.io, try std.fs.path.join(arena, &.{ directory, folder }), .{}) catch continue;
+            return .{ .sources = try arena.dupe([]const u8, &.{folder}), .needs = &.{} };
+        }
+        return .{ .sources = &.{"."}, .needs = &.{} };
+    }
+
+    fn libraryFolders(project: *const Project, locked: dependencies.Lock, for_tests: bool) ![]const []const u8 {
+        const arena = project.arena;
+        var folders: std.ArrayList([]const u8) = .empty;
+        const cache = project.cacheIn(project.setup.home orelse return &.{});
+        for (locked.resolved) |entry| {
+            if (entry.onlyForTests and !for_tests) continue;
+            const tree = try cache.treePath(entry.url, entry.commit);
+            for (entry.sources) |source| try folders.append(arena, try std.fs.path.resolve(arena, &.{ tree, entry.folder, source }));
+        }
+        return folders.items;
+    }
+
+    pub fn showDependencies(project: *const Project) !u8 {
+        const locked = try project.lock() orelse return 1;
+        if (locked.resolved.len == 0) try project.output.out.print("{s} has no dependencies\n", .{project.description.name});
+        try dependencies.writeTree(project.output.out, &project.cacheIn(project.setup.home orelse ""), locked);
+        return 0;
     }
 
     fn listed(arena: Allocator, text: []const u8) ![]const []const u8 {
@@ -111,14 +243,17 @@ pub const Project = struct {
         return .{ .arena = arena, .io = project.io, .directories = directories, .project = project.directory };
     }
 
-    fn programRoots(project: *const Project, folders: []const []const u8) !sources.Roots {
-        var roots = try project.rootsFor(folders);
+    fn programRoots(project: *const Project, for_tests: bool) !?sources.Roots {
+        const locked = try project.lock() orelse return null;
+        const own = project.description.sources;
+        var roots = try project.rootsFor(if (for_tests) try std.mem.concat(project.arena, []const u8, &.{ own, project.description.tests }) else own);
         roots.inputs = project.description.comptimeInputs;
+        roots.dependencies = try project.libraryFolders(locked, for_tests);
         return roots;
     }
 
     pub fn runProgram(project: *const Project, arguments: []const []const u8) !u8 {
-        var roots = try project.programRoots(project.description.sources);
+        var roots = try project.programRoots(false) orelse return 1;
         const path = try project.mainPath(&roots) orelse return 1;
         const main = try run.readParsed(project.arena, project.io, path, project.output.err) orelse return 1;
         return run.runParsed(project.gpa, project.arena, project.io, main, .{ .roots = &roots, .arguments = arguments }, project.output);
@@ -145,14 +280,13 @@ pub const Project = struct {
     }
 
     pub fn check(project: *const Project) !u8 {
-        const folders = try std.mem.concat(project.arena, []const u8, &.{ project.description.sources, project.description.tests });
-        var roots = try project.programRoots(folders);
+        var roots = try project.programRoots(true) orelse return 1;
         return run.checkRoots(project.arena, project.io, &roots, project.output);
     }
 
-    pub fn around(gpa: Allocator, arena: Allocator, io: std.Io, path: []const u8, output: run.Output) !?Project {
+    pub fn around(setup: Setup, path: []const u8) !?Project {
         const start = std.fs.path.dirname(path) orelse ".";
-        return if (try findBuildFile(arena, io, start) == null) null else try open(gpa, arena, io, start, output);
+        return if (try findBuildFile(setup.arena, setup.io, start) == null) null else try open(setup, start);
     }
 
     pub fn runTests(project: *const Project, filter: ?[]const u8) !u8 {
@@ -161,8 +295,7 @@ pub const Project = struct {
 
     pub fn runTestsIn(project: *const Project, only: ?[]const u8, filter: ?[]const u8) !u8 {
         const arena = project.arena;
-        const folders = try std.mem.concat(arena, []const u8, &.{ project.description.sources, project.description.tests });
-        var roots = try project.programRoots(folders);
+        var roots = try project.programRoots(true) orelse return 1;
         var only_tests = try project.rootsFor(project.description.tests);
         var files: std.ArrayList(tests.File) = .empty;
         for (try only_tests.packageNames()) |package| for ((try only_tests.package(package)).files) |*file| {
@@ -186,6 +319,27 @@ pub const Project = struct {
         return std.mem.eql(u8, first, second);
     }
 
+    pub const Command = enum { run, check, @"test" };
+
+    pub fn perform(project: *Project, command: Command, arguments: []const []const u8) !u8 {
+        const name = @tagName(command);
+        for (try tasksIn(project.arena, project.build.unit)) |task| {
+            if (std.mem.eql(u8, task.name, name)) return project.do(try std.mem.concat(project.arena, []const u8, &.{ &.{name}, arguments }));
+        }
+        return project.builtin(command, arguments);
+    }
+
+    fn builtin(project: *const Project, command: Command, arguments: []const []const u8) !u8 {
+        switch (command) {
+            .run => return project.runProgram(arguments),
+            .check => return project.check(),
+            .@"test" => {
+                const wanted = if (arguments.len > 0) arguments[0] else return project.runTests(null);
+                return if (sources.isSource(wanted)) project.runTestsIn(wanted, if (arguments.len > 1) arguments[1] else null) else project.runTests(wanted);
+            },
+        }
+    }
+
     pub fn do(project: *Project, arguments: []const []const u8) !u8 {
         const tasks = try tasksIn(project.arena, project.build.unit);
         if (arguments.len == 0) return project.listTasks(tasks);
@@ -198,7 +352,7 @@ pub const Project = struct {
         };
         const given = arguments[1..];
         if (try task.problemWith(project.arena, given)) |problem| {
-            try project.output.err.print("javai: {s}\nusage: javai do {s}\n", .{ problem, try task.usage(project.arena) });
+            try project.output.err.print("javai: {s}\nusage: {s}\n", .{ problem, try task.usage(project.arena) });
             return 1;
         }
         return project.runBuildCode(try task.call(project.arena), given, project.output, .{ .context = project, .step = step });
@@ -210,15 +364,13 @@ pub const Project = struct {
             try out.writeAll("build.java has no tasks; add one like `void hello(Build build) { ... }`\n");
             return 0;
         }
-        for (tasks) |task| try out.print("  javai do {s}\n", .{try task.usage(project.arena)});
+        for (tasks) |task| try out.print("  {s}\n", .{try task.usage(project.arena)});
         return 0;
     }
 
     fn step(context: *anyopaque, name: []const u8, arguments: []const []const u8) anyerror!u8 {
         const project: *Project = @ptrCast(@alignCast(context));
-        if (std.mem.eql(u8, name, "check")) return project.check();
-        if (std.mem.eql(u8, name, "test")) return project.runTests(null);
-        if (std.mem.eql(u8, name, "run")) return project.runProgram(arguments);
+        if (std.meta.stringToEnum(Command, name)) |command| return project.builtin(command, arguments);
         return project.execute(arguments);
     }
 
@@ -290,7 +442,8 @@ const Task = struct {
 
     fn usage(task: Task, arena: Allocator) ![]const u8 {
         var text: std.ArrayList(u8) = .empty;
-        try text.appendSlice(arena, task.name);
+        const replaces = std.meta.stringToEnum(Project.Command, task.name) != null;
+        try text.print(arena, "javai {s}{s}", .{ if (replaces) "" else "do ", task.name });
         for (task.params) |param| switch (kindOf(param).?) {
             .build => {},
             .rest => try text.print(arena, " [{s}...]", .{param.name.text}),
@@ -430,7 +583,7 @@ test "tasks are the public void functions javai can fill in" {
     )).unit;
     const tasks = try tasksIn(arena, unit);
     try std.testing.expectEqual(2, tasks.len);
-    try std.testing.expectEqualStrings("release <version> <retries> [rest...]", try tasks[0].usage(arena));
+    try std.testing.expectEqualStrings("javai do release <version> <retries> [rest...]", try tasks[0].usage(arena));
     try std.testing.expectEqualStrings("void main(String[] args) { release(new javai.build.Build(project()), args[0], Integer.parseInt(args[1]), java.util.Arrays.copyOfRange(args, 2, args.length)); }", try tasks[0].call(arena));
     try std.testing.expectEqualStrings("release needs a value for retries", (try tasks[0].problemWith(arena, &.{"1.0"})).?);
     try std.testing.expectEqualStrings("retries should be a whole number, not x", (try tasks[0].problemWith(arena, &.{ "1.0", "x" })).?);

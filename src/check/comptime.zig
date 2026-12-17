@@ -77,7 +77,7 @@ pub fn dependsOnType(c: *Checker, method_id: tir.MethodId) Allocator.Error!bool 
 fn isCandidate(c: *const Checker, method_id: tir.MethodId) bool {
     const method = c.methods.items[method_id];
     const owner = c.classes.items[method.owner];
-    if (method.type_params.len == 0 or (owner.library and !isOwnPackage(owner.package)) or owner.local or c.method_fixed_vars.contains(method_id)) return false;
+    if (method.type_params.len == 0 or (owner.library and !owner.dependency and !isOwnPackage(owner.package)) or owner.local or c.method_fixed_vars.contains(method_id)) return false;
     const decl = c.method_decls.items[method_id];
     return decl == .method and decl.method.body != null;
 }

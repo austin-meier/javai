@@ -106,7 +106,9 @@ pub fn checkRoots(arena: Allocator, io: std.Io, roots: *sources.Roots, output: O
 fn report(checked: checker.Result, output: Output) !u8 {
     try writeDiagnostics(output.err, checked, null);
     if (checked.diagnostics.len > 0) return 1;
-    try output.out.print("{d} file{s}, no errors\n", .{ checked.sources.len, if (checked.sources.len == 1) "" else "s" });
+    var count: usize = 0;
+    for (checked.sources) |source| count += @intFromBool(!source.dependency);
+    try output.out.print("{d} file{s}, no errors\n", .{ count, if (count == 1) "" else "s" });
     return 0;
 }
 

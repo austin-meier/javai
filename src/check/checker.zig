@@ -30,6 +30,7 @@ pub const Source = struct {
     library: bool = false,
     text: []const u8 = "",
     trusted: bool = false,
+    dependency: bool = false,
 };
 
 pub const Result = struct {
@@ -139,6 +140,7 @@ const ClassBuilder = struct {
     var_types: []const tir.VarType = &.{},
     superset: bool = false,
     trusted: bool = false,
+    dependency: bool = false,
     null_marked: bool = false,
     access: tir.Access = .public,
     type_params: []const *const TypeVar = &.{},
@@ -192,6 +194,12 @@ const CheckedPattern = struct {
     cover: Cover,
 };
 
+const Unavailable = struct {
+    class: ClassId,
+    name: []const u8,
+    reason: []const u8,
+};
+
 const MethodSpecialization = struct {
     origin: tir.MethodId,
     pattern: []const ?Type,
@@ -240,6 +248,7 @@ pub const Checker = struct {
     method_fixed_vars: std.AutoHashMapUnmanaged(tir.MethodId, []const *const TypeVar) = .empty,
     specialization: ?[]const u8 = null,
     uses_comptime: bool = false,
+    unavailable: std.ArrayList(Unavailable) = .empty,
     versions: std.ArrayList(comptime_eval.Version) = .empty,
     version_notes: std.AutoHashMapUnmanaged(tir.MethodId, []const u8) = .empty,
     checking: std.AutoHashMapUnmanaged(tir.MethodId, void) = .empty,
@@ -279,7 +288,7 @@ pub const Checker = struct {
         for (c.sources.items) |known| if (std.mem.eql(u8, known.path, file.path)) return;
         const text = try c.roots.?.text(file) orelse return c.note(file.path, .{ .start = 0, .end = 0 }, "can't read this file", .{});
         const parsed = try parser.parse(c.arena, text);
-        const source: Source = .{ .path = file.path, .unit = parsed.unit, .text = text };
+        const source: Source = .{ .path = file.path, .unit = parsed.unit, .text = text, .library = file.dependency, .dependency = file.dependency };
         try c.sources.append(c.arena, source);
         for (parsed.diagnostics) |diagnostic| try c.note(file.path, diagnostic.span, "{s}", .{diagnostic.message});
         const declared = if (parsed.unit.package) |given| try joinNames(c.arena, given.name.parts) else "";
@@ -289,7 +298,7 @@ pub const Checker = struct {
         }
         const first: ClassId = @intCast(c.classes.items.len);
         try c.declareSource(source);
-        for (first..c.classes.items.len) |id| try c.pending_specialized.append(c.arena, @intCast(id));
+        if (!file.dependency) for (first..c.classes.items.len) |id| try c.pending_specialized.append(c.arena, @intCast(id));
         for (parsed.unit.members) |member| if (member == .type and member.type.modifiers.flags.public and !std.mem.eql(u8, member.type.name.text, file.name)) {
             try c.note(file.path, member.type.name.span, "{s} is public, so it belongs in a file called {s}.java", .{ member.type.name.text, member.type.name.text });
         };
@@ -301,7 +310,7 @@ pub const Checker = struct {
         const known = try c.roots.?.package(package);
         if (known.complete) return;
         known.complete = true;
-        for (known.files) |*file| if (file != known.info) try c.loadFile(package, file);
+        for (known.files) |*file| if (file != known.info and !file.dependency) try c.loadFile(package, file);
     }
 
     fn loadFromRoots(c: *Checker, package: []const u8, name: []const u8) Allocator.Error!bool {
@@ -310,7 +319,7 @@ pub const Checker = struct {
         const known = try roots.package(package);
         var found = false;
         for (known.files) |*file| {
-            if (!std.mem.eql(u8, file.name, name) or file.loaded) continue;
+            if (!std.mem.eql(u8, file.name, name) or file.loaded or (file.dependency and found)) continue;
             try c.loadFile(package, file);
             found = true;
         }
@@ -505,6 +514,7 @@ pub const Checker = struct {
             .members = generic.members,
             .implicit = generic.implicit,
             .library = generic.library,
+            .dependency = generic.dependency,
             .imports = generic.imports,
             .static_imports = generic.static_imports,
             .source_text = generic.source_text,
@@ -1036,7 +1046,8 @@ pub const Checker = struct {
             if (compact) builder.imports = std.mem.concat(c.arena, ImportedName, &.{ builder.imports, &base_packages }) catch &.{};
             builder.source_text = source.text;
             builder.trusted = source.trusted;
-            builder.superset = source.library or std.mem.endsWith(u8, source.path, ".javai");
+            builder.dependency = source.dependency;
+            builder.superset = (source.library and !source.dependency) or std.mem.endsWith(u8, source.path, ".javai");
             c.unsettled.append(c.arena, @intCast(id)) catch {};
         };
         var implicit_members: std.ArrayList(ast.Member) = .empty;
@@ -1078,7 +1089,7 @@ pub const Checker = struct {
             try std.fmt.allocPrint(c.arena, "{s}.{s}", .{ package, decl.name.text })
         else
             decl.name.text;
-        if (enclosing == null and !source.library) if (c.declaredTopLevel(package, decl.name.text)) |existing| {
+        if (enclosing == null and (!source.library or source.dependency)) if (c.declaredTopLevel(package, decl.name.text)) |existing| {
             return c.note(source.path, decl.name.span, "{s} is already declared in {s}", .{ decl.name.text, c.pathOf(existing) });
         };
         const id: ClassId = @intCast(c.classes.items.len);
@@ -1105,7 +1116,7 @@ pub const Checker = struct {
         });
         c.classes.items[id].local = local_name != null;
         c.classes.items[id].access = if (local_name != null) .private else memberAccess(decl.modifiers.flags, enclosing != null and c.classes.items[enclosing.?].kind == .interface);
-        const inherited_marking = if (enclosing) |outer| c.classes.items[outer].null_marked else !source.library and try c.packageMarked(package);
+        const inherited_marking = if (enclosing) |outer| c.classes.items[outer].null_marked else (!source.library or source.dependency) and try c.packageMarked(package);
         c.classes.items[id].null_marked = nullMarking(decl.modifiers.annotations) orelse inherited_marking;
         const inner = local_name == null and enclosing != null and decl.kind == .class and !decl.modifiers.flags.static and
             c.classes.items[enclosing.?].kind != .interface;
@@ -1328,38 +1339,61 @@ pub const Checker = struct {
         return resolved;
     }
 
+    fn forgetProblems(c: *Checker, class: ClassId, member: ast.Member, noted: usize) void {
+        if (c.diagnostics.items.len == noted) return;
+        const name = switch (member) {
+            .method => |method| method.name.text,
+            .field => |field| field.declarators[0].name.text,
+            else => "<init>",
+        };
+        c.unavailable.append(c.arena, .{ .class = class, .name = name, .reason = c.diagnostics.items[noted].message }) catch {};
+        c.diagnostics.shrinkRetainingCapacity(noted);
+    }
+
+    fn whyMissing(c: *const Checker, class: ClassId, name: []const u8) Allocator.Error![]const u8 {
+        for (c.unavailable.items) |member| {
+            if (member.class != c.originOf(class) or !std.mem.eql(u8, member.name, name)) continue;
+            return std.fmt.allocPrint(c.arena, " ({s}.{s} exists, but {s})", .{ c.classes.items[class].name, if (std.mem.eql(u8, name, "<init>")) "new" else name, member.reason });
+        }
+        return "";
+    }
+
     fn declareMembers(c: *Checker, id: ClassId) Allocator.Error!void {
         const builder = c.classes.items[id];
         const path = builder.source_path orelse return;
         var has_constructor = false;
-        for (builder.members, 0..) |*member, member_index| switch (member.*) {
-            .field => |field| {
-                const static = field.modifiers.flags.static or builder.implicit or builder.kind == .interface;
-                if (static and builder.origin != null) continue;
-                const final = field.modifiers.flags.final or builder.kind == .interface;
-                const base = c.resolveDeclared(id, &.{}, field.modifiers, field.type) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.CheckError => continue,
-                };
-                for (field.declarators) |declarator| {
-                    try c.addField(id, .{
-                        .name = declarator.name.text,
-                        .owner = id,
-                        .type = try c.arrayOf(base, declarator.dims),
-                        .static = static,
-                        .span = declarator.name.span,
-                        .nullness = declaredNullness(field.modifiers, field.type, try c.arrayOf(base, declarator.dims), builder.null_marked),
-                        .access = memberAccess(field.modifiers.flags, builder.kind == .interface),
-                    }, declarator.init, member_index, final);
-                }
-            },
-            .method => |*method| try c.declareMethod(id, path, method, builder),
-            .constructor => |*constructor| {
-                has_constructor = true;
-                try c.declareConstructor(id, path, constructor);
-            },
-            .initializer, .type => {},
-        };
+        for (builder.members, 0..) |*member, member_index| {
+            const noted = c.diagnostics.items.len;
+            defer if (builder.dependency) c.forgetProblems(id, member.*, noted);
+            switch (member.*) {
+                .field => |field| {
+                    const static = field.modifiers.flags.static or builder.implicit or builder.kind == .interface;
+                    if (static and builder.origin != null) continue;
+                    const final = field.modifiers.flags.final or builder.kind == .interface;
+                    const base = c.resolveDeclared(id, &.{}, field.modifiers, field.type) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.CheckError => continue,
+                    };
+                    for (field.declarators) |declarator| {
+                        try c.addField(id, .{
+                            .name = declarator.name.text,
+                            .owner = id,
+                            .type = try c.arrayOf(base, declarator.dims),
+                            .static = static,
+                            .span = declarator.name.span,
+                            .nullness = declaredNullness(field.modifiers, field.type, try c.arrayOf(base, declarator.dims), builder.null_marked),
+                            .access = memberAccess(field.modifiers.flags, builder.kind == .interface),
+                        }, declarator.init, member_index, final);
+                    }
+                },
+                .method => |*method| try c.declareMethod(id, path, method, builder),
+                .constructor => |*constructor| {
+                    has_constructor = true;
+                    try c.declareConstructor(id, path, constructor);
+                },
+                .initializer, .type => {},
+            }
+        }
         if (builder.closure) |closure| if (closure.outer != null and closure.outer_field == null) {
             closure.outer_field = @intCast(c.fields.items.len);
             try c.addField(id, .{ .name = "this$0", .owner = id, .type = try c.thisType(closure.outer.?), .static = false, .span = .{ .start = 0, .end = 0 } }, null, null, true);
@@ -1411,7 +1445,7 @@ pub const Checker = struct {
         const type_params = try c.declareTypeParams(method.type_params);
         try c.resolveBounds(owner, type_params, method.type_params, type_params);
         const abstract = flags.abstract or (builder.kind == .interface and !static and !flags.default and method.body == null);
-        if (flags.native and !builder.library) return c.note(path, method.name.span, "native methods aren't supported", .{});
+        if (flags.native and (!builder.library or builder.dependency)) return c.note(path, method.name.span, "native methods aren't supported", .{});
         if (method.body == null and !abstract and !flags.native) {
             return c.note(path, method.name.span, "missing method body, or declare abstract", .{});
         }
@@ -1720,7 +1754,7 @@ pub const Checker = struct {
 
     fn declaredTopLevel(c: *const Checker, package: []const u8, name: []const u8) ?ClassId {
         for (c.classes.items, 0..) |class, id| {
-            if (class.enclosing == null and !class.library and std.mem.eql(u8, class.package, package) and std.mem.eql(u8, class.name, name)) return @intCast(id);
+            if (class.enclosing == null and (!class.library or class.dependency) and std.mem.eql(u8, class.package, package) and std.mem.eql(u8, class.name, name)) return @intCast(id);
         }
         return null;
     }
@@ -4174,7 +4208,7 @@ pub const MethodChecker = struct {
             .class => |id| {
                 if (mc.c.findNested(id, name)) |nested| return mc.classOperand(span, nested);
                 const field_id = mc.c.findField(id, name) orelse
-                    return mc.fail(span, "cannot find symbol: {s}.{s}", .{ mc.c.classes.items[id].name, name });
+                    return mc.fail(span, "cannot find symbol: {s}.{s}{s}", .{ mc.c.classes.items[id].name, name, try mc.c.whyMissing(id, name) });
                 try mc.requireFieldAccess(span, field_id);
                 const field = mc.c.fields.items[field_id];
                 if (!field.static) return mc.fail(span, "non-static variable {s} cannot be referenced from a static context", .{name});
@@ -4952,7 +4986,7 @@ pub const MethodChecker = struct {
         }
         if (try mc.equalValues(span, class, invocation.name.text, arguments)) |compared| return compared;
         const chosen = try mc.selectMethod(span, candidates, arguments, .{ .receiver = scope_receiver, .explicit = explicit, .expected = expected, .pending = checked.pending }) orelse
-            return mc.fail(span, "no suitable method found for {s}({s})", .{ invocation.name.text, try mc.argumentTypes(arguments) });
+            return mc.fail(span, "no suitable method found for {s}({s}){s}", .{ invocation.name.text, try mc.argumentTypes(arguments), try mc.c.whyMissing(class, invocation.name.text) });
         const method = mc.c.methods.items[chosen.method];
         if (method.kind != .static and receiver == null) {
             receiver = try mc.outerThis(span, class, try std.fmt.allocPrint(mc.c.arena, "method {s}", .{method.name}));

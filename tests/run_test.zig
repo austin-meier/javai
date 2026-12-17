@@ -1,7 +1,7 @@
 const std = @import("std");
 const javai = @import("javai");
 
-const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "ObjectBasics", "ArrayBasics", "Exceptions", "Switches", "EnumsRecords", "Garbage", "Generics", "Closures", "NestedClasses", "Reified", "Varargs", "CollectionsDemo", "HashOrder", "Boxing", "StaticImports", "NumberText", "FormatFuzz", "Patterns", "JsonParser", "JsonRoundTrip", "AssertionMessages" };
+const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "ObjectBasics", "ArrayBasics", "Exceptions", "Switches", "EnumsRecords", "Garbage", "Generics", "Closures", "NestedClasses", "Reified", "Varargs", "CollectionsDemo", "HashOrder", "Boxing", "StaticImports", "NumberText", "FormatFuzz", "Patterns", "JsonParser", "JsonRoundTrip", "AssertionMessages", "CodePoints" };
 
 const superset_programs = [_][]const u8{ "Superset", "PrimitiveGenerics", "SpecializedClasses", "SpecializedMethods", "JsonEncode", "ComptimeTypes", "ComptimeValues", "ComptimeParameters", "JsonMarked" };
 
@@ -811,12 +811,12 @@ test "a package has to match its folder" {
 fn inProject(arena: std.mem.Allocator, start: []const u8, comptime action: enum { run, check, testing, do }, arguments: []const []const u8) !Run {
     var out: std.Io.Writer.Allocating = .init(arena);
     var err: std.Io.Writer.Allocating = .init(arena);
-    var project = try javai.project.Project.open(std.testing.allocator, arena, std.testing.io, start, .{ .out = &out.writer, .err = &err.writer }) orelse
+    var project = try javai.project.Project.open(.{ .gpa = std.testing.allocator, .arena = arena, .io = std.testing.io, .output = .{ .out = &out.writer, .err = &err.writer } }, start) orelse
         return .{ .exit_code = 1, .out = out.written(), .err = err.written() };
     const exit_code = switch (action) {
-        .run => try project.runProgram(arguments),
-        .check => try project.check(),
-        .testing => try project.runTests(if (arguments.len > 0) arguments[0] else null),
+        .run => try project.perform(.run, arguments),
+        .check => try project.perform(.check, arguments),
+        .testing => try project.perform(.@"test", arguments),
         .do => try project.do(arguments),
     };
     return .{ .exit_code = exit_code, .out = out.written(), .err = err.written() };
@@ -969,4 +969,137 @@ test "tests that can't be run are errors in the test file" {
         const path = try std.mem.concat(arena, u8, &.{ folder, name });
         try std.testing.expectEqualStrings(message, (try onFile(arena, .testing, path, &.{})).err);
     }
+}
+
+const Repositories = struct {
+    arena: std.mem.Allocator,
+    folder: std.testing.TmpDir,
+    root: []const u8,
+
+    fn init(arena: std.mem.Allocator) !Repositories {
+        const folder = std.testing.tmpDir(.{});
+        return .{ .arena = arena, .folder = folder, .root = try folder.dir.realPathFileAlloc(std.testing.io, ".", arena) };
+    }
+
+    fn write(r: *const Repositories, path: []const u8, text: []const u8) !void {
+        try r.folder.dir.createDirPath(std.testing.io, std.fs.path.dirname(path).?);
+        try r.folder.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = text });
+    }
+
+    fn git(r: *const Repositories, name: []const u8, arguments: []const []const u8) ![]const u8 {
+        const argv = try std.mem.concat(r.arena, []const u8, &.{ &.{ "git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main" }, arguments });
+        const result = try std.process.run(r.arena, std.testing.io, .{ .argv = argv, .cwd = .{ .path = try std.fs.path.join(r.arena, &.{ r.root, name }) } });
+        try std.testing.expect(result.term.success());
+        return std.mem.trim(u8, result.stdout, "\n");
+    }
+
+    fn commit(r: *const Repositories, name: []const u8) ![]const u8 {
+        _ = try r.git(name, &.{ "init", "--quiet" });
+        _ = try r.git(name, &.{ "add", "--all" });
+        _ = try r.git(name, &.{ "commit", "--quiet", "--message", "change" });
+        return r.git(name, &.{ "rev-parse", "HEAD" });
+    }
+
+    fn build(r: *const Repositories, name: []const u8, dependencies: []const u8) !void {
+        const text = try std.fmt.allocPrint(r.arena, "import javai.build.*;\n\nProject project() {{\n    return Project.named(\"{s}\").deps({s});\n}}\n", .{ name, dependencies });
+        try r.write(try std.fmt.allocPrint(r.arena, "{s}/build.java", .{name}), text);
+    }
+
+    fn dep(r: *const Repositories, name: []const u8, at: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(r.arena, "Git.at(\"file://{s}/{s}\", \"{s}\")", .{ r.root, name, at });
+    }
+
+    fn act(r: *const Repositories, home: []const u8, comptime action: enum { run, deps, check }) !Run {
+        var out: std.Io.Writer.Allocating = .init(r.arena);
+        var err: std.Io.Writer.Allocating = .init(r.arena);
+        const start = try std.fs.path.join(r.arena, &.{ r.root, "app" });
+        const project = (try javai.project.Project.open(.{
+            .gpa = std.testing.allocator,
+            .arena = r.arena,
+            .io = std.testing.io,
+            .output = .{ .out = &out.writer, .err = &err.writer },
+            .home = try std.fs.path.join(r.arena, &.{ r.root, home }),
+        }, start)).?;
+        const exit_code = switch (action) {
+            .run => try project.runProgram(&.{}),
+            .deps => try project.showDependencies(),
+            .check => try project.check(),
+        };
+        return .{ .exit_code = exit_code, .out = try r.portable(out.written()), .err = try r.portable(err.written()) };
+    }
+
+    fn portable(r: *const Repositories, text: []const u8) ![]const u8 {
+        return std.mem.replaceOwned(u8, r.arena, text, r.root, "<root>");
+    }
+};
+
+test "git dependencies resolve, lock and get checked lazily" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var r = try Repositories.init(arena);
+    defer r.folder.cleanup();
+
+    try r.write("text/src/text/Pad.java", "package text; public class Pad { public static String left(String s) { return \" \" + s; } static void broken() { Nope.x(); } static void odd(Missing m) {} }");
+    const first = try r.commit("text");
+    try r.write("text/src/text/Pad.java", "package text; public class Pad { public static String left(String s) { return \".\" + s; } }");
+    const second = try r.commit("text");
+    try r.write("money/src/money/Money.java", "package money; public record Money(int cents) { public String shown() { return text.Pad.left(cents + \"c\"); } }");
+    try r.build("money", try r.dep("text", first));
+    const money = try r.commit("money");
+    try r.write("late/src/late/Late.java", "package late; public class Late {}");
+    try r.build("late", try r.dep("text", second));
+    const late = try r.commit("late");
+    try r.write("app/src/Main.java", "import money.Money; void main() { IO.println(new Money(5).shown()); }");
+
+    try r.build("app", try r.dep("money", money[0..8]));
+    const fetched = try r.act("home", .run);
+    try std.testing.expectEqualStrings(" 5c\n", fetched.out);
+    try std.testing.expectEqualStrings("", (try r.act("home", .run)).err);
+    try std.testing.expectEqualStrings("1 file, no errors\n", (try r.act("home", .check)).out);
+
+    const lock = try r.folder.dir.readFileAlloc(std.testing.io, "app/javai.lock", arena, .unlimited);
+    try std.testing.expect(std.mem.indexOf(u8, lock, money) != null and std.mem.indexOf(u8, lock, first) != null);
+    const hash = std.mem.indexOf(u8, lock, "\"sha256\": \"").? + "\"sha256\": \"".len;
+    const tampered = try arena.dupe(u8, lock);
+    tampered[hash] = if (lock[hash] == '0') '1' else '0';
+    try r.write("app/javai.lock", tampered);
+    for ([_][]const u8{ "home", "home", "other", "other" }) |home| {
+        const refused = try r.act(home, .run);
+        try std.testing.expectEqual(1, refused.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, refused.err, "isn't what javai.lock says it should be") != null);
+    }
+
+    try r.build("app", try std.mem.concat(arena, u8, &.{ try r.dep("money", money), ", ", try r.dep("late", late) }));
+    try std.testing.expectEqualStrings(".5c\n", (try r.act("home", .run)).out);
+    const tree = try std.fmt.allocPrint(arena, "money {s}  <root>/money\n  text {s}  <root>/text  (asked for {s})\nlate {s}  <root>/late\n  text {s}  <root>/text\n", .{ money[0..7], second[0..7], first[0..7], late[0..7], second[0..7] });
+    try std.testing.expectEqualStrings(tree, (try r.act("home", .deps)).out);
+
+    const own = try std.fmt.allocPrint(arena, "Git.at(\"../text\", \"{s}\")", .{first});
+    try r.build("app", try std.mem.concat(arena, u8, &.{ try r.dep("money", money), ", ", try r.dep("late", late), ", ", own }));
+    try std.testing.expectEqualStrings(" 5c\n", (try r.act("home", .run)).out);
+
+    try r.build("app", try r.dep("money", "main"));
+    const moving = try std.fmt.allocPrint(arena, "javai: main can move, so pin the commit it's at now: {s}\n", .{money});
+    try std.testing.expectEqualStrings(moving, (try r.act("home", .run)).err);
+}
+
+test "a function named after a command takes its place" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const folder = "tests/projects/custom";
+    const listed = try inProject(arena, folder, .do, &.{});
+    try std.testing.expectEqualStrings("  javai test [names...]\n  javai run\n", listed.out);
+    const tested = try inProject(arena, folder, .testing, &.{"adds"});
+    try std.testing.expectEqualStrings("setting up\nok   AddTest  1 test\n\n1 test\ncleaning up\n", try withoutTimes(arena, tested.out));
+    const by_file = try inProject(arena, folder, .testing, &.{ folder ++ "/test/AddTest.java", "adds" });
+    try std.testing.expectEqualStrings(tested.out[0..11], by_file.out[0..11]);
+    try std.testing.expectEqual(0, by_file.exit_code);
+    const ran = try inProject(arena, folder, .run, &.{});
+    try std.testing.expectEqualStrings("hello from the program\n", ran.out);
+    const extra = try inProject(arena, folder, .run, &.{"x"});
+    try std.testing.expectEqualStrings("javai: run doesn't know what to do with x\nusage: javai run\n", extra.err);
+    const checked = try inProject(arena, folder, .check, &.{});
+    try std.testing.expectEqualStrings("2 files, no errors\n", checked.out);
 }

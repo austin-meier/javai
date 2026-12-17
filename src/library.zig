@@ -8,6 +8,7 @@ pub const Class = struct {
 
 pub const classes = index(&.{
     "java.io.PrintStream",
+    "java.io.Serializable",
     "java.lang.AbstractMethodError",
     "java.lang.ArithmeticException",
     "java.lang.ArrayIndexOutOfBoundsException",
@@ -18,6 +19,7 @@ pub const classes = index(&.{
     "java.lang.CharSequence",
     "java.lang.Character",
     "java.lang.Class",
+    "java.lang.Cloneable",
     "java.lang.ClassCastException",
     "java.lang.Comparable",
     "java.lang.Double",
@@ -93,6 +95,8 @@ pub const classes = index(&.{
     "javai.Comptime",
     "javai.build.Build",
     "javai.build.BuildFailed",
+    "javai.build.Dependency",
+    "javai.build.Git",
     "javai.build.Project",
     "javai.test.Diff",
     "javai.test.Runner",
@@ -112,6 +116,7 @@ pub const runtime_classes = [_][]const u8{
     "java.lang.Object",
     "java.lang.String",
     "java.lang.Class",
+    "java.lang.Cloneable",
     "java.lang.JavaiRuntime",
     "java.lang.ArithmeticException",
     "java.lang.NullPointerException",

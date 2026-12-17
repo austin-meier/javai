@@ -15,8 +15,8 @@ public final class Build {
         if (step("check", new String[0]) != 0) throw new BuildFailed("check failed");
     }
 
-    public void test() {
-        if (step("test", new String[0]) != 0) throw new BuildFailed("tests failed");
+    public void test(String... names) {
+        if (step("test", names) != 0) throw new BuildFailed("tests failed");
     }
 
     public void run(String... arguments) {

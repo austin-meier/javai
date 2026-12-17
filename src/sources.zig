@@ -8,6 +8,7 @@ pub const File = struct {
     name: []const u8,
     text: ?[]const u8 = null,
     loaded: bool = false,
+    dependency: bool = false,
 };
 
 pub const Package = struct {
@@ -22,21 +23,24 @@ pub const Roots = struct {
     directories: []const []const u8,
     project: ?[]const u8 = null,
     inputs: []const []const u8 = &.{},
+    dependencies: []const []const u8 = &.{},
     packages: std.StringHashMapUnmanaged(*Package) = .empty,
 
     pub fn package(roots: *Roots, name: []const u8) Allocator.Error!*Package {
         if (roots.packages.get(name)) |known| return known;
         var files: std.ArrayList(File) = .empty;
-        for (roots.directories) |directory| {
+        for ([_][]const []const u8{ roots.directories, roots.dependencies }, 0..) |directories, kind| for (directories) |directory| {
             const below = try roots.arena.dupe(u8, name);
             std.mem.replaceScalar(u8, below, '.', std.fs.path.sep);
             const path = if (name.len == 0) directory else try std.fs.path.join(roots.arena, &.{ directory, below });
+            const first = files.items.len;
             try roots.list(path, &files);
-        }
-        std.mem.sort(File, files.items, {}, fileBefore);
+            for (files.items[first..]) |*file| file.dependency = kind == 1;
+            std.mem.sort(File, files.items[first..], {}, fileBefore);
+        };
         const found = try roots.arena.create(Package);
         found.* = .{ .files = files.items };
-        for (found.files) |*file| if (std.mem.eql(u8, file.name, "package-info")) {
+        for (found.files) |*file| if (found.info == null and std.mem.eql(u8, file.name, "package-info")) {
             found.info = file;
         };
         try roots.packages.put(roots.arena, try roots.arena.dupe(u8, name), found);

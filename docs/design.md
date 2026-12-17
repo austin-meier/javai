@@ -620,18 +620,26 @@ import javai.build.*;
 Project project() {
     return Project.named("json-play")
         .version("0.1.0")
-        .sources("src")
-        .tests("test")
-        .dep("org.apache.commons:commons-lang3:3.17.0")
-        .dep("com.example:fastjson-ish", Git.at("https://github.com/example/fastjson-ish", "a1b2c3d"))
-        .testDep("org.assertj:assertj-core:3.26.0")
+        .deps(deps())
         .comptimeInputs("schemas/");
 }
 
-void release(Build b) {
-    b.check();
-    b.test();
-    b.image("dist/app.img", "com.acme.Handler");
+List<Dependency> deps() {
+    return List.of(
+        Git.at("https://github.com/example/fastjson-ish", "a1b2c3d"),
+        Maven.of("org.apache.commons:commons-lang3:3.17.0"),
+        Maven.of("org.assertj:assertj-core:3.26.0").forTests());
+}
+
+void test(Build build, String... names) {
+    build.exec("docker", "compose", "up", "-d");
+    build.test(names);
+}
+
+void release(Build build) {
+    build.check();
+    build.test();
+    build.image("dist/app.img", "com.acme.Handler");
 }
 ```
 
@@ -641,6 +649,9 @@ void release(Build b) {
   entire plugin system. Parameters come from the command line, so `void release(Build b, String
   version)` runs as `javai do release 1.2.0`. `String`, `int`, `boolean` and a trailing `String...`
   work, and `javai do` on its own lists everything. Private functions are helpers, not tasks.
+- **A function named `run`, `check` or `test` takes the place of that command.** `javai test` runs
+  yours, and `build.test()` inside it is the built-in one. Same idea as overriding a method and
+  calling `super`, without the class.
 - **`Build` is what a task can do**: `check()`, `run(...)` and `exec("git", "tag", "v1")`. When a step
   fails, the task stops.
 - **Built-in commands cover the normal jobs**, so most projects never write a task:
@@ -670,6 +681,12 @@ void release(Build b) {
   the file in its package that declares it.
 - `@NullMarked` in a `package-info.java` covers that package.
 
+**Why a value and functions, and not `class Shop extends Project`?** The file already is a class, Java
+25 just lets you skip the wrapper. What's left is whether settings are methods you override or one
+value you return. With overriding, `dep()` instead of `deps()` is a silent no-op and your
+dependencies vanish, questions and actions look the same, and sharing a setup means inheritance. With
+a value, a typo is an error, and sharing is a function: `Project library(String name)`.
+
 **Where `build.java` stands:** `new`, `run`, `check` and `do` work, from any folder inside the project.
 `Project` knows its name, version, sources, tests, comptime inputs, and `main` for when more than one
 class has one.
@@ -679,10 +696,33 @@ today:
 
 | API | Needs first | Lands with |
 | --- | --- | --- |
-| `.dep("group:name:version")`, `.testDep(...)` | Version resolution (newest wins), fetching `-sources.jar` files from Maven Central, unzipping, the `~/.javai` cache, `javai.lock` with hashes, and source roots for each library | Milestone 5, dependencies |
-| `.dep(name, Git.at(url, commit))` | The same cache and lockfile, plus fetching one commit. Comes before Maven, since it needs no resolution | Milestone 5, dependencies |
-| `javai deps` | The resolved tree and why each version won | Milestone 5, dependencies |
+| `Maven.of("group:name:version")` | Fetching `-sources.jar` files and POMs from Maven Central, comparing Maven versions, and unzipping. The cache, `javai.lock`, conflict handling and lazy library checking are already there from git | Milestone 5, dependencies |
 | `build.image(path, handler)` and `javai build` | Writing bytecode and a heap snapshot to a file, deciding which static initializers are safe to run ahead of time, and a runtime that starts from that file. See [Deploying](#deploying-the-image) | Milestone 8 |
+
+**Git dependencies** work:
+
+```java
+List<Dependency> deps() {
+    return List.of(
+        Git.at("https://github.com/apache/commons-lang", "7d4b7ab12eb570a03b9dee5e62037ea5d753acbd"),
+        Git.at("git@github.com:acme/fakes.git", "a1b2c3d").folder("modules/core").forTests());
+}
+```
+
+- **Only commits.** Ask for `main` and the error tells you which commit it's at right now, ready to
+  paste.
+- **`javai.lock` is what gets used.** It has full commits and a SHA-256 of every file, so a run with
+  a good lock never starts git or touches the network. If the content doesn't match, javai refuses.
+  Commit it.
+- **Libraries bring their own dependencies** if they have a `build.java`. Otherwise javai looks for
+  `src/main/java`, then `src`.
+- **One version of each.** The newer commit wins when one comes after the other, your own
+  `build.java` always wins, and if two commits are unrelated you have to pick. `javai deps` shows who
+  asked for what.
+- **A library only has to work where you use it.** Its methods get checked when something reaches
+  them, so one that needs a class we don't have doesn't stop you from using the rest. Chunks of
+  Apache's `StringUtils` run unmodified today.
+- Files live in `~/.javai/git`, or `JAVAI_HOME` if you set it.
 
 **Dependencies:**
 
@@ -907,7 +947,8 @@ whoever picks the work up next (or me, on another machine) knows where to start.
 | 10 | Programs with more than one file, program arguments, `javai check` | Done |
 | 11 | `build.java`: `javai.build.Project`, tasks with arguments, `javai new`, `run`, `check` and `do` inside a project | Done |
 | 12 | `javai test`: the JUnit subset, table tests, structural diffs, plus line numbers in stack traces | Done |
-| 13 | **Dependencies**: git first, then Maven Central sources, `javai.lock`. The TODO table in [The build system](#the-build-system) has the pieces | **Next**, closes milestone 5 |
+| 13 | Git dependencies: `Git.at`, `javai.lock`, `javai deps` | Done |
+| 14 | **Maven Central dependencies**. The TODO table in [The build system](#the-build-system) has the pieces | **Next**, closes milestone 5 |
 
 **The JSON parser** is `tests/programs/JsonParser.java`. A sealed `JsonValue` made of records, with
 rendering, lookups and transforms each written as one pattern switch. The library
@@ -951,6 +992,9 @@ Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 | Primitive patterns (`case int i`, a Java preview) | Checker error outside of specialized code | When Java finalizes them |
 | An exception thrown inside an inlined `finally` can be caught by the same `try` | Wrong control flow in a rare case | Not scheduled |
 | `\uXXXX` escapes outside string and char literals | Lexer doesn't translate them | Not scheduled |
+| `Character` only knows ASCII letters, digits and case | `Character.isLetter('é')` is false | Needs Unicode tables |
+| A dependency's `comptimeInputs`, git submodules and LFS | Not read, so a library can only embed files next to its source | When a library needs it |
+| JDK classes that real libraries ask for first: `StringBuffer`, `Appendable`, `Reader`, `Writer`, `Locale`, `Charset`, `ListIterator`, `java.lang.reflect.Array`, streams, array `clone()` | The library methods that use them are checker errors | Good candidates for the next round of library work |
 | JUnit features that aren't there: `@Tag`, `@Timeout`, `@TestInstance`, `@NullSource`, `@CsvFileSource`, `Assumptions`, `assertTimeout`, the value-returning `assertDoesNotThrow` | `@Tag` and `@Timeout` are ignored, the rest are checker errors | When real tests ask |
 | Test output isn't captured | What a test prints shows up above its class's result | Not scheduled |
 | GC scans registers and statics conservatively | A dead object can survive if a stale value looks like a pointer to it | Not scheduled, harmless so far |

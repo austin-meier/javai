@@ -22,8 +22,21 @@ public final class String implements CharSequence, Comparable<String> {
         return $fromChars(value, offset, count);
     }
 
+    private static String $new(int[] codePoints, int offset, int count) {
+        StringBuilder text = new StringBuilder();
+        for (int i = offset; i < offset + count; i++) text.append(new String(Character.toChars(codePoints[i])));
+        return text.toString();
+    }
+
     private static String $new(StringBuilder builder) {
         return builder.toString();
+    }
+
+    public int codePointAt(int index) {
+        char first = charAt(index);
+        if (!Character.isHighSurrogate(first) || index + 1 >= length()) return first;
+        char second = charAt(index + 1);
+        return Character.isLowSurrogate(second) ? Character.toCodePoint(first, second) : first;
     }
 
     private static native String $fromChars(char[] value, int offset, int count);

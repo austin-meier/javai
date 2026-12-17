@@ -11,6 +11,7 @@ const usage =
     \\  run [arguments]          run the program
     \\  check                    look for errors in everything, without running it
     \\  test [name]              run the tests, or the ones with a name like that
+    \\  deps                     show the dependencies and where they come from
     \\  do [task]                run a task from build.java, or list them
     \\
     \\on a single file or folder:
@@ -22,7 +23,7 @@ const usage =
     \\
 ;
 
-const Command = enum { new, run, check, @"test", do, tokens, parse };
+const Command = enum { new, run, check, @"test", do, deps, tokens, parse };
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -45,23 +46,26 @@ fn dispatch(init: std.process.Init, arena: std.mem.Allocator, all: []const [:0]c
     const output: javai.run.Output = .{ .out = out, .err = err };
     const args = try arena.alloc([]const u8, all.len);
     for (all, args) |given, *slot| slot.* = given;
+    const setup: javai.project.Setup = .{ .gpa = init.gpa, .arena = arena, .io = init.io, .output = output, .home = try javaiHome(init, arena), .environ = try quietGit(init, arena) };
     const command = if (args.len > 0) std.meta.stringToEnum(Command, args[0]) else null;
     const path: ?[]const u8 = if (args.len > 1) args[1] else null;
     if (command == .new and args.len == 2) return javai.project.create(arena, init.io, .cwd(), path.?, output);
     if (command == .check and args.len == 2) return javai.run.checkPath(init.gpa, init.io, path.?, output);
     if (command == .run and path != null and javai.sources.isSource(path.?)) return javai.run.runFile(init.gpa, init.io, path.?, args[2..], output);
     if (command == .@"test" and path != null and javai.sources.isSource(path.?) and args.len <= 3) {
-        const filter: ?[]const u8 = if (args.len > 2) args[2] else null;
-        const resolved = try std.fs.path.resolve(arena, &.{path.?});
-        if (try javai.project.Project.around(init.gpa, arena, init.io, resolved, output)) |project| return project.runTestsIn(resolved, filter);
-        return javai.run.testFile(init.gpa, init.io, path.?, filter, output);
+        if (try javai.project.Project.around(setup, path.?)) |found| {
+            var project = found;
+            return project.perform(.@"test", args[1..]);
+        }
+        return javai.run.testFile(init.gpa, init.io, path.?, if (args.len > 2) args[2] else null, output);
     }
-    if (command == .run or command == .do or (command == .@"test" and args.len <= 2) or (command == .check and args.len == 1)) {
-        var project = try javai.project.Project.open(init.gpa, arena, init.io, ".", output) orelse return 1;
+    if (command == .run or command == .do or command == .@"test" or ((command == .check or command == .deps) and args.len == 1)) {
+        var project = try javai.project.Project.open(setup, ".") orelse return 1;
         return switch (command.?) {
-            .run => project.runProgram(args[1..]),
-            .check => project.check(),
-            .@"test" => project.runTests(path),
+            .run => project.perform(.run, args[1..]),
+            .check => project.perform(.check, args[1..]),
+            .@"test" => project.perform(.@"test", args[1..]),
+            .deps => project.showDependencies(),
             else => project.do(args[1..]),
         };
     }
@@ -78,6 +82,19 @@ fn dispatch(init: std.process.Init, arena: std.mem.Allocator, all: []const [:0]c
         .parse => printTree(out, err, arena, path.?, source),
         else => unreachable,
     };
+}
+
+fn javaiHome(init: std.process.Init, arena: std.mem.Allocator) !?[]const u8 {
+    if (init.environ_map.get("JAVAI_HOME")) |home| if (home.len > 0) return home;
+    const home = init.environ_map.get("HOME") orelse init.environ_map.get("USERPROFILE") orelse return null;
+    return try std.fs.path.join(arena, &.{ home, ".javai" });
+}
+
+fn quietGit(init: std.process.Init, arena: std.mem.Allocator) !*const std.process.Environ.Map {
+    const environ = try arena.create(std.process.Environ.Map);
+    environ.* = try init.environ_map.clone(arena);
+    try environ.put("GIT_TERMINAL_PROMPT", "0");
+    return environ;
 }
 
 fn printTokens(out: *std.Io.Writer, source: []const u8) !u8 {

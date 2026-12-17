@@ -87,4 +87,71 @@ public final class Character implements Comparable<Character> {
         int value = isDigit(c) ? c - '0' : isLowerCase(c) ? c - 'a' + 10 : isUpperCase(c) ? c - 'A' + 10 : -1;
         return value < radix ? value : -1;
     }
+
+    public static char toTitleCase(char c) {
+        return toUpperCase(c);
+    }
+
+    public static int charCount(int codePoint) {
+        return codePoint >= 0x10000 ? 2 : 1;
+    }
+
+    public static boolean isHighSurrogate(char c) {
+        return c >= 0xD800 && c <= 0xDBFF;
+    }
+
+    public static boolean isLowSurrogate(char c) {
+        return c >= 0xDC00 && c <= 0xDFFF;
+    }
+
+    public static boolean isSurrogate(char c) {
+        return c >= 0xD800 && c <= 0xDFFF;
+    }
+
+    public static int toCodePoint(char high, char low) {
+        return ((high - 0xD800) << 10) + (low - 0xDC00) + 0x10000;
+    }
+
+    public static char[] toChars(int codePoint) {
+        if (codePoint < 0 || codePoint > 0x10FFFF) throw new IllegalArgumentException("Not a valid Unicode code point: 0x" + Integer.toHexString(codePoint).toUpperCase());
+        if (codePoint < 0x10000) return new char[] { (char) codePoint };
+        int rest = codePoint - 0x10000;
+        return new char[] { (char) (0xD800 + (rest >> 10)), (char) (0xDC00 + (rest & 0x3FF)) };
+    }
+
+    public static boolean isDigit(int c) {
+        return c < 0x10000 && isDigit((char) c);
+    }
+
+    public static boolean isLetter(int c) {
+        return c < 0x10000 && isLetter((char) c);
+    }
+
+    public static boolean isLetterOrDigit(int c) {
+        return isLetter(c) || isDigit(c);
+    }
+
+    public static boolean isWhitespace(int c) {
+        return c < 0x10000 && isWhitespace((char) c);
+    }
+
+    public static boolean isUpperCase(int c) {
+        return c < 0x10000 && isUpperCase((char) c);
+    }
+
+    public static boolean isLowerCase(int c) {
+        return c < 0x10000 && isLowerCase((char) c);
+    }
+
+    public static int toUpperCase(int c) {
+        return c < 0x10000 ? toUpperCase((char) c) : c;
+    }
+
+    public static int toLowerCase(int c) {
+        return c < 0x10000 ? toLowerCase((char) c) : c;
+    }
+
+    public static int toTitleCase(int c) {
+        return toUpperCase(c);
+    }
 }
