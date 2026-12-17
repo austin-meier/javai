@@ -225,7 +225,8 @@ What's built so far, and the decisions that came out of building it:
   of `equals` methods depend on it. The instantiation is internal for now and will be exposed
   through a `javai.*` API.
 - **Primitive specialization (`List<int>`) waits for the core library.** It needs real generic
-  library code to specialize, so it lands after `ArrayList` and friends in step 4.
+  library code to specialize. `ArrayList` and friends landed in step 4, so it's up next, right
+  after the JSON parser.
 
 ## Comptime
 
@@ -732,6 +733,42 @@ programs (a JSON parser first) directly in javai.
 9. **Tooling and a real target.** `javai lsp`, `javai port`, Lombok shim. Pick a real project, port
    it, and track the percentage of its tests that pass. That number is the scoreboard.
 
+## Where we are
+
+Milestone 3 is almost done. Here's what's landed and what's left, in order. Update this section
+whenever a step lands, so whoever picks the work up next (or me, on another machine) knows where to
+start.
+
+| Step | What | Status |
+| --- | --- | --- |
+| 1 | Builtins replaced with Java classes plus `native` bindings | Done |
+| 2 | Lazy, per-method checking of the class library | Done |
+| 3 | Generics, closures, reification, JSpecify null checking | Done |
+| 4 | Lazy library loading and the hand-written core library (`String`, `StringBuilder`, collections, `Objects`, `Arrays`, `Formatter`), varargs, access control, static imports | Done |
+| 5 | **JSON parser written in javai**, the milestone deliverable | **Next** |
+| 6 | **`List<int>` primitive specialization** | After the JSON parser |
+
+**The JSON parser** is a plain `.java` program in `tests/programs` with a JDK golden output, like
+every other program test. It's mostly a shakedown: string scanning, `StringBuilder`, number
+parsing, recursion, maps, lists, records and exceptions all working together in one real program.
+Expect it to flush out checker and library bugs; fix them as they show up and add rows to
+[Known gaps](#known-gaps) for anything that waits. Print parsed values through `LinkedHashMap` or
+sorted keys so the golden output doesn't depend on hash order, and keep it handy: milestone 4's
+comptime `Json.encode` / `Json.decode` gets compared against it.
+
+**`List<int>`** closes out milestone 3. The plan is in [Reified generics](#reified-generics):
+primitive type arguments get their own lowered copy of the generic code, so `ArrayList<int>`
+stores an `int[]` with no boxing. It's `.javai`-only syntax.
+
+**How we verify a step**, the same every time:
+
+1. `zig build test`, which runs the unit tests and every program in `tests/programs`.
+2. Golden outputs come from JDK 25. Generate them from an isolated copy of the file, since
+   `java Foo.java` also compiles sibling files in the same folder (`Arrays.java` and `Objects.java`
+   in `tests/programs` shadow the real ones).
+3. `zig fmt --check src tests build.zig`.
+4. Update the Known gaps table and this section.
+
 ## Known gaps
 
 Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
@@ -767,7 +804,7 @@ Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 | Anonymous classes and lambdas created inside a generic method don't know that method's `T` as a type binding | `instanceof Function<String, Integer>` on such a lambda can't see its real type arguments | Not scheduled |
 | Casts and `instanceof` against bounded wildcards (`List<? extends Number>`) | Checker error, since there's no runtime check for them yet | Not scheduled |
 | Primitive class literals (`int.class`), multi-dimensional `new T[a][b]`, array initializers of `T` | Checker error | Not scheduled |
-| Primitive specialization, `List<int>` | Not built yet | After step 4's collections |
+| Primitive specialization, `List<int>` | Not built yet | Next after the JSON parser, see [Where we are](#where-we-are) |
 | Nullness inside type arguments and arrays (`List<@Nullable String>`, `String @Nullable []`) | Ignored, so elements are unspecified | Not scheduled |
 | Nullness of type variables (`<T extends @Nullable Object>`) | Type variable positions are unspecified even in `@NullMarked` code | Not scheduled |
 | Non-null fields aren't checked for initialization in constructors | A `@NullMarked` field can still be read as null before it's assigned | Not scheduled |
