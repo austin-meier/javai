@@ -26,7 +26,7 @@ pub fn runSource(gpa: std.mem.Allocator, io: std.Io, path: []const u8, source: [
         try sources.append(arena, .{ .path = file.path, .unit = library_unit.unit, .library = true });
     }
     try sources.append(arena, .{ .path = path, .unit = parsed.unit });
-    const checked = try checker.check(arena, sources.items);
+    const checked = try checker.check(arena, sources.items, .reachable_library);
     for (checked.diagnostics) |diagnostic| {
         const diagnostic_source = if (std.mem.eql(u8, diagnostic.path, path)) source else libraryText(diagnostic.path);
         try writeDiagnostic(output.err, diagnostic.path, diagnostic_source, diagnostic.span, diagnostic.message);

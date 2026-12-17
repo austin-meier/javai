@@ -1,5 +1,6 @@
 const std = @import("std");
 const ast = @import("../syntax/ast.zig");
+const library = @import("../library.zig");
 const literals = @import("literals.zig");
 const parser = @import("../syntax/parser.zig");
 const sexpr = @import("../syntax/sexpr.zig");
@@ -28,13 +29,19 @@ pub const Result = struct {
     diagnostics: []const Diagnostic,
 };
 
-pub fn check(arena: Allocator, sources: []const Source) Allocator.Error!Result {
+pub const Scope = enum { reachable_library, whole_library };
+
+pub fn check(arena: Allocator, sources: []const Source, scope: Scope) Allocator.Error!Result {
     var checker: Checker = .{ .arena = arena };
     for (sources) |source| try checker.declareSource(source);
     checker.requireCoreClasses();
     for (0..checker.classes.items.len) |id| try checker.resolveSupertypes(@intCast(id));
     for (0..checker.classes.items.len) |id| try checker.declareMembers(@intCast(id));
-    for (0..checker.classes.items.len) |id| try checker.checkClass(@intCast(id));
+    for (0..checker.classes.items.len) |id| {
+        if (scope == .whole_library or !checker.classes.items[id].library) try checker.checkClass(@intCast(id));
+    }
+    try checker.reachRuntimeRoots();
+    try checker.drainReachable();
 
     const classes = try arena.alloc(tir.Class, checker.classes.items.len);
     for (checker.classes.items, classes) |builder, *class| class.* = .{
@@ -102,6 +109,10 @@ const Checker = struct {
     field_members: std.ArrayList(?usize) = .empty,
     field_final: std.ArrayList(bool) = .empty,
     constant_guard: std.AutoHashMapUnmanaged(tir.FieldId, void) = .empty,
+    reached_methods: std.AutoHashMapUnmanaged(tir.MethodId, void) = .empty,
+    reached_classes: std.AutoHashMapUnmanaged(ClassId, void) = .empty,
+    pending_methods: std.ArrayList(tir.MethodId) = .empty,
+    pending_classes: std.ArrayList(ClassId) = .empty,
 
     fn note(c: *Checker, path: []const u8, span: ast.Span, comptime format: []const u8, args: anytype) Allocator.Error!void {
         const message = try std.fmt.allocPrint(c.arena, format, args);
@@ -677,23 +688,100 @@ const Checker = struct {
     }
 
     fn checkClass(c: *Checker, id: ClassId) Allocator.Error!void {
-        const builder = c.classes.items[id];
-        const path = builder.source_path orelse return;
-        for (builder.methods.items) |method_id| {
-            const method = c.methods.items[method_id];
-            const code: ?tir.Code = switch (c.method_decls.items[method_id]) {
-                .none => null,
-                .method => |decl| if (decl.body) |body| blk: {
-                    var mc = MethodChecker.start(c, id, path, method);
-                    try mc.declareParams(decl.params);
-                    break :blk mc.finish(try mc.checkStatements(body.statements));
-                } else null,
-                .constructor => |decl| try c.checkConstructor(id, path, method, c.constructorParams(id, decl), decl.body.statements, decl.params == null),
-                .default_constructor => try c.checkConstructor(id, path, method, &.{}, &.{}, false),
-            };
-            if (code) |checked| c.methods.items[method_id].body = .{ .code = checked };
-        }
+        const path = c.classes.items[id].source_path orelse return;
+        const method_count = c.classes.items[id].methods.items.len;
+        for (0..method_count) |index| try c.checkMethod(c.classes.items[id].methods.items[index]);
         try c.checkStaticInit(id, path);
+    }
+
+    fn checkMethod(c: *Checker, method_id: tir.MethodId) Allocator.Error!void {
+        const method = c.methods.items[method_id];
+        const id = method.owner;
+        const path = c.classes.items[id].source_path orelse return;
+        const code: ?tir.Code = switch (c.method_decls.items[method_id]) {
+            .none => null,
+            .method => |decl| if (decl.body) |body| blk: {
+                var mc = MethodChecker.start(c, id, path, method);
+                try mc.declareParams(decl.params);
+                break :blk mc.finish(try mc.checkStatements(body.statements));
+            } else null,
+            .constructor => |decl| try c.checkConstructor(id, path, method, c.constructorParams(id, decl), decl.body.statements, decl.params == null),
+            .default_constructor => try c.checkConstructor(id, path, method, &.{}, &.{}, false),
+        };
+        if (code) |checked| c.methods.items[method_id].body = .{ .code = checked };
+    }
+
+    fn reachRuntimeRoots(c: *Checker) Allocator.Error!void {
+        const runtime = c.findClassByQualifiedName("java.lang.JavaiRuntime") orelse return;
+        for (c.classes.items[runtime].methods.items) |method_id| try c.reachMethod(method_id);
+    }
+
+    fn drainReachable(c: *Checker) Allocator.Error!void {
+        while (true) {
+            if (c.pending_classes.pop()) |id| {
+                try c.checkStaticInit(id, c.classes.items[id].source_path orelse continue);
+            } else if (c.pending_methods.pop()) |method_id| {
+                try c.checkMethod(method_id);
+            } else return;
+        }
+    }
+
+    fn reachClass(c: *Checker, id: ClassId) Allocator.Error!void {
+        var current: ?ClassId = id;
+        while (current) |class_id| : (current = c.classes.items[class_id].superclass) {
+            if (!c.classes.items[class_id].library) continue;
+            if ((try c.reached_classes.getOrPut(c.arena, class_id)).found_existing) return;
+            try c.pending_classes.append(c.arena, class_id);
+        }
+    }
+
+    fn reachMethod(c: *Checker, method_id: tir.MethodId) Allocator.Error!void {
+        const owner = c.methods.items[method_id].owner;
+        try c.reachClass(owner);
+        if (!c.classes.items[owner].library) return;
+        if ((try c.reached_methods.getOrPut(c.arena, method_id)).found_existing) return;
+        try c.pending_methods.append(c.arena, method_id);
+    }
+
+    fn reachOverrides(c: *Checker, method_id: tir.MethodId) Allocator.Error!void {
+        try c.reachMethod(method_id);
+        const method = c.methods.items[method_id];
+        for (c.classes.items, 0..) |class, id| {
+            if (!class.library or !c.isSubtype(.{ .class = @intCast(id) }, .{ .class = method.owner })) continue;
+            for (class.methods.items) |candidate_id| {
+                const candidate = c.methods.items[candidate_id];
+                if (candidate.kind == .instance and std.mem.eql(u8, candidate.name, method.name) and sameTypes(candidate.params, method.params)) {
+                    try c.reachMethod(candidate_id);
+                }
+            }
+        }
+    }
+
+    fn reachExpr(c: *Checker, kind: tir.Expr.Kind) Allocator.Error!void {
+        switch (kind) {
+            .call => |call| switch (call.dispatch) {
+                .static, .special => try c.reachMethod(call.method),
+                .virtual, .interface => try c.reachOverrides(call.method),
+            },
+            .new_object => |creation| try c.reachMethod(creation.constructor),
+            .static_field => |field_id| try c.reachClass(c.fields.items[field_id].owner),
+            .concat => |parts| for (parts) |part| {
+                const converts_by_call = switch (part.type) {
+                    .class => |id| id != types.string_id,
+                    .array => true,
+                    else => false,
+                };
+                if (converts_by_call) return c.reachOverrides(c.methodNamed(types.object_id, "toString"));
+            },
+            else => {},
+        }
+    }
+
+    fn methodNamed(c: *const Checker, class: ClassId, name: []const u8) tir.MethodId {
+        for (c.classes.items[class].methods.items) |method_id| {
+            if (std.mem.eql(u8, c.methods.items[method_id].name, name)) return method_id;
+        }
+        std.debug.panic("the class library is missing {s}.{s}", .{ c.classes.items[class].name, name });
     }
 
     fn constructorParams(c: *const Checker, id: ClassId, constructor: *const ast.Constructor) []const ast.Param {
@@ -889,6 +977,7 @@ const MethodChecker = struct {
     }
 
     fn makeExpr(mc: *MethodChecker, span: ast.Span, t: Type, kind: tir.Expr.Kind) Allocator.Error!*const tir.Expr {
+        try mc.c.reachExpr(kind);
         return mc.create(tir.Expr{ .type = t, .span = span, .kind = kind });
     }
 
@@ -2162,4 +2251,49 @@ fn compoundOp(op: ast.Expr.AssignOp) tir.BinaryOp {
         .unsigned_shift_right => .unsigned_shift_right,
         .assign => unreachable,
     };
+}
+
+fn sameTypes(a: []const Type, b: []const Type) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |left, right| if (!left.eql(right)) return false;
+    return true;
+}
+
+fn checkWithLibrary(arena: Allocator, user_source: ?[]const u8, scope: Scope) !Result {
+    var sources: std.ArrayList(Source) = .empty;
+    for (library.files) |file| {
+        const parsed = try parser.parse(arena, file.source);
+        try std.testing.expectEqual(0, parsed.diagnostics.len);
+        try sources.append(arena, .{ .path = file.path, .unit = parsed.unit, .library = true });
+    }
+    if (user_source) |text| try sources.append(arena, .{ .path = "Main.java", .unit = (try parser.parse(arena, text)).unit });
+    return check(arena, sources.items, scope);
+}
+
+fn findMethod(program: tir.Program, class_name: []const u8, method_name: []const u8, params: []const Type) tir.Method {
+    for (program.methods) |method| {
+        const owner = program.classes[method.owner].binary_name;
+        if (std.mem.eql(u8, owner, class_name) and std.mem.eql(u8, method.name, method_name) and sameTypes(method.params, params)) return method;
+    }
+    std.debug.panic("no method {s}.{s}", .{ class_name, method_name });
+}
+
+test "library bodies are checked only when user code can reach them" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const result = try checkWithLibrary(arena_state.allocator(), "class Main { public static void main(String[] args) { System.out.println(1); } }", .reachable_library);
+    try std.testing.expectEqual(0, result.diagnostics.len);
+    try std.testing.expect(findMethod(result.program, "java.io.PrintStream", "println", &.{.int}).body == .code);
+    try std.testing.expect(findMethod(result.program, "java.io.PrintStream", "print", &.{.int}).body == .code);
+    try std.testing.expect(findMethod(result.program, "java.io.PrintStream", "println", &.{.double}).body == .unchecked);
+    try std.testing.expect(findMethod(result.program, "java.lang.Math", "abs", &.{.int}).body == .unchecked);
+    try std.testing.expect(findMethod(result.program, "java.lang.Throwable", "toString", &.{}).body == .code);
+}
+
+test "the whole class library checks without errors" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const result = try checkWithLibrary(arena_state.allocator(), null, .whole_library);
+    for (result.diagnostics) |diagnostic| std.debug.print("{s}: {s}\n", .{ diagnostic.path, diagnostic.message });
+    try std.testing.expectEqual(0, result.diagnostics.len);
 }

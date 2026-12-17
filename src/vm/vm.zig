@@ -278,6 +278,7 @@ pub const Vm = struct {
             return;
         }
         if (function.abstract) return vm.throwKind(vm.program.well_known.abstract_method_error, "{s}", .{function.name});
+        if (function.code.len == 0) std.debug.panic("{s}.{s} was never checked", .{ vm.program.classes[function.class].name, function.name });
         if (function.instance) _ = try vm.nonNull(vm.registers.items[first_arg]);
         try vm.pushFrame(function_id, dest, null);
         const base = vm.frames.items[vm.frames.items.len - 1].base;
