@@ -4,6 +4,23 @@ pub const ClassId = u32;
 pub const object_id: ClassId = 0;
 pub const string_id: ClassId = 1;
 
+pub const ClassType = struct {
+    id: ClassId,
+    args: []const Type = &.{},
+};
+
+pub const TypeVar = struct {
+    name: []const u8,
+    bounds: []const Type = &.{},
+};
+
+pub const Wildcard = struct {
+    kind: Kind,
+    bound: Type,
+
+    pub const Kind = enum { unbounded, extends, super };
+};
+
 pub const Type = union(enum) {
     boolean,
     byte,
@@ -15,15 +32,38 @@ pub const Type = union(enum) {
     double,
     void,
     null,
-    class: ClassId,
+    class: ClassType,
     array: *const Type,
+    type_var: *const TypeVar,
+    wildcard: *const Wildcard,
+
+    pub fn of(id: ClassId) Type {
+        return .{ .class = .{ .id = id } };
+    }
+
+    pub fn classId(t: Type) ?ClassId {
+        return if (t == .class) t.class.id else null;
+    }
+
+    pub fn isClass(t: Type, id: ClassId) bool {
+        return t == .class and t.class.id == id;
+    }
 
     pub fn eql(a: Type, b: Type) bool {
         return switch (a) {
-            .class => |id| b == .class and b.class == id,
+            .class => |class| b == .class and b.class.id == class.id and eqlAll(class.args, b.class.args),
             .array => |element| b == .array and element.eql(b.array.*),
+            .type_var => |variable| b == .type_var and b.type_var == variable,
+            .wildcard => |wildcard| b == .wildcard and b.wildcard.kind == wildcard.kind and
+                (wildcard.kind == .unbounded or wildcard.bound.eql(b.wildcard.bound)),
             else => std.meta.activeTag(a) == std.meta.activeTag(b),
         };
+    }
+
+    pub fn eqlAll(a: []const Type, b: []const Type) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |left, right| if (!left.eql(right)) return false;
+        return true;
     }
 
     pub fn isPrimitive(t: Type) bool {
@@ -46,7 +86,7 @@ pub const Type = union(enum) {
 
     pub fn isReference(t: Type) bool {
         return switch (t) {
-            .null, .class, .array => true,
+            .null, .class, .array, .type_var => true,
             else => false,
         };
     }

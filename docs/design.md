@@ -704,6 +704,33 @@ programs (a JSON parser first) directly in javai.
 9. **Tooling and a real target.** `javai lsp`, `javai port`, Lombok shim. Pick a real project, port
    it, and track the percentage of its tests that pass. That number is the scoreboard.
 
+## Known gaps
+
+Things javai gets wrong or refuses today that step 3 (generics, closures, reification, JSpecify)
+won't touch. Anything step 3 does cover (inner and anonymous classes, lambdas, `new T[]`,
+`List<int>`, null checks) isn't listed. When a gap gets fixed, delete its row.
+
+| Gap | What happens today | Planned fix |
+| --- | --- | --- |
+| `++`, `--`, `+=` on a boxed variable (`Integer count; count++`) | Checker error | Step 4, core library |
+| `switch` on a boxed selector (`Integer`, `Character`) | Checker error | Step 4 |
+| Varargs (`String.format`, `List.of(a, b, c)`) | Checker error | Step 4, the library needs it |
+| `new String(...)` | Checker error, since String's layout isn't an ordinary object | Step 4 |
+| Record `hashCode` with `float`/`double` components | Doesn't match the JDK's hash | Step 4, now that `Double.hashCode` exists |
+| Access modifiers | Parsed but not enforced, so `private` library helpers are callable | Step 4, before the library gets big |
+| Static imports, imports of nested classes | Ignored, so the name isn't found | Step 4 |
+| Explicit type arguments aren't checked against bounds | `Box<Foo>` passes even if `Foo` breaks `T`'s bound | Before `javai check` ships |
+| Inference picks a common superclass, never a shared interface | `List.of(1, "a")` infers `Object` where javac infers an intersection | When real code trips on it |
+| Wildcard capture is approximated | A few javac-legal calls through wildcards get rejected | See the wildcard open question |
+| Generic constructors (`<T> Foo(T value)`) | Checker error | Not scheduled |
+| try-with-resources | Checker error | Not scheduled, but cheap once `AutoCloseable` exists |
+| Record patterns, enum constants with bodies | Checker error | Not scheduled |
+| An exception thrown inside an inlined `finally` can be caught by the same `try` | Wrong control flow in a rare case | Not scheduled |
+| `\uXXXX` escapes outside string and char literals | Lexer doesn't translate them | Not scheduled |
+| Stack traces have no line numbers | `at Foo.bar(Foo.java)` only | Not scheduled |
+| GC scans registers and statics conservatively | A dead object can survive if a stale value looks like a pointer to it | Not scheduled, harmless so far |
+| The whole class library is parsed on every run | Hello takes about 1.5 ms and grows with the library | The startup image, milestone 8 |
+
 ## Open questions
 
 - **Comptime type patterns.** `case List<var E>` binding a type variable is the most ambitious bit

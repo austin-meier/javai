@@ -1,7 +1,7 @@
 const std = @import("std");
 const javai = @import("javai");
 
-const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "Objects", "Arrays", "Exceptions", "Switches", "EnumsRecords", "Garbage" };
+const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "Objects", "Arrays", "Exceptions", "Switches", "EnumsRecords", "Garbage", "Generics" };
 
 const Run = struct {
     exit_code: u8,
@@ -68,6 +68,39 @@ test "type errors are reported with locations" {
         \\Bad.java:4:18: error: incompatible types: possible lossy conversion from int to byte
         \\Bad.java:5:9: error: no suitable method found for undefined(int)
         \\Bad.java:6:24: error: incompatible types: possible lossy conversion from int to boolean
+        \\
+    , result.err);
+}
+
+test "generic type errors are reported with locations" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try runProgram(arena.allocator(), "BadGenerics.java",
+        \\class BadGenerics {
+        \\    static class Box<T> { T value; }
+        \\    public static void main(String[] args) {
+        \\        Box raw = null;
+        \\        Box<String, String> two = null;
+        \\        Box<int> primitive = null;
+        \\        Box<Number> numbers = new Box<Integer>();
+        \\        Object thing = numbers;
+        \\        Box<String> cast = (Box<String>) thing;
+        \\        Integer a = 1;
+        \\        Integer b = 2;
+        \\        boolean same = a == b;
+        \\        String text = new Box<Integer>().value;
+        \\    }
+        \\}
+    );
+    try std.testing.expectEqual(@as(u8, 1), result.exit_code);
+    try std.testing.expectEqualStrings(
+        \\BadGenerics.java:4:9: error: raw type Box isn't allowed; add type arguments
+        \\BadGenerics.java:5:9: error: wrong number of type arguments for Box; required 1
+        \\BadGenerics.java:6:13: error: type argument cannot be a primitive type (use a box like Integer)
+        \\BadGenerics.java:7:31: error: incompatible types: Box<Integer> cannot be converted to Box<Number>
+        \\BadGenerics.java:9:28: error: unchecked cast from Object to Box<String> isn't allowed; the type arguments can't be verified at runtime
+        \\BadGenerics.java:12:24: error: '==' on boxed Integer values compares identity; use equals() or unbox first
+        \\BadGenerics.java:13:23: error: incompatible types: Integer cannot be converted to String
         \\
     , result.err);
 }

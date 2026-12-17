@@ -29,6 +29,13 @@ pub const Class = struct {
     methods: []const MethodId,
     fields: []const FieldId,
     static_init: ?MethodId,
+    type_params: []const *const types.TypeVar,
+    implementations: []const Implementation,
+};
+
+pub const Implementation = struct {
+    interface_method: MethodId,
+    method: MethodId,
 };
 
 pub const MethodKind = enum { static, instance, constructor };
@@ -43,6 +50,8 @@ pub const Method = struct {
     return_type: Type,
     body: Body,
     span: Span,
+    type_params: []const *const types.TypeVar = &.{},
+    overrides: []const MethodId = &.{},
 
     pub fn isStatic(method: Method) bool {
         return method.kind == .static;

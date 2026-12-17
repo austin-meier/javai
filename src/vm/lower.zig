@@ -59,7 +59,8 @@ fn elementKind(t: Type) ElementKind {
         .float => .float,
         .long => .long,
         .double => .double,
-        .null, .class, .array => .ref,
+        .null, .class, .array, .type_var => .ref,
+        .wildcard => unreachable,
         .void => unreachable,
     };
 }
@@ -152,7 +153,7 @@ const Lowering = struct {
                 const method = l.program.methods[method_id];
                 if (method.kind != .instance or method.private) continue;
                 const slot = for (vtable.items, 0..) |existing, index| {
-                    if (l.sameSignature(existing, method_id)) break index;
+                    if (l.sameSignature(existing, method_id) or std.mem.indexOfScalar(u32, method.overrides, existing) != null) break index;
                 } else blk: {
                     try vtable.append(l.arena, method_id);
                     break :blk vtable.items.len - 1;
@@ -174,7 +175,8 @@ const Lowering = struct {
             for (interfaces.items) |iface| {
                 for (l.program.classes[iface].methods) |interface_method| {
                     if (l.program.methods[interface_method].kind != .instance) continue;
-                    const implementation = l.findImplementation(vtable.items, interfaces.items, interface_method);
+                    const implementation = implementationIn(class.implementations, interface_method) orelse
+                        l.findImplementation(vtable.items, interfaces.items, interface_method);
                     try itable.append(l.arena, .{ .method = interface_method, .function = implementation });
                 }
             }
@@ -220,7 +222,7 @@ const Lowering = struct {
             .long => "J",
             .float => "F",
             .double => "D",
-            .class => |id| std.fmt.allocPrint(l.arena, "L{s};", .{l.program.classes[id].binary_name}),
+            .class => |class_type| std.fmt.allocPrint(l.arena, "L{s};", .{l.program.classes[class_type.id].binary_name}),
             .array => |element| std.fmt.allocPrint(l.arena, "[{s}", .{try l.descriptor(element.*)}),
             else => unreachable,
         };
@@ -228,7 +230,7 @@ const Lowering = struct {
 
     fn runtimeClass(l: *Lowering, t: Type) Allocator.Error!u32 {
         return switch (t) {
-            .class => |id| id,
+            .class => |class_type| class_type.id,
             .array => |element| l.arrayClass(element.*),
             else => unreachable,
         };
@@ -296,7 +298,7 @@ const Lowering = struct {
             .throwable_message_offset = l.fieldOffset(throwable, "message"),
             .throwable_backtrace_offset = l.fieldOffset(throwable, "backtrace"),
             .int_array_class = try l.arrayClass(.int),
-            .string_array_class = try l.arrayClass(.{ .class = types.string_id }),
+            .string_array_class = try l.arrayClass(Type.of(types.string_id)),
             .describe_function = l.methodNamed(l.classNamed("java.lang.JavaiRuntime"), "describe"),
             .class_class = class_class,
             .class_id_offset = l.fieldOffset(class_class, "id"),
@@ -318,7 +320,7 @@ const Lowering = struct {
 
     fn writeTypeName(l: *const Lowering, w: *std.Io.Writer, t: Type) std.Io.Writer.Error!void {
         switch (t) {
-            .class => |id| try w.writeAll(l.program.classes[id].binary_name),
+            .class => |class_type| try w.writeAll(l.program.classes[class_type.id].binary_name),
             .array => |element| {
                 try l.writeTypeName(w, element.*);
                 try w.writeAll("[]");
@@ -356,6 +358,11 @@ const Lowering = struct {
     }
 };
 
+fn implementationIn(implementations: []const tir.Implementation, interface_method: tir.MethodId) ?u32 {
+    for (implementations) |entry| if (entry.interface_method == interface_method) return entry.method;
+    return null;
+}
+
 fn appendUnique(arena: Allocator, list: *std.ArrayList(u32), value: u32) Allocator.Error!void {
     if (std.mem.indexOfScalar(u32, list.items, value) == null) try list.append(arena, value);
 }
@@ -375,7 +382,8 @@ fn reprOf(t: Type) Repr {
         .long => .i64,
         .float => .f32,
         .double => .f64,
-        .null, .class, .array => .ref,
+        .null, .class, .array, .type_var => .ref,
+        .wildcard => unreachable,
         .void => unreachable,
     };
 }
@@ -1015,8 +1023,8 @@ const Builder = struct {
             .long => .str_i64,
             .float => .str_f32,
             .double => .str_f64,
-            .class => |id| if (id == types.string_id) .str_ref else return b.emitObjectToString(source, dest),
-            .array => return b.emitObjectToString(source, dest),
+            .class => |class_type| if (class_type.id == types.string_id) .str_ref else return b.emitObjectToString(source, dest),
+            .array, .type_var, .wildcard => return b.emitObjectToString(source, dest),
             else => .str_ref,
         };
         try b.emit(.{ .op = op, .a = dest, .b = source });

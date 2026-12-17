@@ -38,6 +38,8 @@ pub const Native = enum {
     @"java.lang.Math.sqrt(double)",
     @"java.lang.Math.pow(double,double)",
     @"java.lang.Integer.toHexString(int)",
+    @"java.lang.Float.floatToRawIntBits(float)",
+    @"java.lang.Double.doubleToRawLongBits(double)",
     @"java.io.PrintStream.writeString(int,java.lang.String)",
 };
 
@@ -78,6 +80,8 @@ pub fn invoke(vm: *Vm, native: Native, args: []const u64) Error!u64 {
         .@"java.lang.Math.min(double,double)" => fromF64(javaMin(asF64(args[0]), asF64(args[1]))),
         .@"java.lang.Math.sqrt(double)" => fromF64(@sqrt(asF64(args[0]))),
         .@"java.lang.Math.pow(double,double)" => fromF64(std.math.pow(f64, asF64(args[0]), asF64(args[1]))),
+        .@"java.lang.Float.floatToRawIntBits(float)" => fromI32(@bitCast(@as(u32, @truncate(args[0])))),
+        .@"java.lang.Double.doubleToRawLongBits(double)" => args[0],
         .@"java.lang.Integer.toHexString(int)" => try formatted(vm, "{x}", @as(u32, @truncate(args[0]))),
         .@"java.io.PrintStream.writeString(int,java.lang.String)" => {
             const stream = if (asI32(args[0]) == 2) vm.err else vm.out;
