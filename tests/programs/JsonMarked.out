@@ -1,0 +1,6 @@
+User[name=a, nick=null, city=Optional.empty, tags=[]]
+name can't be null
+name is missing
+Pair[a=1, b=[2]]
+b should be a whole number, not null
+Mixed[n=0, text=text, flag=true, list=[]]

@@ -42,7 +42,10 @@ pub fn check(arena: Allocator, io: std.Io, sources: []const Source, scope: Scope
     var checker: Checker = .{ .arena = arena, .io = io };
     checker.settling = true;
     for (library.runtime_classes) |name| _ = try checker.loadLibrary(library.find(name).?);
-    for (sources) |source| try checker.declareSource(source);
+    for (sources) |source| {
+        try checker.declareSource(source);
+        try checker.loadMentionedPackages(source.text);
+    }
     if (scope == .whole_library) for (0..library.classes.len) |position| {
         _ = try checker.loadLibrary(position);
     };
@@ -226,8 +229,8 @@ pub const Checker = struct {
     dependence_revisits: usize = 0,
     resolving_dependence: bool = false,
     probe: ?*comptime_eval.Probe = null,
-    called_from: ?[]const u8 = null,
-    call_sites: std.AutoHashMapUnmanaged(tir.MethodId, []const u8) = .empty,
+    current_version: ?tir.MethodId = null,
+    call_sites: std.AutoHashMapUnmanaged(tir.MethodId, comptime_eval.CallSite) = .empty,
 
     fn loadLibrary(c: *Checker, position: usize) Allocator.Error!ClassId {
         if (c.loaded[position]) |id| return id;
@@ -245,6 +248,14 @@ pub const Checker = struct {
         };
         try c.settle();
         return id;
+    }
+
+    fn loadMentionedPackages(c: *Checker, text: []const u8) Allocator.Error!void {
+        if (std.mem.indexOf(u8, text, "javai.") == null) return;
+        for (library.classes, 0..) |class, position| {
+            const package = class.name[0..std.mem.lastIndexOfScalar(u8, class.name, '.').?];
+            if (comptime_eval.isOwnPackage(package) and std.mem.indexOf(u8, text, package) != null) _ = try c.loadLibrary(position);
+        }
     }
 
     fn settle(c: *Checker) Allocator.Error!void {
@@ -289,7 +300,7 @@ pub const Checker = struct {
         }
     }
 
-    fn note(c: *Checker, path: []const u8, span: ast.Span, comptime format: []const u8, args: anytype) Allocator.Error!void {
+    pub fn note(c: *Checker, path: []const u8, span: ast.Span, comptime format: []const u8, args: anytype) Allocator.Error!void {
         const plain = try std.fmt.allocPrint(c.arena, format, args);
         const message = if (c.specialization) |context| blk: {
             if (c.alreadyNoted(path, span)) return;
@@ -534,7 +545,7 @@ pub const Checker = struct {
             try text.print(c.arena, "{s}{s} = {s}", .{ if (text.items.len > 0) ", " else "", variable.name, try c.typeName(variable.fixed.?) });
         };
         if (method_id) |id| if (c.version_notes.get(id)) |values| try text.print(c.arena, "{s}{s}", .{ if (text.items.len > 0) ", " else "", values });
-        if (method_id) |id| if (c.call_sites.get(id)) |site| try text.print(c.arena, ", called from {s}", .{site});
+        if (method_id) |id| if (c.call_sites.get(id)) |site| try text.print(c.arena, ", called from {s}", .{site.line});
         return if (text.items.len > 0) text.items else null;
     }
 
@@ -800,7 +811,7 @@ pub const Checker = struct {
         return true;
     }
 
-    fn alreadyNoted(c: *const Checker, path: []const u8, span: ast.Span) bool {
+    pub fn alreadyNoted(c: *const Checker, path: []const u8, span: ast.Span) bool {
         for (c.diagnostics.items) |existing| {
             if (existing.span.start == span.start and std.mem.eql(u8, existing.path, path)) return true;
         }
@@ -932,7 +943,7 @@ pub const Checker = struct {
     }
 
     fn declareSource(c: *Checker, source: Source) Allocator.Error!void {
-        if (!source.library and std.mem.endsWith(u8, source.path, ".javai")) c.uses_comptime = true;
+        if (std.mem.endsWith(u8, source.path, ".javai") or std.mem.startsWith(u8, source.path, "javai:javai/")) c.uses_comptime = true;
         const package = if (source.unit.package) |declared| try joinNames(c.arena, declared.name.parts) else "";
         const first_class = c.classes.items.len;
         defer for (c.classes.items[first_class..], first_class..) |*builder, id| {
@@ -1748,7 +1759,7 @@ pub const Checker = struct {
         return null;
     }
 
-    fn permittedSubclasses(c: *Checker, id: ClassId) Allocator.Error![]const ClassId {
+    pub fn permittedSubclasses(c: *Checker, id: ClassId) Allocator.Error![]const ClassId {
         const origin = c.originOf(id);
         const decl = c.classes.items[origin].decl.?;
         var permitted: std.ArrayList(ClassId) = .empty;
@@ -1772,7 +1783,7 @@ pub const Checker = struct {
         return false;
     }
 
-    fn isSealed(c: *const Checker, id: ClassId) bool {
+    pub fn isSealed(c: *const Checker, id: ClassId) bool {
         const decl = c.classes.items[id].decl orelse return false;
         return decl.modifiers.flags.sealed;
     }
@@ -1795,7 +1806,7 @@ pub const Checker = struct {
         }
     }
 
-    fn inferFromSupertype(c: *Checker, id: ClassId, subject: Type) Allocator.Error!Type {
+    pub fn inferFromSupertype(c: *Checker, id: ClassId, subject: Type) Allocator.Error!Type {
         const vars = c.classes.items[id].type_params;
         if (vars.len == 0) return Type.of(id);
         var inference = try Inference.init(c, vars);
@@ -1807,7 +1818,7 @@ pub const Checker = struct {
         return c.genericType(id, args);
     }
 
-    fn possibleSubtype(c: *Checker, candidate: Type, subject: types.ClassType) Allocator.Error!bool {
+    pub fn possibleSubtype(c: *Checker, candidate: Type, subject: types.ClassType) Allocator.Error!bool {
         const view = try c.asGeneric(candidate, c.originOf(subject.id)) orelse return false;
         for (try c.expandArgs(view), try c.expandArgs(subject)) |mine, theirs| {
             if (mine == .wildcard or theirs == .wildcard or MethodChecker.hasTypeVars(mine) or MethodChecker.hasTypeVars(theirs)) continue;
@@ -2031,14 +2042,14 @@ pub const Checker = struct {
         try c.checking.put(c.arena, method_id, {});
         defer _ = c.checking.remove(method_id);
         const saved_specialization = c.specialization;
-        const saved_call_site = c.called_from;
+        const saved_version = c.current_version;
         if (parent == null) {
             c.specialization = try c.describeFixed(method_id, id);
-            c.called_from = c.call_sites.get(method_id);
+            c.current_version = if (c.call_sites.contains(method_id)) method_id else null;
         }
         defer {
             c.specialization = saved_specialization;
-            c.called_from = saved_call_site;
+            c.current_version = saved_version;
         }
         const code: ?tir.Code = switch (c.method_decls.items[method_id]) {
             .none => null,
@@ -2271,7 +2282,7 @@ const Inference = struct {
         const c = inference.c;
         if (actual == .null or actual == .void or !generics.mentions(formal, inference.vars)) return;
         if (inference.indexOf(formal)) |index| {
-            const reference = if (actual.isPrimitive() and relation != .equal and !(inference.exact and relation == .argument)) (try c.boxedType(actual)) orelse return else actual;
+            const reference = if (actual.isPrimitive() and relation != .equal and !inference.exact) (try c.boxedType(actual)) orelse return else actual;
             const bounds = &inference.bounds[index];
             switch (relation) {
                 .argument => try bounds.lower.append(c.arena, generics.upperBound(reference)),
@@ -2517,7 +2528,7 @@ pub const MethodChecker = struct {
         };
     }
 
-    fn runtimeType(mc: *MethodChecker, span: ast.Span, t: Type) Error!tir.RuntimeType {
+    pub fn runtimeType(mc: *MethodChecker, span: ast.Span, t: Type) Error!tir.RuntimeType {
         if (!hasTypeVars(t)) return .{ .fixed = t };
         switch (t) {
             .type_var => |variable| return .{ .dynamic = try mc.typeVarValue(span, variable) },
@@ -2748,7 +2759,7 @@ pub const MethodChecker = struct {
         return mc.fail(span, "local variable {s} can't be captured here (static context)", .{owner.locals.items[local].name});
     }
 
-    fn closureArguments(mc: *MethodChecker, span: ast.Span, class: ClassId, explicit_outer: ?*const tir.Expr) Error![]*const tir.Expr {
+    pub fn closureArguments(mc: *MethodChecker, span: ast.Span, class: ClassId, explicit_outer: ?*const tir.Expr) Error![]*const tir.Expr {
         const closure = mc.c.classes.items[class].closure orelse return &.{};
         var values: std.ArrayList(*const tir.Expr) = .empty;
         if (closure.outer) |outer| try values.append(mc.c.arena, explicit_outer orelse try mc.outerThis(span, outer, "variable this"));
@@ -3309,6 +3320,8 @@ pub const MethodChecker = struct {
     pub fn checkStatements(mc: *MethodChecker, statements: []const ast.Stmt) Allocator.Error![]const tir.Stmt {
         const scope_mark = mc.scope.items.len;
         defer mc.scope.shrinkRetainingCapacity(scope_mark);
+        const type_names = mc.type_names;
+        defer mc.type_names = type_names;
         return mc.checkStatementsInScope(statements);
     }
 
@@ -3427,7 +3440,9 @@ pub const MethodChecker = struct {
                 const value = try mc.coerce(try mc.checkInitializer(init, base), base.?);
                 break :blk .{ .constant = try comptime_eval.requireConstant(mc, value) };
             };
-            try mc.scope.append(mc.c.arena, .{ .name = declarator.name.text, .local = 0, .known = known });
+            if (known == .type) try comptime_eval.nameType(mc, declarator.name.text, known.type) else {
+                try mc.scope.append(mc.c.arena, .{ .name = declarator.name.text, .local = 0, .known = known });
+            }
         }
         return &.{};
     }
@@ -3971,6 +3986,7 @@ pub const MethodChecker = struct {
             .known => |known| mc.fail(value.span, "{s} only exists at comptime", .{switch (known) {
                 .type => "a type",
                 .field => "a field",
+                .types => "a list of types",
                 else => "a list of fields",
             }}),
             .class => |id| mc.fail(value.span, "expected a value, found class {s}", .{mc.c.classes.items[id].name}),
@@ -4743,12 +4759,20 @@ pub const MethodChecker = struct {
     }
 
     fn checkCall(mc: *MethodChecker, span: ast.Span, invocation: ast.Expr.Call, expected: ?Type) Error!*const tir.Expr {
+        return mc.checkCallOn(span, invocation, null, expected);
+    }
+
+    pub fn callOnClass(mc: *MethodChecker, span: ast.Span, class: ClassId, invocation: ast.Expr.Call) Error!*const tir.Expr {
+        return mc.checkCallOn(span, invocation, class, null);
+    }
+
+    fn checkCallOn(mc: *MethodChecker, span: ast.Span, invocation: ast.Expr.Call, static_class: ?ClassId, expected: ?Type) Error!*const tir.Expr {
         var receiver: ?*const tir.Expr = null;
         var receiver_type: ?Type = null;
-        var class = mc.lexicalClass();
+        var class = static_class orelse mc.lexicalClass();
         var super_call = false;
         var search_enclosing = false;
-        if (invocation.target) |target| {
+        if (static_class == null) if (invocation.target) |target| {
             if (target.kind == .super) {
                 if (target.kind.super != null) return mc.fail(span, "qualified super calls aren't supported yet", .{});
                 receiver = try mc.thisExpr(target.span);
@@ -4770,7 +4794,9 @@ pub const MethodChecker = struct {
                     receiver_type = object.type;
                 },
             }
-        } else search_enclosing = true;
+        } else {
+            search_enclosing = true;
+        };
         const explicit = try mc.resolveTypeArguments(invocation.type_arguments);
         var lexical_depth: usize = 0;
         var candidates = try mc.collectMethods(class, invocation.name.text);

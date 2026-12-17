@@ -1,0 +1,23 @@
+{"id":9007199254740993,"status":"SHIPPED","ship":{"street":"1 \"Main\"","unit":null,"region":"Q"},"lines":[{"sku":"ENV","quantity":250,"price":0.125,"discount":null},{"sku":"FLD","quantity":4,"price":1.0E21,"discount":5}],"bins":{"a":[1,2],"b":[]},"tags":["x",null],"rush":true}
+true true Address[street=1 "Main", unit=Optional.empty, region=Q] 2
+{"type":"Group","label":"all","shapes":[{"type":"Circle","radius":1.5},"NOWHERE",{"type":"Group","label":"none","shapes":[]}]}
+true Group[label=all, shapes=[Circle[radius=1.5], NOWHERE, Group[label=none, shapes=[]]]]
+Page[items=[Circle[radius=2.0]], next=7] Page[items=[], next=-1]
+Tree[value=1, left=Tree[value=2, left=null, right=null], right=null]
+Note[text=null, extra={"deep":[1,2.50,null]}, codes=[3, -4]] {"text":null,"extra":{"deep":[1,2.50,null]},"codes":[3,-4]}
+42 [{a=true}, {}] 3.5 5
+{"b":[true,{}],"a":"\t"} [z]
+id should be a whole number, not 1.5
+status should be one of PENDING, SHIPPED, not "LOST"
+lines[1].quantity should be between -2147483648 and 2147483647, not 99999999999
+bins.a[1] should be a whole number, not "two"
+ship.region should be a single character, not "QQ"
+rush is missing
+read 1
+the JSON should be an object, not a list
+the JSON has an unexpected '}' at 1:9
+the JSON ends too early at 1:7
+the JSON has an unexpected '2' at 1:10
+the JSON has an invalid escape '\x' at 1:9
+the JSON should be one of Circle, Group, EVERYWHERE, NOWHERE, not "Square"
+the JSON can't hold NaN

@@ -1,0 +1,23 @@
+import java.util.*;
+import javai.json.*;
+import org.jspecify.annotations.*;
+
+@NullMarked
+public class JsonMarked {
+    record User(String name, @Nullable String nick, Optional<String> city, List<String> tags) {}
+    static <T> void attempt(String json) {
+        try { T value = Json.decode(json); System.out.println(value); } catch (JsonException problem) { System.out.println(problem.getMessage()); }
+    }
+    record Pair<A, B>(A a, B b) {}
+    static <T> T zeroed() { return T.create(f -> comptime switch (f.type()) { case int -> 0; case String -> f.name(); case boolean -> f.index() > 0; case List<var E> -> List.<E>of(); }); }
+    record Mixed(int n, String text, boolean flag, List<String> list) {}
+    static class Plain { int x; }
+    public static void main(String[] args) {
+        JsonMarked.<User>attempt("{\"name\":\"a\",\"tags\":[]}");
+        JsonMarked.<User>attempt("{\"name\":null,\"tags\":[]}");
+        JsonMarked.<User>attempt("{\"nick\":\"n\"}");
+        JsonMarked.<Pair<int, List<long>>>attempt("{\"a\":1,\"b\":[2]}");
+        JsonMarked.<Map<String, int>>attempt("{\"a\":1,\"b\":null}");
+        System.out.println(JsonMarked.<Mixed>zeroed());
+    }
+}

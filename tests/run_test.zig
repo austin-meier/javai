@@ -1,9 +1,9 @@
 const std = @import("std");
 const javai = @import("javai");
 
-const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "Objects", "Arrays", "Exceptions", "Switches", "EnumsRecords", "Garbage", "Generics", "Closures", "NestedClasses", "Reified", "Varargs", "CollectionsDemo", "HashOrder", "Boxing", "StaticImports", "NumberText", "FormatFuzz", "Patterns", "JsonParser" };
+const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "Objects", "Arrays", "Exceptions", "Switches", "EnumsRecords", "Garbage", "Generics", "Closures", "NestedClasses", "Reified", "Varargs", "CollectionsDemo", "HashOrder", "Boxing", "StaticImports", "NumberText", "FormatFuzz", "Patterns", "JsonParser", "JsonRoundTrip" };
 
-const superset_programs = [_][]const u8{ "Superset", "PrimitiveGenerics", "SpecializedClasses", "SpecializedMethods", "JsonEncode", "ComptimeTypes", "ComptimeValues", "ComptimeParameters" };
+const superset_programs = [_][]const u8{ "Superset", "PrimitiveGenerics", "SpecializedClasses", "SpecializedMethods", "JsonEncode", "ComptimeTypes", "ComptimeValues", "ComptimeParameters", "JsonMarked" };
 
 const Run = struct {
     exit_code: u8,
@@ -529,7 +529,7 @@ test "comptime errors name the type and the call that asked for it" {
         \\Bad.javai:21:16: error: no case matches String; add one, or a default (with T = String, called from Bad.javai:58:9)
         \\Bad.javai:27:22: error: n is only known when the program runs, so it can't be used at comptime (with T = int, called from Bad.javai:59:9)
         \\Bad.javai:31:16: error: T is a type, not a value; use comptime switch (T), T.name() or T.fields()
-        \\Bad.javai:35:28: error: at comptime a type has name() and fields(), and size() isn't one of them (with T = String, called from Bad.javai:61:9)
+        \\Bad.javai:35:28: error: at comptime a type has name(), simpleName(), fields(), permits() and create(), and String has no static method size() (with T = String, called from Bad.javai:61:9)
         \\Bad.javai:40:29: error: deep keeps calling itself with a bigger type, so there would be no end to the versions of it (with T = List<List<List<List<List<List<List<List<List<Integer>>>>>>>>>, called from Bad.javai:62:9)
         \\Bad.javai:44:23: error: declare each with var; every field is its own type (with T = Job, called from Bad.javai:63:9)
         \\Bad.javai:49:32: error: T isn't known at comptime here; only a method's own type parameters are
@@ -682,6 +682,67 @@ test "code that can't run at comptime says why" {
         \\BadRun.javai:37:18: error: a comptime for needs a condition, or it never ends
         \\BadRun.javai:38:41: error: a comptime for can only update its own variable
         \\BadRun.javai:40:37: error: comptime for goes over an array, a collection or T.fields(), not <null>
+        \\
+    , result.err);
+}
+
+test "types that json can't hold are errors at the call" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\import java.util.*;
+        \\import javai.json.Json;
+        \\
+        \\public class BadJson {
+        \\    static class Worker {}
+        \\    record Job(String name, Worker worker) {}
+        \\    record Team(List<Job> jobs, Map<String, Object> extra) {}
+        \\    sealed interface Pet permits Dog {}
+        \\    static final class Dog implements Pet {}
+        \\
+        \\    public static void main(String[] args) {
+        \\        Json.encode(new Team(List.of(), Map.of()));
+        \\        Team team = Json.decode("{}");
+        \\        var unknown = Json.decode("{}");
+        \\        Pet pet = Json.decode("{}");
+        \\        Json.encode(Map.of(1, 2));
+        \\    }
+        \\}
+    ;
+    const result = try runProgram(arena.allocator(), "BadJson.java", source);
+    try std.testing.expectEqual(@as(u8, 1), result.exit_code);
+    try std.testing.expectEqualStrings(
+        \\BadJson.java:12:9: error: can't write Object as JSON (found in Map<String,Object>, in Team)
+        \\BadJson.java:13:21: error: can't read JSON into Worker (found in Job, in List<Job>, in Team)
+        \\BadJson.java:14:23: error: can't read JSON into Object
+        \\BadJson.java:15:19: error: can't read JSON into Dog; only records and enums can stand for a sealed type
+        \\BadJson.java:16:9: error: can't write Map<Integer,Integer> as JSON
+        \\
+    , result.err);
+}
+
+test "creating records at comptime explains what it needs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\public class BadCreate {
+        \\    static class Plain { int x; }
+        \\    record Pair(int a, String b) {}
+        \\    static <T> T one() { return T.create(f -> 1); }
+        \\    static <T> T two() { return T.create(null); }
+        \\    static <T> T three() { return T.create((a, b) -> 1); }
+        \\    static <T> String four() { return T.valueOf(1) + T.nope(); }
+        \\    public static void main(String[] args) { BadCreate.<Plain>one(); BadCreate.<Pair>one(); BadCreate.<Pair>two(); BadCreate.<Pair>three(); BadCreate.<String>four(); }
+        \\}
+    ;
+    const result = try runProgram(arena.allocator(), "BadCreate.javai", source);
+    try std.testing.expectEqual(@as(u8, 1), result.exit_code);
+    try std.testing.expectEqualStrings(
+        \\BadCreate.javai:4:33: error: create() makes records, and Plain isn't one (with T = Plain, called from BadCreate.javai:8:46)
+        \\BadCreate.javai:4:47: error: incompatible types: int cannot be converted to String (with T = Pair, called from BadCreate.javai:8:70)
+        \\BadCreate.javai:5:42: error: create() takes a lambda that gives each field its value, like field -> read(field.name()) (with T = Pair, called from BadCreate.javai:8:93)
+        \\BadCreate.javai:6:44: error: create() takes a lambda with one parameter and a single expression, like field -> read(field.name()) (with T = Pair, called from BadCreate.javai:8:116)
+        \\BadCreate.javai:7:54: error: at comptime a type has name(), simpleName(), fields(), permits() and create(), and String has no static method nope() (with T = String, called from BadCreate.javai:8:141)
         \\
     , result.err);
 }

@@ -24,7 +24,15 @@ pub const Known = union(enum) {
     type: Type,
     field: Field,
     fields: []const Field,
+    types: []const Type,
     constant: *const tir.Expr,
+};
+
+pub const CallSite = struct {
+    path: []const u8,
+    span: ast.Span,
+    line: []const u8,
+    caller: ?tir.MethodId,
 };
 
 pub const Field = struct {
@@ -34,6 +42,7 @@ pub const Field = struct {
     type: Type,
     id: tir.FieldId,
     accessor: ?tir.MethodId,
+    accepts_null: bool,
 };
 
 pub const Dependence = enum { visiting, shared, per_type };
@@ -68,9 +77,13 @@ pub fn dependsOnType(c: *Checker, method_id: tir.MethodId) Allocator.Error!bool 
 fn isCandidate(c: *const Checker, method_id: tir.MethodId) bool {
     const method = c.methods.items[method_id];
     const owner = c.classes.items[method.owner];
-    if (method.type_params.len == 0 or owner.library or owner.local or c.method_fixed_vars.contains(method_id)) return false;
+    if (method.type_params.len == 0 or (owner.library and !isOwnPackage(owner.package)) or owner.local or c.method_fixed_vars.contains(method_id)) return false;
     const decl = c.method_decls.items[method_id];
     return decl == .method and decl.method.body != null;
+}
+
+pub fn isOwnPackage(package: []const u8) bool {
+    return std.mem.eql(u8, package, "javai") or std.mem.startsWith(u8, package, "javai.");
 }
 
 fn scanBody(c: *Checker, method_id: tir.MethodId) Allocator.Error!bool {
@@ -150,11 +163,49 @@ fn typeDepth(t: Type) usize {
     };
 }
 
-pub fn callSite(mc: *MethodChecker, span: ast.Span) Allocator.Error![]const u8 {
-    if (mc.c.called_from) |outer| return outer;
-    const text = mc.c.classes.items[mc.lexicalClass()].source_text;
+pub fn callSite(mc: *MethodChecker, span: ast.Span) Allocator.Error!CallSite {
+    const c = mc.c;
+    if (c.current_version) |caller| {
+        var site = c.call_sites.get(caller).?;
+        site.caller = caller;
+        return site;
+    }
+    const text = c.classes.items[mc.lexicalClass()].source_text;
     const at = location.locate(text, @min(span.start, text.len));
-    return std.fmt.allocPrint(mc.c.arena, "{s}:{d}:{d}", .{ mc.path, at.line, at.column });
+    const line = try std.fmt.allocPrint(c.arena, "{s}:{d}:{d}", .{ mc.path, at.line, at.column });
+    return .{ .path = mc.path, .span = span, .line = line, .caller = null };
+}
+
+fn reportError(mc: *MethodChecker, span: ast.Span, text: []const u8) Error {
+    const c = mc.c;
+    const version = c.current_version orelse return mc.fail(span, "{s}", .{text});
+    if (!c.classes.items[mc.lexicalClass()].library) return mc.fail(span, "{s}", .{text});
+    const site = c.call_sites.get(version).?;
+    const message = try std.fmt.allocPrint(c.arena, "{s}{s}", .{ text, try containersOf(c, version) });
+    const saved = c.specialization;
+    c.specialization = null;
+    defer c.specialization = saved;
+    if (!c.alreadyNoted(site.path, site.span)) try c.note(site.path, site.span, "{s}", .{message});
+    return error.CheckError;
+}
+
+fn containersOf(c: *Checker, version: tir.MethodId) Allocator.Error![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    var previous = versionType(c, version);
+    var current = c.call_sites.get(version).?.caller;
+    while (current) |id| : (current = c.call_sites.get(id).?.caller) {
+        const container = versionType(c, id) orelse continue;
+        if (previous != null and previous.?.eql(container)) continue;
+        try text.print(c.arena, "{s}{s}", .{ if (text.items.len == 0) " (found in " else ", in ", try c.typeName(container) });
+        previous = container;
+    }
+    if (text.items.len > 0) try text.append(c.arena, ')');
+    return text.items;
+}
+
+fn versionType(c: *const Checker, version: tir.MethodId) ?Type {
+    const fixed = c.method_fixed_vars.get(version) orelse return null;
+    return if (fixed.len > 0) fixed[0].fixed else null;
 }
 
 pub fn requireSuperset(mc: *MethodChecker, span: ast.Span) Error!void {
@@ -215,23 +266,33 @@ fn callKnown(mc: *MethodChecker, span: ast.Span, known: Known, invocation: ast.E
     switch (known) {
         .type => |t| {
             if (is(name, arguments.len, "name", 0)) return .{ .value = try textConstant(mc, span, try mc.typeName(t)) };
+            if (is(name, arguments.len, "simpleName", 0)) return .{ .value = try textConstant(mc, span, try simpleName(mc, t)) };
             if (is(name, arguments.len, "fields", 0)) return .{ .known = .{ .fields = try fieldsOf(mc, span, t) } };
-            return mc.fail(span, "at comptime a type has name() and fields(), and {s}() isn't one of them", .{name});
+            if (is(name, arguments.len, "permits", 0)) return .{ .known = .{ .types = try permittedTypes(mc, t) } };
+            if (is(name, arguments.len, "create", 1)) return .{ .value = try createRecord(mc, span, t, arguments[0]) };
+            if (t == .class and (try mc.collectMethods(t.class.id, name)).len > 0) return .{ .value = try mc.callOnClass(span, t.class.id, invocation) };
+            return mc.fail(span, "at comptime a type has name(), simpleName(), fields(), permits() and create(), and {s} has no static method {s}()", .{ try mc.typeName(t), name });
         },
         .field => |field| {
             if (is(name, arguments.len, "name", 0)) return .{ .value = try textConstant(mc, span, field.name) };
             if (is(name, arguments.len, "index", 0)) return .{ .value = try mc.makeConstant(span, .{ .int = @intCast(field.index) }) };
             if (is(name, arguments.len, "type", 0)) return .{ .known = .{ .type = field.type } };
+            if (is(name, arguments.len, "acceptsNull", 0)) return .{ .value = try mc.makeConstant(span, .{ .boolean = field.accepts_null }) };
             if (is(name, arguments.len, "get", 1)) return .{ .value = try readField(mc, span, field, arguments[0]) };
-            return mc.fail(span, "at comptime a field has name(), index(), type() and get(object), and this {s}() isn't one of them", .{name});
+            return mc.fail(span, "at comptime a field has name(), index(), type(), acceptsNull() and get(object), and this {s}() isn't one of them", .{name});
         },
-        .fields => |fields| {
-            if (is(name, arguments.len, "size", 0)) return .{ .value = try mc.makeConstant(span, .{ .int = @intCast(fields.len) }) };
-            if (is(name, arguments.len, "isEmpty", 0)) return .{ .value = try mc.makeConstant(span, .{ .boolean = fields.len == 0 }) };
-            return mc.fail(span, "at comptime a list of fields has size() and isEmpty(), and {s}() isn't one of them", .{name});
+        .fields, .types => {
+            const count = if (known == .fields) known.fields.len else known.types.len;
+            if (is(name, arguments.len, "size", 0)) return .{ .value = try mc.makeConstant(span, .{ .int = @intCast(count) }) };
+            if (is(name, arguments.len, "isEmpty", 0)) return .{ .value = try mc.makeConstant(span, .{ .boolean = count == 0 }) };
+            return mc.fail(span, "at comptime a list of fields or types has size() and isEmpty(), and {s}() isn't one of them", .{name});
         },
         .constant => unreachable,
     }
+}
+
+fn simpleName(mc: *MethodChecker, t: Type) Error![]const u8 {
+    return if (t == .class) mc.c.classes.items[mc.c.originOf(t.class.id)].name else mc.typeName(t);
 }
 
 fn textConstant(mc: *MethodChecker, span: ast.Span, text: []const u8) Error!*const tir.Expr {
@@ -270,8 +331,67 @@ fn appendFields(mc: *MethodChecker, t: Type, id: types.ClassId, fields: *std.Arr
             .type = generics.upperBound(try c.substitute(field.type, s)),
             .id = field_id,
             .accessor = writtenAccessor(c, id, field.name),
+            .accepts_null = !field.type.isPrimitive() and field.nullness != .non_null,
         });
     }
+}
+
+fn permittedTypes(mc: *MethodChecker, t: Type) Error![]const Type {
+    const c = mc.c;
+    var found: std.ArrayList(Type) = .empty;
+    if (t == .class) try appendPermitted(c, t, &found);
+    return found.items;
+}
+
+fn appendPermitted(c: *Checker, t: Type, found: *std.ArrayList(Type)) Allocator.Error!void {
+    if (!c.isSealed(t.class.id)) return;
+    for (try c.permittedSubclasses(t.class.id)) |id| {
+        const candidate = try c.inferFromSupertype(id, t);
+        if (!try c.possibleSubtype(candidate, t.class)) continue;
+        if (!c.classes.items[id].abstract) {
+            for (found.items) |existing| {
+                if (existing.eql(candidate)) break;
+            } else try found.append(c.arena, candidate);
+        }
+        if (c.isSealed(id)) try appendPermitted(c, candidate, found);
+    }
+}
+
+fn createRecord(mc: *MethodChecker, span: ast.Span, t: Type, argument: *const ast.Expr) Error!*const tir.Expr {
+    const c = mc.c;
+    if (t != .class or c.classes.items[t.class.id].special != .record) {
+        return mc.fail(span, "create() makes records, and {s} isn't one", .{try mc.typeName(t)});
+    }
+    const lambda = if (argument.kind == .lambda) argument.kind.lambda else return mc.fail(argument.span, "create() takes a lambda that gives each field its value, like field -> read(field.name())", .{});
+    if (lambda.params != .inferred or lambda.params.inferred.len != 1 or lambda.body != .expr) {
+        return mc.fail(argument.span, "create() takes a lambda with one parameter and a single expression, like field -> read(field.name())", .{});
+    }
+    const fields = try fieldsOf(mc, span, t);
+    const values = try c.arena.alloc(*const tir.Expr, fields.len);
+    for (fields, values) |field, *value| {
+        const scope_mark = mc.scope.items.len;
+        defer mc.scope.shrinkRetainingCapacity(scope_mark);
+        try mc.scope.append(c.arena, .{ .name = lambda.params.inferred[0].text, .local = 0, .known = .{ .field = field } });
+        value.* = try mc.coerce(try mc.checkExpecting(lambda.body.expr, field.type), field.type);
+    }
+    const hidden = try mc.closureArguments(span, t.class.id, null);
+    return mc.makeExpr(span, t, .{ .new_object = .{
+        .class = t.class.id,
+        .constructor = canonicalConstructor(c, t.class.id, fields),
+        .arguments = try std.mem.concat(c.arena, *const tir.Expr, &.{ hidden, values }),
+        .runtime = if (c.classes.items[t.class.id].type_params.len > 0) try mc.runtimeType(span, t) else null,
+    } });
+}
+
+fn canonicalConstructor(c: *const Checker, id: types.ClassId, fields: []const Field) tir.MethodId {
+    for (c.classes.items[id].methods.items) |method_id| {
+        const method = c.methods.items[method_id];
+        if (method.kind != .constructor or method.params.len != fields.len) continue;
+        for (method.params, fields) |param, field| {
+            if (!param.eql(c.fields.items[field.id].type)) break;
+        } else return method_id;
+    }
+    unreachable;
 }
 
 fn writtenAccessor(c: *const Checker, id: types.ClassId, name: []const u8) ?tir.MethodId {
@@ -366,6 +486,7 @@ fn checkIf(mc: *MethodChecker, branch: ast.If) Error!tir.Stmt {
 fn checkForEach(mc: *MethodChecker, span: ast.Span, loop: ast.ForEach) Error!tir.Stmt {
     const arena = mc.c.arena;
     const any_type = try checker_module.isVar(mc.c, mc.class, loop.type);
+    if (try typesIn(mc, loop.iterable)) |list| return eachType(mc, loop, any_type, list);
     const rounds = if (try fieldsIn(mc, loop.iterable)) |fields| blk: {
         if (!any_type) return mc.fail(loop.type.span, "declare {s} with var; every field is its own type", .{loop.name.text});
         const list = try arena.alloc(Known, fields.len);
@@ -395,6 +516,32 @@ fn checkForEach(mc: *MethodChecker, span: ast.Span, loop: ast.ForEach) Error!tir
 fn fieldsIn(mc: *MethodChecker, value: *const ast.Expr) Error!?[]const Field {
     const operand = try evaluate(mc, value) orelse return null;
     return if (operand == .known and operand.known == .fields) operand.known.fields else null;
+}
+
+fn typesIn(mc: *MethodChecker, value: *const ast.Expr) Error!?[]const Type {
+    const operand = try evaluate(mc, value) orelse return null;
+    return if (operand == .known and operand.known == .types) operand.known.types else null;
+}
+
+fn eachType(mc: *MethodChecker, loop: ast.ForEach, any_type: bool, list: []const Type) Error!tir.Stmt {
+    if (!any_type) return mc.fail(loop.type.span, "declare {s} with var; it stands for a different type every time", .{loop.name.text});
+    const saved = mc.type_names;
+    defer mc.type_names = saved;
+    var unrolled = try Unrolled.start(mc);
+    defer unrolled.finish();
+    for (list) |t| {
+        mc.type_names = saved;
+        try nameType(mc, loop.name.text, t);
+        if (!try unrolled.round(loop.body)) break;
+    }
+    return unrolled.statement();
+}
+
+pub fn nameType(mc: *MethodChecker, name: []const u8, t: Type) Allocator.Error!void {
+    const arena = mc.c.arena;
+    const variable = try arena.create(TypeVar);
+    variable.* = .{ .name = name, .fixed = t };
+    mc.type_names = try std.mem.concat(arena, *const TypeVar, &.{ &.{variable}, mc.type_names });
 }
 
 fn valuesIn(mc: *MethodChecker, syntax: *const ast.Expr) Error![]const *const tir.Expr {
@@ -648,7 +795,7 @@ pub fn callHelper(mc: *MethodChecker, span: ast.Span, name: []const u8, argument
     const known = try requireConstant(mc, argument);
     if (known.kind != .constant or known.kind.constant != .string) return null;
     const text = std.unicode.utf16LeToUtf8Alloc(mc.c.arena, known.kind.constant.string) catch return null;
-    if (std.mem.eql(u8, name, "error")) return mc.fail(span, "{s}", .{text});
+    if (std.mem.eql(u8, name, "error")) return reportError(mc, span, text);
     if (!std.mem.eql(u8, name, "embed")) return null;
     var parts = std.mem.splitAny(u8, text, "/\\");
     while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) {

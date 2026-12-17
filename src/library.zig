@@ -90,6 +90,10 @@ pub const classes = index(&.{
     "java.util.function.ToIntFunction",
     "java.util.function.UnaryOperator",
     "javai.Comptime",
+    "javai.json.Json",
+    "javai.json.JsonException",
+    "javai.json.JsonParser",
+    "javai.json.JsonValue",
 });
 
 pub const runtime_classes = [_][]const u8{

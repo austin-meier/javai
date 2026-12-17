@@ -322,8 +322,11 @@ reflection version running on the JDK.
 | `case List<var E>`, `case Map<String, var V>`, `case var E[]` | Matches and names the part you need, as a type you can use inside that case |
 | `comptime for (var f : T.fields())` | Repeats the body once per field. `break` and `continue` work |
 | `comptime if (f.name().equals("id"))` | Keeps one branch. The other one is never checked |
-| `T.name()`, `T.fields()` | The type's name, and its fields |
-| `f.name()`, `f.index()`, `f.type()`, `f.get(object)` | One field. `get` has the field's real type, so an `int` stays an `int` |
+| `T.name()`, `T.simpleName()`, `T.fields()` | The type's name with and without type arguments, and its fields |
+| `comptime for (var S : T.permits())` | Every concrete type a sealed type can be. `S` works as a type inside the loop |
+| `T.create(field -> read(field.name()))` | Makes a record, working out the value of each field with its real type |
+| `T.valueOf(text)`, `T.values()` | Any static method of `T` |
+| `f.name()`, `f.index()`, `f.type()`, `f.acceptsNull()`, `f.get(object)` | One field. `get` has the field's real type, so an `int` stays an `int` |
 | `comptime var fields = T.fields();` | A name for something known at comptime |
 | `static final comptime int[] CRC = crcTable();` | Runs `crcTable()` while checking and keeps the result |
 | `comptime fib(20)` | The same thing in the middle of an expression |
@@ -341,8 +344,8 @@ How it behaves, so nothing here is a surprise:
   record, and `ArrayList<int>` fits `case List<var E>` with `E = int`. There's no cast and no extra
   variable, because in that version `value` already has the real type.
 - **No match is an error**, so leaving out `default` is a fine way to say "only these types".
-- **Arguments keep their real type.** `encode(5)` runs with `T = int`, not `Integer`. Regular
-  generic methods still box, like javac.
+- **Arguments and targets keep their real type.** `encode(5)` runs with `T = int`, not `Integer`, and
+  so does `int n = decode(text)`. Regular generic methods still box, like javac.
 - **`fields()` is for records and classes.** Interfaces, enums and `Object` are errors, so you don't
   ship `{}` by accident. Records read through an accessor if you wrote one. Private fields of
   someone else's class stay private.
@@ -373,6 +376,39 @@ That's the whole trick, and it has some nice consequences:
   version, which is how a comptime recursion stops.
 
 Each value that needs running costs about a millisecond of checking.
+
+### JSON
+
+`javai.json.Json` is the first library built on all this, and it's under 600 lines of plain-looking
+Java. It works from `.java` files too, since calling it is ordinary Java.
+
+```java
+record Order(long id, Status status, List<Line> lines) {}
+
+String text = Json.encode(order);
+Order order = Json.decode(text);
+```
+
+- **The type comes from where the value goes**, so there's no `Order.class` to pass. Use
+  `Json.<Order>decode(text)` when there's no variable to look at.
+- **Types it can't handle are errors before the program runs**, at your call, with the way there:
+  `can't write Thread as JSON (found in Job, in List<Job>)`.
+- **Bad JSON says where**: `lines[1].quantity should be a whole number, not "two"`.
+- **Sealed types get a `"type"` field** with the record's name. Enums that stand for a sealed type are
+  just their name.
+- **A missing field reads as null**, unless the record is `@NullMarked`. Then it has to be there,
+  apart from `@Nullable` and `Optional` ones. Unknown fields are ignored.
+- **Numbers keep their digits** until they know what they're becoming, so a 64-bit id survives.
+- `Json.parse` gives you a `JsonValue`, a sealed type of records you can take apart with patterns.
+
+**TODO, later:**
+
+- Regular classes. Only records work today, since `T.create` needs a constructor that takes every
+  field.
+- Renaming a key, probably `@Json.Name("order_id")`. That needs a way to read a field's annotations
+  at comptime.
+- Map keys that aren't strings: numbers and enums first.
+- Pretty printing.
 
 ### Rules
 
@@ -805,7 +841,7 @@ programs (a JSON parser first) directly in javai.
 
 ## Where we are
 
-Milestone 4, comptime, has one step left: `Json.decode`. Update this section whenever a step lands, so
+Milestones 1 to 4 are done. Next up is milestone 5, build and test. Update this section whenever a step lands, so
 whoever picks the work up next (or me, on another machine) knows where to start.
 
 | Step | What | Status |
@@ -818,15 +854,12 @@ whoever picks the work up next (or me, on another machine) knows where to start.
 | 6 | JSON parser written in javai, the milestone deliverable, plus the record patterns and sealed exhaustiveness it needed | Done |
 | 7 | `comptime switch`, `if` and `for`, `T.fields()`, a version of the method per type, see [Comptime](#what-works-today) | Done |
 | 8 | Running code while checking: comptime constants, parameters and loops, `Comptime.embed` | Done |
-| 9 | **Building a record from its fields, listing a sealed type's records, then `Json.decode`**, which closes milestone 4 | **Next** |
+| 9 | `T.create`, `T.permits`, and `javai.json.Json` with `encode` and `decode`, which closes milestone 4 | Done |
+| 10 | **Milestone 5: build and test.** Programs with more than one source file come first, since today `javai run` takes exactly one | **Next** |
 
 **The JSON parser** is `tests/programs/JsonParser.java`. A sealed `JsonValue` made of records, with
-rendering, lookups and transforms each written as one pattern switch. Keep it handy: milestone 4's
-comptime `Json.encode` / `Json.decode` gets compared against it.
-
-**`Json.decode`** needs two new things at comptime: a way to make a `T` out of values for its fields,
-and a way to list the types a sealed interface permits. The second one also lets `Json.encode` take
-sealed types. `src/check/comptime.zig` has the language side and `src/check/evaluate.zig` runs code.
+rendering, lookups and transforms each written as one pattern switch. The library
+`javai.json.Json` agreed with it on 400 generated documents, half of them broken on purpose.
 
 **How we verify a step**, the same every time:
 
@@ -880,8 +913,8 @@ Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 | Every comptime evaluation lowers the whole program again | About a millisecond each, so hundreds of them would be slow | Lower only what's reachable |
 | Comptime parameters on constructors and in local classes | Checker error | Not scheduled |
 | Comptime on a class's own type parameter (`class Codec<T>` calling `T.fields()`) | Checker error, since only generic methods get a version per type | When real code asks |
-| Comptime on sealed interfaces | `T.fields()` is an error and there's no way to list the permitted types, so `Json.encode` can't take a sealed type yet | With `Json.decode`, which needs it too |
-| Annotations on fields at comptime | No way to read them, so no renaming a JSON key | When real code asks |
+| JSON for regular classes, renamed keys, map keys that aren't strings, pretty printing | Checker error, or just missing | See the TODO in [JSON](#json) |
+| `T.create` takes a single-expression lambda | A block is a checker error, so put the block in a method | Not scheduled |
 | A comptime method nobody calls | Only its syntax is checked, like Zig | Deliberate |
 | Primitive type arguments on a local class | Checker error | Not scheduled |
 | Nullness inside type arguments and arrays (`List<@Nullable String>`, `String @Nullable []`) | Ignored, so elements are unspecified | Not scheduled |
