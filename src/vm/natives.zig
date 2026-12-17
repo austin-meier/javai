@@ -36,8 +36,10 @@ pub const Native = enum {
     @"java.lang.Class.isInterface()",
     @"java.lang.System.arraycopy(java.lang.Object,int,java.lang.Object,int,int)",
     @"java.lang.JavaiRuntime.clear(java.lang.Object,int,int)",
+    @"java.lang.JavaiRuntime.shallowCopy(java.lang.Object)",
     @"java.lang.System.nanoTime()",
     @"java.lang.System.currentTimeMillis()",
+    @"java.lang.System.identityHashCode(java.lang.Object)",
     @"java.lang.Math.max(double,double)",
     @"java.lang.Math.min(double,double)",
     @"java.lang.Math.sqrt(double)",
@@ -69,6 +71,7 @@ pub fn invoke(vm: *Vm, native: Native, args: []const u64) Error!u64 {
             return try vm.classObject(vm.classes.items[class].base orelse class);
         },
         .@"java.lang.Object.hashCode()" => vm.identityHash(@truncate(args[0])),
+        .@"java.lang.System.identityHashCode(java.lang.Object)" => if (args[0] == heap_module.null_ref) 0 else vm.identityHash(@truncate(args[0])),
         .@"java.lang.String.length()" => vm.heap.stringLength(@truncate(args[0])),
         .@"java.lang.String.charAt(int)" => {
             const units = vm.heap.stringUnits(@truncate(args[0]));
@@ -185,6 +188,13 @@ pub fn invoke(vm: *Vm, native: Native, args: []const u64) Error!u64 {
         .@"javai.build.Build.step(java.lang.String,java.lang.String[])" => {
             try vm.forbidAtComptime("run build steps");
             return runStep(vm, try vm.nonNull(args[0]), try vm.nonNull(args[1]));
+        },
+        .@"java.lang.JavaiRuntime.shallowCopy(java.lang.Object)" => {
+            const original = try vm.nonNull(args[0]);
+            const words = vm.objectWords(original);
+            const copy = try vm.heap.allocate(vm.heap.classOf(original), (words - 1) * 8);
+            @memcpy(vm.heap.words[copy + 1 ..][0 .. words - 1], vm.heap.words[original + 1 ..][0 .. words - 1]);
+            return copy;
         },
         .@"java.lang.JavaiRuntime.clear(java.lang.Object,int,int)" => {
             const array: Ref = @truncate(args[0]);

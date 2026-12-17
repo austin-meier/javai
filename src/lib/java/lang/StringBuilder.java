@@ -1,6 +1,6 @@
 package java.lang;
 
-public final class StringBuilder implements CharSequence, Comparable<StringBuilder> {
+public final class StringBuilder implements CharSequence, Appendable, Comparable<StringBuilder> {
     private char[] value;
     private int count;
 

@@ -46,6 +46,15 @@ public abstract class AbstractList<E> extends AbstractCollection<E> implements L
         return new Itr();
     }
 
+    public ListIterator<E> listIterator() {
+        return new ListItr(0);
+    }
+
+    public ListIterator<E> listIterator(int index) {
+        if (index < 0 || index > size()) throw new IndexOutOfBoundsException("Index: " + index);
+        return new ListItr(index);
+    }
+
     public List<E> subList(int fromIndex, int toIndex) {
         if (fromIndex < 0) throw new IndexOutOfBoundsException("fromIndex = " + fromIndex);
         if (toIndex > size()) throw new IndexOutOfBoundsException("toIndex = " + toIndex);
@@ -100,6 +109,47 @@ public abstract class AbstractList<E> extends AbstractCollection<E> implements L
 
         final void checkForComodification() {
             if (modCount != expectedModCount) throw new ConcurrentModificationException();
+        }
+    }
+
+    private class ListItr extends Itr implements ListIterator<E> {
+        ListItr(int index) {
+            cursor = index;
+        }
+
+        public boolean hasPrevious() {
+            return cursor != 0;
+        }
+
+        public E previous() {
+            checkForComodification();
+            if (cursor <= 0) throw new NoSuchElementException();
+            cursor--;
+            lastReturned = cursor;
+            return get(cursor);
+        }
+
+        public int nextIndex() {
+            return cursor;
+        }
+
+        public int previousIndex() {
+            return cursor - 1;
+        }
+
+        public void set(E element) {
+            if (lastReturned < 0) throw new IllegalStateException();
+            checkForComodification();
+            AbstractList.this.set(lastReturned, element);
+            expectedModCount = modCount;
+        }
+
+        public void add(E element) {
+            checkForComodification();
+            AbstractList.this.add(cursor, element);
+            cursor++;
+            lastReturned = -1;
+            expectedModCount = modCount;
         }
     }
 

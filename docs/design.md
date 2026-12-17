@@ -587,8 +587,50 @@ differential test for the native one.
 | Question | Decision |
 | --- | --- |
 | API surface | `java.*` is strictly the JDK's API, so ported code just works. Superpowers live in `javai.*`. |
-| Write or port | Hand-write a small, clean core in milestone 3 alongside generics (`String`, `StringBuilder`, `ArrayList`, `HashMap`, boxing classes, `Objects`). Port the long tail later, AI-assisted, with JDK golden tests as the oracle. |
+| Write or port | Hand-write a small, clean core (`String`, `StringBuilder`, `ArrayList`, `HashMap`, boxing classes, `Objects`), since it needs JDK iteration order and `List<int>` specialization. Port the long tail from TeaVM, with JDK golden tests as the oracle. See [Porting from TeaVM](#porting-from-teavm). |
 | Boxing | `Integer` and friends are plain Java classes, `Integer.valueOf` cache and all. Reified primitive generics are what remove boxing, not tricks inside `Integer`. |
+
+### Porting from TeaVM
+
+[TeaVM's class library](https://github.com/konsoletyper/teavm/tree/master/classlib) is Apache-2.0,
+written for "Java without a JVM", and still maintained, so it's where the long tail comes from.
+`tools/teavm.mjs` does the importing:
+
+```sh
+node tools/teavm.mjs java.util.TreeMap java.util.TreeSet
+```
+
+1. It fetches the TeaVM commit pinned in `tools/teavm.json` into `~/.cache/javai/teavm`.
+2. It translates each class you name: `TTreeMap` becomes `java.util.TreeMap`, `@Rename` methods get
+   their real names, and every comment goes except the license header.
+3. It applies the edits recorded for that class in `tools/teavm.json`.
+4. It writes the files into `src/lib`, adds them to `src/library.zig`, and copies TeaVM's `LICENSE`
+   and `NOTICE` into `licenses/teavm`.
+5. It lists the TeaVM classes those files mention that javai doesn't have yet. You decide which of
+   those come next.
+
+Running it with no arguments imports everything in `tools/teavm.json` again, which is how to move to
+a newer TeaVM commit. Then run `zig build test`. One of the tests checks every library method, even
+the ones no program calls, so a ported class that doesn't check fails right away.
+
+**The rules:**
+
+- **Only what's asked for.** Following every reference pulls in 223 classes for a few collections
+  (`LinkedList` alone drags in all of streams), so the script never follows references on its own.
+- **Hand-written classes win.** The script refuses to overwrite a class that isn't in
+  `tools/teavm.json`. To swap one of ours for TeaVM's, delete ours first.
+- **Fix javai, not the port.** When ported code doesn't check, the problem is usually ours: so far
+  that's been enum bodies, try-with-resources, diamond on anonymous classes, inherited member types,
+  inferring generic calls from their target, and unchecked casts in library code. Those got fixed in
+  the checker.
+- **Edits are for TeaVM's own quirks.** Platform hooks, TeaVM-only API like `Comparator.NaturalOrder`,
+  and the odd spot where javai's checker is still weaker than javac. Each edit is a `[from, to]` pair,
+  and the script refuses an edit whose `from` no longer appears, so a TeaVM upgrade can't drop one
+  silently.
+- **Platform code is refused.** A class that uses `PlatformDetector`, `@JSBody` or the like isn't
+  imported at all. Write ours, or record edits that cut the platform parts out.
+- **License headers stay.** Apache-2.0 requires them, so ported files are the one place with
+  comments.
 
 **Startup cost, and how it gets paid.** Compiling the library every run costs startup time and
 grows with the library. In order:
@@ -930,7 +972,9 @@ programs (a JSON parser first) directly in javai.
 
 ## Where we are
 
-Milestones 1 to 5 are done. Next up is milestone 6, green threads and I/O. Update this section whenever a step lands, so
+Milestones 1 to 5 are done. Right now we're filling in the class library from TeaVM so real
+libraries like Guava run (4 of 8 sample Guava calls work, up from 1). After that comes milestone 6,
+green threads and I/O. Update this section whenever a step lands, so
 whoever picks the work up next (or me, on another machine) knows where to start.
 
 | Step | What | Status |
@@ -949,7 +993,8 @@ whoever picks the work up next (or me, on another machine) knows where to start.
 | 12 | `javai test`: the JUnit subset, table tests, structural diffs, plus line numbers in stack traces | Done |
 | 13 | Git dependencies: `Git.at`, `javai.lock`, `javai deps` | Done |
 | 14 | Maven dependencies: `Maven.of`, POMs, version rules, source jars. Closes milestone 5 | Done |
-| 15 | **Milestone 6: green threads and I/O** | **Next** |
+| 15 | Library detour: porting from TeaVM, plus the language features ported code needed | In progress |
+| 16 | **Milestone 6: green threads and I/O** | **Next** |
 
 **The JSON parser** is `tests/programs/JsonParser.java`. A sealed `JsonValue` made of records, with
 rendering, lookups and transforms each written as one pattern switch. The library
@@ -973,10 +1018,9 @@ Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 
 | Gap | What happens today | Planned fix |
 | --- | --- | --- |
-| Library classes that don't exist yet: `TreeMap`, `TreeSet`, `ArrayDeque`, `LinkedList`, `PriorityQueue`, `Random`, streams, `java.util.regex` | `cannot find class` | As real code asks for them, ported with JDK golden tests |
+| Library classes that don't exist yet: `LinkedList`, `Random`, streams, `java.util.regex` | `cannot find class` | Ported from TeaVM as real code asks for them |
 | `String.split` takes literal patterns and `\\s+` only | Any other regex throws `UnsupportedOperationException` | With `java.util.regex` |
 | `String.format` covers `%s %d %f %e %x %o %c %b %h %n %%` with width, precision and the `-0+ ,(` flags | `%g`, `%a`, dates and `Locale` throw `UnknownFormatConversionException` | When real code asks |
-| Sorting by natural order without a `Comparator` (`list.sort(null)`) | Throws `UnsupportedOperationException`, since there's no way to call `compareTo` on an `Object` without raw types | Needs an intrinsic |
 | A few library signatures are tighter than the JDK's: `Arrays.sort(T[])` and `Collections.max` need `T extends Comparable<? super T>`, `Collections.reverse` and `swap` take `List<T>` | Rare calls the JDK accepts get rejected | When the checker handles intersection bounds and wildcard capture |
 | `HashMap` bins never become trees | Order inside a bin with 8 or more colliding keys can differ from the JDK, whose own order there depends on identity hashes | Not scheduled |
 | `Set.of` and `Map.of` iterate in insertion order | The JDK randomizes this order per run, so no program can depend on it | Deliberate |
@@ -987,8 +1031,6 @@ Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 | Inference picks one common type, never an intersection | Two records that share two interfaces infer the first shared one, where javac keeps both | When real code trips on it |
 | Wildcard capture is approximated | A few javac-legal calls through wildcards get rejected | See the wildcard open question |
 | Generic constructors (`<T> Foo(T value)`) | Checker error | Not scheduled |
-| try-with-resources | Checker error | Not scheduled, but cheap once `AutoCloseable` exists |
-| Enum constants with bodies | Checker error | Not scheduled |
 | A `case` hidden behind an earlier one | Accepted and never runs, where javac says it's dominated | Before `javai check` ships |
 | Primitive patterns (`case int i`, a Java preview) | Checker error outside of specialized code | When Java finalizes them |
 | An exception thrown inside an inlined `finally` can be caught by the same `try` | Wrong control flow in a rare case | Not scheduled |
@@ -997,16 +1039,18 @@ Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 | Maven version ranges | `[1.0,2.0)` uses 1.0, since we don't ask the server what exists | When a library needs it |
 | Private Maven repositories with a login, classifiers, snapshots | Not supported | When somebody needs one |
 | A dependency's `comptimeInputs`, git submodules and LFS | Not read, so a library can only embed files next to its source | When a library needs it |
-| JDK classes that real libraries ask for first: `StringBuffer`, `java.util.logging`, `Appendable`, `Reader`, `Writer`, `Locale`, `Charset`, `ListIterator`, `java.lang.reflect.Array`, streams, array `clone()` | The library methods that use them are checker errors | Good candidates for the next round of library work |
+| JDK classes that real libraries ask for first: `java.util.logging`, `Spliterator`, `StringBuffer`, `Reader`, `Writer`, `Locale`, `Charset`, `java.lang.reflect.Array`, streams, array `clone()` | The library methods that use them are checker errors | The next round of porting. `Logger` needs our own `log`, since TeaVM's writes to a browser console |
+| `LinkedHashMap` and `LinkedHashSet` aren't `SequencedMap` and `SequencedSet` | No `reversed()`, `firstEntry()` and friends on them | With the next round of porting |
 | JUnit features that aren't there: `@Tag`, `@Timeout`, `@TestInstance`, `@NullSource`, `@CsvFileSource`, `Assumptions`, `assertTimeout`, the value-returning `assertDoesNotThrow` | `@Tag` and `@Timeout` are ignored, the rest are checker errors | When real tests ask |
 | Test output isn't captured | What a test prints shows up above its class's result | Not scheduled |
 | GC scans registers and statics conservatively | A dead object can survive if a stale value looks like a pointer to it | Not scheduled, harmless so far |
 | `super::method` references and qualified `Outer.super.method()` calls | Checker error | Not scheduled |
 | Member classes declared inside a local class | Checker error | Not scheduled |
-| Diamond on an anonymous class (`new Foo<>() { ... }`), and type arguments in a qualified `outer.new Inner<X>()` | Checker error | Not scheduled |
+| Type arguments in a qualified `outer.new Inner<X>()` | Checker error | Not scheduled |
 | A lambda whose parameter types only come from later arguments | Error asking for explicit parameter types, where javac sometimes manages | Deliberate, per local inference |
 | Lambdas in an instance context always hold the enclosing `this` | Keeps the outer object alive even when the lambda never uses it | When it shows up in a heap profile |
-| Casts and `instanceof` against bounded wildcards (`List<? extends Number>`) | Checker error, since there's no runtime check for them yet | Not scheduled |
+| Casts and `instanceof` against bounded wildcards (`List<? extends Number>`) | Checker error in user code. Library code gets javac's unchecked cast, which only checks the class | Not scheduled |
+| Generic calls inferred from their target only when they take no arguments | `new TreeSet<>(Comparator.reverseOrder())` works, but a generic call whose arguments don't pin its type and that sits inside another call can still fail | When real code trips on it |
 | Primitive class literals (`int.class`, and `T.class` when `T = int`), multi-dimensional `new T[a][b]`, array initializers of `T` | Checker error | Not scheduled |
 | Methods that take `Object` box a primitive argument | `map.get(5)` on a `Map<int, V>` allocates an `Integer` for the call. Storage and `T`-typed parameters never box | Not scheduled |
 | Diamond without a target type in specialized code | `var copy = new Box<>(value)` infers `Box<Integer>` when `T = int`, so write `new Box<T>(value)` | When real code trips on it |

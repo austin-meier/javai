@@ -3,6 +3,9 @@ package java.util;
 import org.jspecify.annotations.Nullable;
 
 public abstract class AbstractMap<K, V> implements Map<K, V> {
+    transient Set<K> cachedKeySet;
+    transient Collection<V> cachedValues;
+
     protected AbstractMap() {}
 
     public abstract Set<Map.Entry<K, V>> entrySet();

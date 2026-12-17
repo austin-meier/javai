@@ -1,0 +1,5 @@
+open a, open b, body ab, close b, close a, finally
+open a, open b, body ab, close b, close a, caught body suppressed [], finally
+open a, open b, body ab, close b, close a, caught body suppressed [java.lang.IllegalStateException: close b, java.lang.IllegalStateException: close a], finally
+open a, open b, body ab, close b, close a, caught close b suppressed [], finally
+1 [open shared, close shared]

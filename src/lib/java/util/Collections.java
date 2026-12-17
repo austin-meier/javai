@@ -102,4 +102,13 @@ public final class Collections {
         }
         return modified;
     }
+
+    public static <T> Comparator<T> reverseOrder() {
+        return (first, second) -> NaturalOrder.<T>instance().compare(second, first);
+    }
+
+    public static <T> Comparator<T> reverseOrder(Comparator<T> comparator) {
+        if (comparator == null) return reverseOrder();
+        return comparator.reversed();
+    }
 }

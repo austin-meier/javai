@@ -17,6 +17,10 @@ public abstract class Enum<E extends Enum<E>> implements Comparable<E> {
         return ordinal;
     }
 
+    public final Class<E> getDeclaringClass() {
+        return E.class;
+    }
+
     public String toString() {
         return name;
     }

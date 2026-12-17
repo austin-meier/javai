@@ -11,6 +11,11 @@ public class Object {
         return this == other;
     }
 
+    protected Object clone() throws CloneNotSupportedException {
+        if (!(this instanceof Cloneable)) throw new CloneNotSupportedException(getClass().getName());
+        return JavaiRuntime.shallowCopy(this);
+    }
+
     public String toString() {
         return getClass().getName() + "@" + Integer.toHexString(hashCode());
     }

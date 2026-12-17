@@ -2,7 +2,7 @@ package java.util;
 
 import java.util.function.UnaryOperator;
 
-public interface List<E> extends Collection<E> {
+public interface List<E> extends SequencedCollection<E> {
     E get(int index);
 
     E set(int index, E element);
@@ -16,6 +16,10 @@ public interface List<E> extends Collection<E> {
     int lastIndexOf(Object o);
 
     List<E> subList(int fromIndex, int toIndex);
+
+    ListIterator<E> listIterator();
+
+    ListIterator<E> listIterator(int index);
 
     default void replaceAll(UnaryOperator<E> operator) {
         for (int i = 0; i < size(); i++) set(i, operator.apply(get(i)));
@@ -43,5 +47,27 @@ public interface List<E> extends Collection<E> {
 
     static <E> List<E> copyOf(Collection<? extends E> coll) {
         return ImmutableCollections.listCopy(coll);
+    }
+
+    default void addFirst(E element) {
+        add(0, element);
+    }
+
+    default void addLast(E element) {
+        add(element);
+    }
+
+    default E removeFirst() {
+        if (isEmpty()) throw new NoSuchElementException();
+        return remove(0);
+    }
+
+    default E removeLast() {
+        if (isEmpty()) throw new NoSuchElementException();
+        return remove(size() - 1);
+    }
+
+    default List<E> reversed() {
+        return this instanceof RandomAccess ? new ReversedList.RandomAccess<>(this) : new ReversedList<>(this);
     }
 }

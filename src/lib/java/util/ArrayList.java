@@ -3,7 +3,7 @@ package java.util;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
-public class ArrayList<E> extends AbstractList<E> {
+public class ArrayList<E> extends AbstractList<E> implements RandomAccess {
     private E[] elementData;
     private int size;
 

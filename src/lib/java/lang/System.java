@@ -11,4 +11,6 @@ public final class System {
     public static native long nanoTime();
 
     public static native long currentTimeMillis();
+
+    public static native int identityHashCode(Object x);
 }

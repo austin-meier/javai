@@ -590,7 +590,7 @@ pub const Vm = struct {
         try pending.append(vm.gpa, ref);
     }
 
-    fn objectWords(vm: *const Vm, ref: Ref) u32 {
+    pub fn objectWords(vm: *const Vm, ref: Ref) u32 {
         const class_id = vm.heap.classOf(ref);
         if (class_id == heap_module.free_class) return vm.heap.header(ref).hash;
         const class = vm.classes.items[class_id];

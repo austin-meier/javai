@@ -377,6 +377,14 @@ public final class String implements CharSequence, Comparable<String> {
         return new String(data);
     }
 
+    public static String copyValueOf(char[] data) {
+        return new String(data);
+    }
+
+    public static String copyValueOf(char[] data, int offset, int count) {
+        return new String(data, offset, count);
+    }
+
     public static String valueOf(boolean value) {
         return value ? "true" : "false";
     }

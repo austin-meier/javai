@@ -1,0 +1,13 @@
+4: the quick brown fox
+none
+[a, b] 6
+[18, 16, 14, 12, 10, 8, 6, 4, 2, 0, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19] 18 19 19
+xy[y, z]
+{al=20, bo=20, kim=30, mia=30, zoe=30} al 30
+{al=20, bo=20} {mia=30, zoe=30} kim bo
+{zoe=30, mia=30, kim=30, bo=20, al=20} al {bo=20, kim=30, mia=30, zoe=30}
+[9, 7, 5, 3, 1] 9 3 [9, 7, 5] true
+a go eat sleep write
+[a, B, c]
+[B, a, c] [1, 2, 3]
+xybc

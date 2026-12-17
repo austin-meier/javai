@@ -1,0 +1,104 @@
+{
+  "repository": "https://github.com/konsoletyper/teavm",
+  "commit": "630bd7c60a09084fe62d6dc27bc9ba491632e481",
+  "classes": [
+    "java.lang.Appendable",
+    "java.lang.AssertionError",
+    "java.lang.CloneNotSupportedException",
+    "java.util.AbstractQueue",
+    "java.util.ArrayDeque",
+    "java.util.Comparator",
+    "java.util.Deque",
+    "java.util.Enumeration",
+    "java.util.ListIterator",
+    "java.util.NavigableMap",
+    "java.util.NavigableSet",
+    "java.util.PriorityQueue",
+    "java.util.Queue",
+    "java.util.RandomAccess",
+    "java.util.ReversedDeque",
+    "java.util.ReversedList",
+    "java.util.ReversedSortedSet",
+    "java.util.SequencedCollection",
+    "java.util.SequencedMap",
+    "java.util.SequencedSet",
+    "java.util.SortedMap",
+    "java.util.SortedSet",
+    "java.util.StringJoiner",
+    "java.util.StringTokenizer",
+    "java.util.TreeMap",
+    "java.util.TreeSet",
+    "java.util.function.BiPredicate",
+    "java.util.function.BooleanSupplier",
+    "java.util.function.DoubleBinaryOperator",
+    "java.util.function.DoubleConsumer",
+    "java.util.function.DoubleFunction",
+    "java.util.function.DoublePredicate",
+    "java.util.function.DoubleSupplier",
+    "java.util.function.DoubleToIntFunction",
+    "java.util.function.DoubleToLongFunction",
+    "java.util.function.DoubleUnaryOperator",
+    "java.util.function.IntConsumer",
+    "java.util.function.IntSupplier",
+    "java.util.function.IntToDoubleFunction",
+    "java.util.function.IntToLongFunction",
+    "java.util.function.LongBinaryOperator",
+    "java.util.function.LongConsumer",
+    "java.util.function.LongFunction",
+    "java.util.function.LongPredicate",
+    "java.util.function.LongSupplier",
+    "java.util.function.LongToDoubleFunction",
+    "java.util.function.LongToIntFunction",
+    "java.util.function.LongUnaryOperator",
+    "java.util.function.ObjDoubleConsumer",
+    "java.util.function.ObjIntConsumer",
+    "java.util.function.ObjLongConsumer",
+    "java.util.function.ToDoubleBiFunction",
+    "java.util.function.ToDoubleFunction",
+    "java.util.function.ToIntBiFunction",
+    "java.util.function.ToLongBiFunction",
+    "java.util.function.ToLongFunction"
+  ],
+  "edits": {
+    "java.util.PriorityQueue": [
+      [
+        "Comparator.NaturalOrder.instance()",
+        "NaturalOrder.instance()"
+      ]
+    ],
+    "java.util.TreeMap": [
+      [
+        "Comparator.NaturalOrder.instance()",
+        "NaturalOrder.instance()"
+      ]
+    ],
+    "java.util.Comparator": [
+      [
+        "    class NaturalOrder implements Comparator<Object> {\n        private static final Comparator<Object> INSTANCE = new NaturalOrder();\n\n        @Override\n        @SuppressWarnings(\"unchecked\")\n        public int compare(Object o1, Object o2) {\n            return ((Comparable<Object>) o1).compareTo(o2);\n        }\n\n        @SuppressWarnings(\"unchecked\")\n        static <T> Comparator<T> instance() {\n            return (Comparator<T>) INSTANCE;\n        }\n    }\n\n",
+        ""
+      ]
+    ],
+    "java.util.ReversedDeque": [
+      [
+        "import java.lang.reflect.Array;\n",
+        ""
+      ],
+      [
+        "(T[]) Array.newInstance(a.getClass().getComponentType(), size)",
+        "Arrays.copyOf(a, size)"
+      ]
+    ],
+    "java.util.ReversedSortedSet": [
+      [
+        "Collections.reverseOrder(base.comparator())",
+        "Collections.reverseOrder((Comparator<E>) base.comparator())"
+      ]
+    ],
+    "java.lang.AssertionError": [
+      [
+        "    public AssertionError(Object message) {\n        super(String.valueOf(message));\n    }",
+        "    public AssertionError(Object message) {\n        super(String.valueOf(message));\n        if (message instanceof Throwable throwable) initCause(throwable);\n    }"
+      ]
+    ]
+  }
+}

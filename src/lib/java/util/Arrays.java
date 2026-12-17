@@ -656,9 +656,9 @@ public final class Arrays {
     }
 
     static <T> void sortRange(T[] a, int from, int to, Comparator<? super T> c) {
-        if (c == null) throw new UnsupportedOperationException("javai can't sort by natural order without a Comparator yet");
+        Comparator<? super T> order = c != null ? c : NaturalOrder.<T>instance();
         T[] buffer = new T[to - from];
-        Arrays.<T>mergeSort(a, buffer, from, to, c);
+        Arrays.<T>mergeSort(a, buffer, from, to, order);
     }
 
     private static <T> void mergeSort(T[] a, T[] buffer, int from, int to, Comparator<? super T> c) {

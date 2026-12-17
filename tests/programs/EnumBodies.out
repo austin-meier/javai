@@ -1,0 +1,8 @@
+ADD + 7 0 ADD true
+times * 12 1 TIMES true
+SMALL false true
+BIG true true
+HI!
+bye!
+multiply
+-1 true [ADD, times]
