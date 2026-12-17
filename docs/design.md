@@ -1,0 +1,612 @@
+# javai design
+
+javai runs Java source code without a JVM. It's written in Zig. You point it at a pile of `.java`
+files and it parses, checks, and runs them directly. No `javac`, no `.class` files, no ClassLoader,
+no HotSpot.
+
+The pitch: **Java with minimal changes, plus superpowers Java doesn't have.** Take an existing
+plain Java app (not Spring, not Hibernate), let an AI do the mechanical porting, and get:
+
+- Cold starts in milliseconds, a small static binary, and low memory, so serverless is boring.
+- Reified generics, including `List<int>`.
+- Zig-style comptime instead of runtime reflection frameworks.
+- Virtual threads as the only kind of thread.
+- Real structural hot reload.
+- A build system that's a Java file, not an XML religion.
+
+The approach is bombastic on purpose. Find the parts of Java and the JVM that are expensive to
+build or just bad ideas, and don't build them. Legacy code that depends on those parts gets
+rewritten, not accommodated. Every break goes in the [porting notes](#porting-notes) so the rewrite
+is mechanical.
+
+## Why not native-image / SnapStart / Leyden
+
+They exist and they work. They're also complexity stacked on complexity:
+
+- [GraalVM native-image](https://www.graalvm.org/latest/reference-manual/native-image/) does a
+  closed-world AOT compile of the whole JVM world, then needs reflection config files to claw back
+  the dynamism it removed. Builds are slow and heavy.
+- [SnapStart](https://docs.aws.amazon.com/lambda/latest/dg/snapstart.html) boots a full JVM, then
+  snapshots the microVM so you don't pay for it twice. That's a workaround for a slow boot, not a
+  fast boot.
+- [Project Leyden](https://openjdk.org/projects/leyden/) is shaving the JVM's startup down from
+  inside. Good work, but it still starts a JVM.
+
+All three keep the full JVM model and then pay extra to hide its cost. javai asks the opposite
+question: what happens if the dynamic machinery was never there?
+
+## Prior art
+
+Steal from all of these shamelessly.
+
+| Project | What we take |
+| --- | --- |
+| [GWT JRE emulation](https://www.gwtproject.org/doc/latest/RefJreEmulation.html), [J2CL](https://github.com/google/j2cl) | Proof that a useful slice of `java.base` works with no reflection and no classloading. |
+| [TeaVM](https://github.com/konsoletyper/teavm) | An Apache-2.0 class library built for "Java without a JVM." |
+| [.NET generics](https://learn.microsoft.com/en-us/dotnet/csharp/programming-guide/generics/generics-in-the-runtime) | Reified generics: shared code for references, specialized code for value types. |
+| [Kotlin](https://kotlinlang.org/spec/type-inference.html) | Local, bidirectional type inference that's predictable. |
+| [Zig](https://ziglang.org/documentation/master/#comptime) | Comptime. Types as values. Generic code checked per instantiation. `@embedFile`. |
+| [Erlang/BEAM](https://www.erlang.org/doc/system/code_loading.html) | Two-version hot code loading, reduction-counted preemptive green threads. |
+| [Cargo](https://doc.rust-lang.org/cargo/) | Lockfiles, one obvious command per job, no plugin lifecycle. |
+| [tools.build](https://clojure.org/guides/tools_build) | Builds are plain functions in the language itself. |
+| [JSpecify](https://jspecify.dev/) | Standard nullness annotations, including `@NullMarked` per package. |
+
+## Ground rules
+
+1. **`.java` files are plain Java.** They should compile with javac and look normal in any IDE.
+2. **Superset syntax lives in `.javai` files.** Comptime, `List<int>`, `new T[n]` and friends
+   break javac, so they're only allowed in `.javai` files, and `javai lsp` is the editor story. See
+   [file types](#file-types).
+3. **Legacy compatibility is never a reason to make the runtime worse.** If supporting an old
+   pattern costs complexity or speed, it goes in the porting notes instead.
+4. **When we diverge from Java, fail loudly.** A checker error beats a silent behavior difference,
+   so ports break at check time, not in production.
+5. **Superpowers should feel elegant.** If a feature needs a mini-language you have to memorize,
+   it's designed wrong.
+
+## File types
+
+Same deal as TypeScript's `.js` and `.ts`:
+
+| Extension | Contains | javac |
+| --- | --- | --- |
+| `.java` | Plain Java 25. Superset syntax is a checker error ("rename to `.javai`"). | Compiles, file by file. |
+| `.javai` | Java plus javai superset syntax. | Ignores it. |
+
+- **Renaming `.java` to `.javai` is always safe**, since it's a strict superset. Ports start as all
+  `.java` and promote files one at a time as they pick up superpowers.
+- Package layout, public-class-matches-file-name, and imports work identically for both.
+- A class can't be defined in both a `.java` and a `.javai` file.
+- `.java` files may depend on `.javai` files. That means javac compatibility is **per file, not per
+  project**: a plain `.java` file calling `Json.encode` from a `.javai` file is valid Java syntax that
+  javac can't build. If you need a JVM build to keep working mid-port,
+  `javai check --javac-compatible` flags `.java` files that reach into `.javai` code.
+- `build.java` is plain Java. `build.javai` is allowed too, if you want comptime in a build.
+
+## What we shed
+
+| JVM / Java thing | Fate | Why |
+| --- | --- | --- |
+| Bytecode, `.class` files, verification | **Gone** | We run source. Nothing to verify. |
+| ClassLoaders, dynamic class loading | **Gone** | The whole program is known up front. `Class.forName` works for classes in the program. |
+| Runtime code generation (cglib, ByteBuddy, `Proxy`) | **Gone** | This is what Spring, Hibernate, and Mockito need. Comptime replaces it. |
+| JIT | **Gone** | Interpreter only. See the performance section. |
+| OS threads for Java code, Java Memory Model | **Gone** | Every thread is a green thread. See concurrency. |
+| JNI and user-facing C FFI | **Gone** | Not needed. Native stuff lives inside the runtime. |
+| JPMS modules, SecurityManager, finalizers | **Gone** | Nobody will miss them. |
+| Java serialization (`Serializable`, `ObjectOutputStream`) | **Gone** | Marker interface only. Use comptime JSON. |
+| Weak/soft/phantom references | **Faked** | Strong refs for now. Short-lived processes don't care. |
+| Type erasure, raw types, unchecked casts | **Gone** | Reified generics. Raw types and unchecked casts are checker errors. |
+| Checked exception enforcement | **Gone** | `throws` clauses parse and are ignored, like Kotlin. |
+| JDK `HashMap` iteration order | **Gone** | `HashMap` is insertion-ordered. |
+| `Integer` cache identity (`==` on boxes) | **Gone** | `==` on boxed types is a checker error. |
+| `invokedynamic`, method handles | **Gone** | Lambdas are just function objects. |
+| Maven, Gradle | **Gone** | `build.java`. AI ports the old build file. |
+
+## What we keep
+
+The core semantics stay real Java, because that's what makes porting mechanical:
+
+- Classes, abstract classes, interfaces with default and static methods, single inheritance,
+  virtual dispatch, `super`, constructors and constructor chaining.
+- Inner, nested static, local, and anonymous classes.
+- Enums with bodies, records, sealed types, pattern matching, switch expressions.
+- `null` (with optional checking, see below), `NullPointerException`, `ClassCastException`,
+  `ArrayIndexOutOfBoundsException`, `ArithmeticException` on integer divide by zero.
+- Exceptions, `try/catch/finally`, try-with-resources.
+- Exact primitive semantics: 32-bit `int` wrapping, `long`, unsigned 16-bit `char`, IEEE floats,
+  numeric promotion, compound assignment narrowing. Zig's wrapping operators (`+%`, `*%`) map onto
+  this nicely.
+- `String` with UTF-16 semantics (`charAt`, `length`, surrogates). Storage can be Latin-1 when
+  possible, like the JDK's compact strings.
+- Lazy class initialization in Java order.
+- Lambdas, method references, varargs, enhanced for, labeled break/continue.
+- `synchronized`, `wait`/`notify`, `java.util.concurrent` (on green threads).
+
+Syntax target is **Java 25**, including
+[compact source files](https://openjdk.org/jeps/512) (top-level methods, `void main()`), which
+`build.java` relies on.
+
+## The type checker
+
+Java's type system is genuinely hard, and not in a good way. Generic method inference (JLS
+[chapter 18](https://docs.oracle.com/javase/specs/jls/se25/html/jls-18.html)) is a constraint solver
+tangled up with overload resolution and lambda typing. Wildcards make subtyping
+[Turing complete](https://arxiv.org/abs/1605.05274), and the whole thing is
+[unsound](https://dl.acm.org/doi/10.1145/2983990.2984004) anyway. TypeScript's complexity without
+TypeScript's expressiveness, and Hindley-Milner is off the table because subtyping plus overloading
+kills principal types. Worst of both worlds.
+
+So javai's checker is **stricter and simpler than javac**:
+
+- **Local, bidirectional inference.** Generic method calls infer type arguments from their argument
+  types and the expected type. Lambdas get their types from the expected functional interface. No
+  global constraint solving.
+- **When inference gives up, it's an error, not a guess.** The fix is explicit type arguments
+  (`Collections.<String>emptyList()`), which is still valid Java. Exactly the kind of mechanical
+  edit an AI port is good at.
+- **No raw types, no unchecked casts.** That plus reification gets us much closer to sound.
+- **Wildcards stay**, common use-site forms only (`? extends T`, `? super T`). Exotic capture cases
+  are errors with a suggested rewrite. Exact scope gets decided once real code shows up.
+- **Overload resolution follows Java's phases** (no boxing, then boxing, then varargs).
+- **Comptime-dependent code is checked per instantiation**, like Zig. See comptime.
+
+### One checker for the runtime and the tools
+
+The checker is a library, not a pass buried in the interpreter:
+
+| Consumer | Needs |
+| --- | --- |
+| `javai run` / `javai build` | Resolved types, slots, and method targets for lowering. |
+| `javai check` | Errors with spans and suggested fixes, for CI and AI porting loops. |
+| `javai lsp` | Error recovery, incremental re-checking, hover types, go-to-definition. |
+| `javai dev` (hot reload) | A dependency graph to know what to re-check when a file changes. |
+
+Designing for the LSP from day one (error recovery, spans on everything, incremental by file) is
+much cheaper than retrofitting it. It also makes porting a loop: `javai check`, hand the errors to
+an AI, repeat until clean.
+
+### Null
+
+We keep Java's `null` and check [JSpecify](https://jspecify.dev/) annotations, with two levels:
+
+- **Ported code (default).** JSpecify semantics: `@Nullable` is checked, unannotated types are
+  "unspecified" and the checker stays quiet about them. Ported code compiles without a wall of
+  errors.
+- **`@NullMarked` packages (opt-in).** Non-null by default, `@Nullable` where you mean it,
+  Kotlin-strict. New code and finished ports should live here.
+
+Using JSpecify's own annotations means plain `.java` files stay valid Java and other tools
+(NullAway, IntelliJ) agree with us.
+
+## Reified generics
+
+Generic type arguments are real at runtime:
+
+- `new T[n]`, `T.class`, and `x instanceof List<String>` all work.
+- `new T()` works when `T` has the marker bound: `<T extends Constructible>`. The checker enforces
+  that every instantiation has an accessible no-arg constructor.
+- `List<int>`, `Map<String, double>` with no boxing.
+- Comptime sees full generic types, so a JSON encoder knows a field is `List<Order>`, not `List`.
+
+How it works, borrowed from .NET:
+
+- Every object already has a class pointer. `ArrayList<String>` and `ArrayList<Order>` are distinct,
+  interned runtime classes pointing at the same method bodies. **Zero per-object overhead.**
+- **Reference type arguments share code.** One lowered copy of `ArrayList` serves every reference
+  instantiation.
+- **Primitive type arguments get specialized code.** `ArrayList<int>` gets its own lowered methods
+  with an `int[]` backing store.
+- **Comptime-dependent code is specialized per type argument**, references included, since
+  unrolling over `T.fields()` produces different code for every `T`.
+
+Lowering is lazy, so you only pay for specializations you actually use.
+
+## Comptime
+
+Comptime is the superpower everything else leans on, so it gets the full Zig treatment, not an
+annotation-processor imitation. The whole idea fits in three sentences:
+
+1. **`comptime` means "run this while checking, not while running."** It goes in front of an
+   expression, a variable, a block, `if`, `for`, or `switch`.
+2. **Types are values at comptime.** A generic parameter `T` is a value you can switch on, loop
+   over, and ask questions of.
+3. **The reflection API and the comptime API are the same API.** `T.fields()`, `f.name()`,
+   `f.get(value)`. At runtime that's reflection. Inside comptime it vanishes into direct field
+   reads.
+
+No quoting, no syntax trees, no template language. It's Java that runs earlier. That's the
+elegance test: if you know Java and reflection, you already know comptime.
+
+### What it looks like
+
+A JSON encoder with zero runtime reflection:
+
+```java
+public final class Json {
+    public static <T> String encode(T value) {
+        var out = new StringBuilder();
+        write(out, value);
+        return out.toString();
+    }
+
+    static <T> void write(StringBuilder out, T value) {
+        comptime switch (T) {
+            case String s -> writeString(out, value);
+            case int, long, double, boolean -> out.append(value);
+            case List<var E> -> {
+                out.append('[');
+                for (int i = 0; i < value.size(); i++) {
+                    if (i > 0) out.append(',');
+                    write(out, value.get(i));
+                }
+                out.append(']');
+            }
+            default -> {
+                out.append('{');
+                comptime for (var f : T.fields()) {
+                    comptime if (f.index() > 0) out.append(',');
+                    writeString(out, f.name());
+                    out.append(':');
+                    write(out, f.get(value));
+                }
+                out.append('}');
+            }
+        }
+    }
+}
+```
+
+For `Json.encode(order)`, the `default` branch unrolls into one direct field read per record
+component. The `String` branch doesn't even exist in that instantiation. `List<var E>` binds the
+element type so the recursive `write` call specializes on it.
+
+That's also why comptime-dependent code is **checked per instantiation**: inside `case String`,
+`value` is known to be a `String`, and the checker only ever looks at that branch when `T` really
+is `String`. The trade-off, same as Zig's, is that some errors show up where a generic is used
+instead of where it's defined. Worth it.
+
+### Other shapes
+
+```java
+// comptime parameters: values known at check time
+static int[] lookupTable(comptime int size) { ... }
+
+// comptime constants, computed once, baked into the image
+static final comptime int[] CRC_TABLE = buildCrcTable();
+
+// embedding files (Zig's @embedFile)
+static final comptime String SCHEMA = Comptime.embed("db/schema.sql");
+```
+
+### Rules
+
+- **Full language, no I/O.** Comptime code can call anything in the program and the class library.
+  Calls into effectful natives (clock, env, random, network, filesystem) are checker errors.
+- **Files come in through `Comptime.embed`**, and only from paths declared as `comptimeInputs` in
+  `build.java`. Builds stay deterministic and cacheable.
+- **Comptime doesn't add members to existing classes.** The Zig way is generic functions specialized
+  per type (`Json.encode(order)`), not injecting `order.toJson()`. That sidesteps the "generated
+  members are invisible to every other tool" problem completely.
+- **Plain syntactic macros are parked.** Only add them if comptime can't do something real.
+
+### Lombok
+
+Lombok is everywhere in legacy code, and it *does* inject members (`@Data`, `@Getter`,
+`@Builder`, `@Value`). So the checker supports Lombok's annotations as a **built-in compatibility
+shim**, not as a user-facing macro feature. Lombok code ports unmodified. New code should use
+records.
+
+## Concurrency: green threads all the way down
+
+Every Java thread is a green thread. `new Thread(...)`, `Thread.ofVirtual()`, `Executors`, all of
+it. They all run on **one OS thread** with an event loop underneath. No global lock, because
+there's nothing to lock against.
+
+| Piece | Design |
+| --- | --- |
+| Scheduling | Preemptive, Erlang-style. The interpreter counts reductions and yields at calls and backward branches. A tight loop can't starve anyone. |
+| Blocking I/O | Natives submit to the event loop (epoll/kqueue/io_uring, WASI poll later) and park the green thread. |
+| Syscalls with no async form | Handed to a small pool of OS worker threads that never touch the Java heap. |
+| `synchronized`, `wait`/`notify` | Green monitors. Still needed, since preemption can land mid-critical-section. Cheap, no atomics. |
+| `volatile`, atomics | Trivial. One OS thread means no memory model to speak of. |
+| GC | Every parked thread is stopped at a known point with its frames on the heap, so roots are precise and there's no safepoint protocol. |
+| Hot reload | Swaps happen between scheduler slices. |
+
+What we give up is CPU parallelism. A classic Lambda invocation doesn't get much of that anyway, and
+this model is the one that works unchanged on WASM.
+
+### Foundations that have to be right from milestone 1
+
+These are cheap now and miserable to retrofit, so they're non-negotiable from the start:
+
+1. **Java frames never live on the Zig native stack.** The interpreter loop doesn't recurse per Java
+   call. Frames live in heap-allocated, growable per-thread stacks, so any thread can be suspended
+   at any yield point.
+2. **Natives are leaf functions.** A Zig native can't call back into Java. Anything that needs a
+   callback (sorting with a `Comparator`, `forEach`) is written in Java, or as a native that returns
+   to the interpreter with a "call this, then resume me" request.
+3. **Yield checks exist in the bytecode from day one**, even while there's only one thread.
+
+## Hot reload
+
+The JVM can only hot-swap method bodies. We own the class model, so we can do structural reloads.
+This is a dev-loop feature (`javai dev`), not something production Lambdas need.
+
+1. A file changes. Re-parse it and re-check it plus everything that depends on it.
+2. **If checking fails, the reload is rejected.** Errors show up, old code keeps running. Reloads
+   are all-or-nothing.
+3. If it passes, lower the changed methods and swap the class dispatch tables between scheduler
+   slices.
+4. **Frames already running old code finish on the old code** (Erlang's two-version rule). New calls
+   go to the new code.
+5. **Class layout changes migrate objects lazily.** Classes carry a version. When code touches an
+   object with a stale version, fields matched by name keep their values, new fields get their
+   initializer or default, removed fields drop, and fields whose type changed reset to default with
+   a warning.
+6. Static fields keep their values. Static initializers don't re-run unless you ask (`@ReloadInit`
+   or a restart).
+
+**Lambdas and method references:**
+
+- **Lambdas keep the code they were created with.** A lambda body has no stable identity across
+  edits, and guessing which new lambda is "the same one" is fragile.
+- **Method references** (`Order::total`) bind to the class's dispatch slot, not to a specific
+  bytecode body, so they pick up new code for free.
+
+So long-lived callbacks that should track reloads can be written as method references.
+
+## Runtime
+
+### Values
+
+Everything is statically typed, so values don't need tags. A slot is an untagged 64 bits, like JVM
+locals. The GC finds pointers through per-function slot maps (which registers hold references).
+
+### Execution
+
+1. Parse into an AST (arena allocated per file, so reloading a file frees its arena).
+2. Check: names, types, overloads, generic instantiations, comptime evaluation.
+3. Lower to a compact **register bytecode**, lazily, one method at a time on first call.
+4. Run it on the green thread scheduler.
+
+[Crafting Interpreters](https://craftinginterpreters.com/) part III is the reference for this style
+of VM, minus the parts that put frames on the native stack.
+
+### Memory
+
+A precise, non-moving **mark-sweep** collector with a size-classed allocator. No reference counting,
+since Java object graphs are full of cycles. One OS thread runs Java, so GC is stop-the-world with
+no coordination. Serverless processes are short-lived and small, the easiest GC workload there is.
+
+## The class library
+
+The language is maybe a third of the work. The rest is `java.base`: `String`, `StringBuilder`,
+collections, streams, `regex`, `java.time`, `BigDecimal`, `java.text`, file and network I/O, JDBC,
+logging.
+
+1. **A small native core in Zig.** `Object`, `String`, arrays, `Throwable`, `Math`, `System`,
+   formatting, hashing, I/O. Anything that must be fast or touch the OS. All natives are leaf
+   functions and tagged pure or effectful.
+2. **Everything else in Java source**, run by javai. Permissively licensed class libraries (TeaVM
+   classlib, GWT's JRE emulation, both Apache-2.0) are directly usable since we run source. **Not
+   OpenJDK's sources**: GPLv2 with Classpath Exception is a licensing conversation we don't need.
+3. **Runtime-internal C libraries** where it pays off (TLS, a Postgres client) via `@cImport`. An
+   implementation detail, not an FFI users can call, and optional so a WASM build can leave them out.
+
+## The build system
+
+Builds are Java. Heavily inspired by Cargo (one obvious command per job, lockfiles, no lifecycle
+phases) and Clojure's [tools.build](https://clojure.org/guides/tools_build) (a build is just
+functions in your language).
+
+A project is a directory with a `build.java`, which is a
+[compact source file](https://openjdk.org/jeps/512) (valid Java 25):
+
+```java
+import javai.build.*;
+
+Project project() {
+    return Project.named("json-play")
+        .version("0.1.0")
+        .sources("src")
+        .tests("test")
+        .dep("org.apache.commons:commons-lang3:3.17.0")
+        .dep("com.example:fastjson-ish", Git.at("https://github.com/example/fastjson-ish", "a1b2c3d"))
+        .testDep("org.assertj:assertj-core:3.26.0")
+        .comptimeInputs("schemas/");
+}
+
+void release(Build b) {
+    b.check();
+    b.test();
+    b.image("dist/app.img", "com.acme.Handler");
+}
+```
+
+- **`project()` returns data.** An immutable description of the project, built in plain Java. No
+  XML, no Groovy DSL, no Kotlin DSL that's secretly a different language.
+- **Every other top-level function is a task.** `javai do release` calls `release`. That's the
+  entire plugin system.
+- **Built-in commands cover the normal jobs**, so most projects never write a task:
+
+| Command | Does |
+| --- | --- |
+| `javai new <name>` | Scaffold a project. |
+| `javai run` | Check and run `main`. |
+| `javai check` | Type check everything, errors with suggested fixes. |
+| `javai test` | Run tests. |
+| `javai dev` | Run with hot reload. |
+| `javai build` | Produce a deploy image. |
+| `javai lsp` | Language server. |
+| `javai deps` | Show the resolved dependency tree and why each version won. |
+| `javai do <task>` | Run a function from `build.java`. |
+| `javai port pom.xml` | Translate a Maven or Gradle build into `build.java` (AI assisted or best effort). |
+
+**Dependencies:**
+
+- **Maven Central coordinates resolve to `-sources.jar` files.** We run source, so that's what we
+  fetch. Libraries without published sources can't be used (they'd need bytecode anyway).
+- **Git dependencies pinned to a commit**, like deps.edn. These are natural for a source runtime.
+- **One version per library, newest requested wins**, the tools.deps rule. No Maven nearest-wins
+  surprises. `javai deps` explains every choice.
+- **`javai.lock`** records exact versions and content hashes. Commit it.
+- Downloads land in a content-addressed cache in `~/.javai`.
+
+`build.java` is checked and run by javai itself, and javai starts in milliseconds, so evaluating the
+build file is basically free. The project description gets cached by content hash anyway.
+
+## Testing
+
+A JUnit 5 subset, so ported tests run unmodified, leaning into the data-oriented parts.
+
+**Supported:**
+
+- `@Test`, `@BeforeEach`, `@AfterEach`, `@BeforeAll`, `@AfterAll`, `@Nested`, `@DisplayName`,
+  `@Disabled`, `@Tag`.
+- `@ParameterizedTest` with `@ValueSource`, `@CsvSource`, `@MethodSource`.
+- `Assertions`: `assertEquals`, `assertTrue`/`False`, `assertNull`, `assertThrows`, `assertAll`, and
+  friends.
+
+**The data-oriented parts:**
+
+- **Table tests with records.** A `@MethodSource` can return a `List` of records, and each record
+  is handed to the test as one argument:
+
+  ```java
+  record Case(String input, Object expected) {}
+
+  static List<Case> numbers() {
+      return List.of(
+          new Case("0", 0),
+          new Case("-12", -12),
+          new Case("1.5e3", 1500.0));
+  }
+
+  @ParameterizedTest
+  @MethodSource("numbers")
+  void parsesNumbers(Case c) {
+      assertEquals(c.expected(), Json.parse(c.input()));
+  }
+  ```
+
+- **Structural diffs.** `assertEquals` on records, lists, and maps prints a field-by-field diff of
+  what's different, not two giant `toString()` dumps.
+- **Discovery happens at comptime.** No classpath scanning. The test registry is generated while
+  checking, so `javai test` starts instantly.
+
+**Not supported:** the extension model (`@ExtendWith`), dynamic proxies, and therefore Mockito.
+Mocks become hand-written fakes. Comptime-generated fakes from an interface are a good later
+superpower.
+
+## Deploying: the image
+
+Parsing and checking a big app plus the class library on every cold start would eat the startup
+budget, so `javai build` produces an image:
+
+```sh
+javai build -o dist/app.img
+javai run dist/app.img
+```
+
+`build` checks, lowers, evaluates comptime, runs static initializers, and writes the bytecode plus a
+**heap snapshot** to one file. `run` loads it (an `mmap` on Linux, a plain read on WASM) and starts.
+We own the heap format, so the snapshot is our own memory layout written to disk.
+
+### Which static initializers get snapshotted
+
+GraalVM shipped build-time initialization as the default, got burned by it (shared random seeds,
+stale timestamps, baked-in env vars), and switched to runtime-init by default. We can do better
+because we own every native function:
+
+- Every native in the Zig core is tagged **pure** or **effectful** (clock, env, random, filesystem,
+  network, thread start).
+- While `build` runs a class's static initializer, the interpreter **tracks taint**. If the
+  initializer reaches an effectful native, directly or through other classes it initializes, the
+  class is tainted.
+- Reading a static field of a tainted class taints the reader too.
+- Clean classes go in the snapshot. Tainted classes re-run their initializers at startup, in normal
+  lazy order.
+- Overrides: `@BuildInit` forces snapshotting (you're vouching for it), `@RuntimeInit` forces
+  startup init.
+
+It's the same pure/effectful tagging comptime uses to forbid I/O, so it comes nearly free.
+
+### Targets
+
+- **AWS Lambda first.** `javai` is the `bootstrap` executable for a
+  [custom runtime](https://docs.aws.amazon.com/lambda/latest/dg/runtimes-custom.html). It loads the
+  image, polls the Runtime API, decodes the event with comptime JSON, and calls the handler. We ship
+  `com.amazonaws.services.lambda.runtime.RequestHandler` and friends as tiny source files.
+- **WASM later, and we don't paint ourselves out of it.** One OS thread for Java, leaf natives, an
+  event-loop abstraction, optional C libraries, and an image that can be read instead of mapped all
+  keep a WASI build possible.
+
+## Performance, honestly
+
+- **Startup:** the main win. Target under 20ms from process start to handler, with an image.
+- **Memory:** no JIT, no code cache, no duplicated class metadata. A few MB plus live data.
+- **Throughput:** an interpreter loses. Expect hot CPU loops to be 20 to 50 times slower than
+  warmed-up HotSpot. Most serverless handlers wait on a database or HTTP call, so it usually won't
+  matter. Primitive-specialized generics and comptime-unrolled code claw some back.
+
+## Porting notes
+
+Every deliberate break from Java. The checker catches the ones marked **error**. The rest are
+silent behavior changes, so they're the ones to grep for.
+
+| Java behavior | javai | Caught by |
+| --- | --- | --- |
+| Raw types (`List list`) | Not allowed | **error** |
+| Unchecked casts (`(T) obj`, `(T[]) new Object[n]`) | Not allowed. Use `new T[n]`. | **error** |
+| Generic call javac can infer but we can't | Add explicit type arguments | **error** |
+| `==` on `Integer`/`Long`/etc. | Not allowed. Use `equals`. | **error** |
+| Exotic wildcard capture | Rewrite with a named type parameter | **error** |
+| Dynamic proxies, bytecode generation, Mockito | Not supported. Write fakes. | **error** (missing classes) |
+| Java serialization | Not supported | **error** (missing classes) |
+| Maven / Gradle build | `build.java` | `javai port` |
+| `HashMap` / `HashSet` iteration order | Insertion order | silent |
+| Checked exceptions | Not enforced | silent (only makes more code compile) |
+| Weak/soft references | Behave as strong | silent |
+| Threads | Green threads on one OS thread, no CPU parallelism | silent (slower, not wrong) |
+
+Once this table gets big it wants to be its own doc.
+
+## Milestones
+
+Each one ends with something that runs. The early ones are aimed at a playground: writing small
+programs (a JSON parser first) directly in javai.
+
+1. **Hello, statics.** `build.zig`, lexer, and parser for full Java 25 syntax with error recovery.
+   Static methods, primitives, control flow, `String` concat, `System.out.println`. Checker for the
+   non-generic subset. Register bytecode with heap-allocated frames and yield checks. Arena
+   everything, no GC yet.
+2. **Objects.** Classes, fields, constructors, inheritance, interfaces, virtual dispatch,
+   exceptions, arrays, enums, records, inner and anonymous classes, the mark-sweep GC.
+3. **Generics.** Reified generics, local inference, lambdas, method references, collections from a
+   class library, `List<int>` specialization, JSpecify null checking. **Deliverable: a hand-written
+   JSON parser in javai.**
+4. **Comptime.** `comptime` expressions, `for`, `if`, `switch` on types, per-instantiation checking,
+   `Comptime.embed`. **Deliverable: `Json.encode` / `Json.decode` with no reflection.**
+5. **Build and test.** `build.java`, dependency resolution from Maven Central sources, `javai.lock`,
+   the JUnit subset, structural diffs.
+6. **Green threads and I/O.** Scheduler, reduction counting, event loop, monitors,
+   `java.util.concurrent` basics, files and sockets.
+7. **Hot reload.** `javai dev`, transactional reload, lazy object migration.
+8. **Image and Lambda.** `javai build`, taint-tracked static init, heap snapshots, the Lambda
+   bootstrap, a real handler deployed end to end. Measure cold start.
+9. **Tooling and a real target.** `javai lsp`, `javai port`, Lombok shim. Pick a real project, port
+   it, and track the percentage of its tests that pass. That number is the scoreboard.
+
+## Open questions
+
+- **Comptime type patterns.** `case List<var E>` binding a type variable is the most ambitious bit
+  of syntax here. Is it the right shape, or should type inspection go through methods
+  (`T.isSubtypeOf(List.class)`, `T.typeArgs()`)?
+- **Can comptime build new types?** Zig's big trick is functions that return types. Reified generics
+  cover most of that already. Leave it out until something needs it?
+- **Lombok shim scope.** `@Data`, `@Value`, `@Getter`, `@Setter`, `@Builder`, `@RequiredArgsConstructor`,
+  `@Slf4j` probably covers most real code. Anything else?
+- **Publishing.** Do javai libraries publish to Maven Central as `-sources.jar` files, or does javai
+  get its own registry eventually? Maven Central to start seems obvious.
+- **Wildcard scope.** Decided once real code shows up.
