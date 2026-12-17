@@ -23,6 +23,9 @@ pub const Native = enum {
     @"java.lang.String.charAt(int)",
     @"java.lang.String.equals(java.lang.Object)",
     @"java.lang.String.hashCode()",
+    @"java.lang.String.$fromChars(char[],int,int)",
+    @"java.lang.String.getChars(int,int,char[],int)",
+    @"java.lang.String.substring(int,int)",
     @"java.lang.String.valueOf(char)",
     @"java.lang.String.valueOf(int)",
     @"java.lang.String.valueOf(long)",
@@ -37,10 +40,22 @@ pub const Native = enum {
     @"java.lang.Math.min(double,double)",
     @"java.lang.Math.sqrt(double)",
     @"java.lang.Math.pow(double,double)",
+    @"java.lang.Math.floor(double)",
+    @"java.lang.Math.ceil(double)",
+    @"java.lang.Math.log(double)",
+    @"java.lang.Math.log10(double)",
+    @"java.lang.Math.exp(double)",
+    @"java.lang.Math.sin(double)",
+    @"java.lang.Math.cos(double)",
+    @"java.lang.Math.tan(double)",
+    @"java.lang.Math.atan(double)",
+    @"java.lang.Math.atan2(double,double)",
     @"java.lang.Integer.toHexString(int)",
     @"java.lang.Float.floatToRawIntBits(float)",
     @"java.lang.Double.doubleToRawLongBits(double)",
+    @"java.lang.Double.parseDecimal(java.lang.String)",
     @"java.io.PrintStream.writeString(int,java.lang.String)",
+    @"java.util.Arrays.copyOfArray(java.lang.Object[],int,int)",
 };
 
 pub fn invoke(vm: *Vm, native: Native, args: []const u64) Error!u64 {
@@ -69,6 +84,46 @@ pub fn invoke(vm: *Vm, native: Native, args: []const u64) Error!u64 {
             for (vm.heap.stringUnits(@truncate(args[0]))) |unit| hash = hash *% 31 +% unit;
             return fromI32(hash);
         },
+        .@"java.lang.String.$fromChars(char[],int,int)" => {
+            const array = try vm.nonNull(args[0]);
+            const offset = asI32(args[1]);
+            const count = asI32(args[2]);
+            const length = vm.heap.arrayLength(array);
+            if (offset < 0 or count < 0 or offset > @as(i64, length) - count) {
+                return vm.throwKind(vm.program.well_known.string_index_exception, "offset {d}, count {d}, length {d}", .{ offset, count, length });
+            }
+            return copyUnits(vm, array, @intCast(offset), @intCast(count));
+        },
+        .@"java.lang.String.getChars(int,int,char[],int)" => {
+            const source: Ref = @truncate(args[0]);
+            const begin = asI32(args[1]);
+            const end = asI32(args[2]);
+            const destination = try vm.nonNull(args[3]);
+            const at = asI32(args[4]);
+            const length = vm.heap.stringLength(source);
+            if (begin < 0 or begin > end or end > length) {
+                return vm.throwKind(vm.program.well_known.string_index_exception, "begin {d}, end {d}, length {d}", .{ begin, end, length });
+            }
+            const count = end - begin;
+            const capacity = vm.heap.arrayLength(destination);
+            if (at < 0 or at > @as(i64, capacity) - count) {
+                return vm.throwKind(vm.program.well_known.string_index_exception, "offset {d}, count {d}, length {d}", .{ at, count, capacity });
+            }
+            const units = vm.heap.stringUnits(source)[@intCast(begin)..@intCast(end)];
+            @memcpy(vm.heap.stringUnits(destination)[@intCast(at)..][0..units.len], units);
+            return 0;
+        },
+        .@"java.lang.String.substring(int,int)" => {
+            const source: Ref = @truncate(args[0]);
+            const begin = asI32(args[1]);
+            const end = asI32(args[2]);
+            const length = vm.heap.stringLength(source);
+            if (begin < 0 or begin > end or end > length) {
+                return vm.throwKind(vm.program.well_known.string_index_exception, "begin {d}, end {d}, length {d}", .{ begin, end, length });
+            }
+            if (begin == 0 and end == length) return source;
+            return copyUnits(vm, source, @intCast(begin), @intCast(end - begin));
+        },
         .@"java.lang.String.valueOf(char)" => try vm.heap.newString(types.string_id, &.{@truncate(args[0])}),
         .@"java.lang.String.valueOf(int)" => try formatted(vm, "{d}", asI32(args[0])),
         .@"java.lang.String.valueOf(long)" => try formatted(vm, "{d}", asI64(args[0])),
@@ -83,15 +138,47 @@ pub fn invoke(vm: *Vm, native: Native, args: []const u64) Error!u64 {
         .@"java.lang.Math.min(double,double)" => fromF64(javaMin(asF64(args[0]), asF64(args[1]))),
         .@"java.lang.Math.sqrt(double)" => fromF64(@sqrt(asF64(args[0]))),
         .@"java.lang.Math.pow(double,double)" => fromF64(std.math.pow(f64, asF64(args[0]), asF64(args[1]))),
+        .@"java.lang.Math.floor(double)" => fromF64(@floor(asF64(args[0]))),
+        .@"java.lang.Math.ceil(double)" => fromF64(@ceil(asF64(args[0]))),
+        .@"java.lang.Math.log(double)" => fromF64(@log(asF64(args[0]))),
+        .@"java.lang.Math.log10(double)" => fromF64(@log10(asF64(args[0]))),
+        .@"java.lang.Math.exp(double)" => fromF64(@exp(asF64(args[0]))),
+        .@"java.lang.Math.sin(double)" => fromF64(@sin(asF64(args[0]))),
+        .@"java.lang.Math.cos(double)" => fromF64(@cos(asF64(args[0]))),
+        .@"java.lang.Math.tan(double)" => fromF64(@tan(asF64(args[0]))),
+        .@"java.lang.Math.atan(double)" => fromF64(std.math.atan(asF64(args[0]))),
+        .@"java.lang.Math.atan2(double,double)" => fromF64(std.math.atan2(asF64(args[0]), asF64(args[1]))),
         .@"java.lang.Float.floatToRawIntBits(float)" => fromI32(@bitCast(@as(u32, @truncate(args[0])))),
         .@"java.lang.Double.doubleToRawLongBits(double)" => args[0],
+        .@"java.lang.Double.parseDecimal(java.lang.String)" => {
+            const units = vm.heap.stringUnits(try vm.nonNull(args[0]));
+            var buffer: [512]u8 = undefined;
+            if (units.len > buffer.len) return vm.throwKind(vm.program.well_known.arithmetic_exception, "number literal too long", .{});
+            for (units, buffer[0..units.len]) |unit, *byte| byte.* = @truncate(unit);
+            return fromF64(std.fmt.parseFloat(f64, buffer[0..units.len]) catch 0);
+        },
         .@"java.lang.Integer.toHexString(int)" => try formatted(vm, "{x}", @as(u32, @truncate(args[0]))),
+        .@"java.util.Arrays.copyOfArray(java.lang.Object[],int,int)" => {
+            const original = try vm.nonNull(args[0]);
+            const from: u32 = @intCast(asI32(args[1]));
+            const copy: Ref = @truncate(try vm.newArray(vm.heap.classOf(original), asI32(args[2])));
+            const available = @min(vm.heap.arrayLength(copy), vm.heap.arrayLength(original) - from);
+            const source = vm.heap.arrayElements(original) + @as(usize, from) * 4;
+            @memcpy(vm.heap.arrayElements(copy)[0 .. @as(usize, available) * 4], source[0 .. @as(usize, available) * 4]);
+            return copy;
+        },
         .@"java.io.PrintStream.writeString(int,java.lang.String)" => {
             const stream = if (asI32(args[0]) == 2) vm.err else vm.out;
             try writeUtf16(stream, vm.heap.stringUnits(try vm.nonNull(args[1])));
             return 0;
         },
     };
+}
+
+fn copyUnits(vm: *Vm, source: Ref, offset: usize, count: usize) Error!u64 {
+    const copy = try vm.heap.allocateArray(types.string_id, @intCast(count), 2);
+    @memcpy(vm.heap.stringUnits(copy), vm.heap.stringUnits(source)[offset..][0..count]);
+    return copy;
 }
 
 fn classOfMirror(vm: *Vm, args: []const u64) bytecode.Class {

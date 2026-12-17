@@ -20,10 +20,10 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
 
     var stdout_buffer: [8192]u8 = undefined;
-    var stdout_writer: std.Io.File.Writer = .init(.stdout(), init.io, &stdout_buffer);
+    var stdout_writer: std.Io.File.Writer = .initStreaming(.stdout(), init.io, &stdout_buffer);
     const out = &stdout_writer.interface;
     var stderr_buffer: [4096]u8 = undefined;
-    var stderr_writer: std.Io.File.Writer = .init(.stderr(), init.io, &stderr_buffer);
+    var stderr_writer: std.Io.File.Writer = .initStreaming(.stderr(), init.io, &stderr_buffer);
     const err = &stderr_writer.interface;
 
     const command = if (args.len == 3) std.meta.stringToEnum(Command, args[1]) else null;

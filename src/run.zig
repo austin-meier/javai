@@ -19,16 +19,10 @@ pub fn runSource(gpa: std.mem.Allocator, io: std.Io, path: []const u8, source: [
     for (parsed.diagnostics) |diagnostic| try writeDiagnostic(output.err, path, source, diagnostic.span, diagnostic.message);
     if (parsed.diagnostics.len > 0) return 1;
 
-    var sources: std.ArrayList(checker.Source) = .empty;
-    for (library.files) |file| {
-        const library_unit = try syntax.parse(arena, file.source);
-        for (library_unit.diagnostics) |diagnostic| try writeDiagnostic(output.err, file.path, file.source, diagnostic.span, diagnostic.message);
-        try sources.append(arena, .{ .path = file.path, .unit = library_unit.unit, .library = true, .text = file.source });
-    }
-    try sources.append(arena, .{ .path = path, .unit = parsed.unit, .text = source });
-    const checked = try checker.check(arena, sources.items, .reachable_library);
+    const sources = [_]checker.Source{.{ .path = path, .unit = parsed.unit, .text = source }};
+    const checked = try checker.check(arena, &sources, .reachable_library);
     for (checked.diagnostics) |diagnostic| {
-        const diagnostic_source = if (std.mem.eql(u8, diagnostic.path, path)) source else libraryText(diagnostic.path);
+        const diagnostic_source = if (std.mem.eql(u8, diagnostic.path, path)) source else library.sourceOf(diagnostic.path);
         try writeDiagnostic(output.err, diagnostic.path, diagnostic_source, diagnostic.span, diagnostic.message);
     }
     if (checked.diagnostics.len > 0) return 1;
@@ -50,11 +44,6 @@ pub fn runSource(gpa: std.mem.Allocator, io: std.Io, path: []const u8, source: [
         else => return err,
     };
     return 0;
-}
-
-fn libraryText(path: []const u8) []const u8 {
-    for (library.files) |file| if (std.mem.eql(u8, file.path, path)) return file.source;
-    return "";
 }
 
 fn writeDiagnostic(w: *std.Io.Writer, path: []const u8, source: []const u8, span: syntax.ast.Span, message: []const u8) !void {

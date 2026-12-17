@@ -21,6 +21,7 @@ public class PrintStream {
     public void print(double value) { writeString(fd, String.valueOf(value)); }
     public void print(String value) { writeString(fd, value == null ? "null" : value); }
     public void print(Object value) { writeString(fd, String.valueOf(value)); }
+    public void print(char[] value) { writeString(fd, new String(value)); }
 
     public void println() { newLine(); }
     public void println(boolean value) { print(value); newLine(); }
@@ -31,4 +32,14 @@ public class PrintStream {
     public void println(double value) { print(value); newLine(); }
     public void println(String value) { print(value); newLine(); }
     public void println(Object value) { print(value); newLine(); }
+    public void println(char[] value) { print(value); newLine(); }
+
+    public PrintStream printf(String format, Object... args) {
+        return format(format, args);
+    }
+
+    public PrintStream format(String format, Object... args) {
+        writeString(fd, String.format(format, args));
+        return this;
+    }
 }

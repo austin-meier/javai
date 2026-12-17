@@ -1,7 +1,7 @@
 const std = @import("std");
 const javai = @import("javai");
 
-const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "Objects", "Arrays", "Exceptions", "Switches", "EnumsRecords", "Garbage", "Generics", "Closures", "NestedClasses", "Reified" };
+const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "Objects", "Arrays", "Exceptions", "Switches", "EnumsRecords", "Garbage", "Generics", "Closures", "NestedClasses", "Reified", "Varargs", "CollectionsDemo", "HashOrder", "Boxing", "StaticImports", "NumberText", "FormatFuzz" };
 
 const superset_programs = [_][]const u8{"Superset"};
 
@@ -89,6 +89,38 @@ test "uncaught exceptions print a stack trace and exit with 1" {
             "\tat Divide.main(Divide.java)\n",
         result.err,
     );
+}
+
+test "user code can't reach private and package-private library members" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try runProgram(arena.allocator(), "Access.java",
+        \\import java.util.*;
+        \\class Access {
+        \\    static class Vault {
+        \\        private int secret = 42;
+        \\    }
+        \\    public static void main(String[] args) {
+        \\        System.out.println(new Vault().secret);
+        \\        HashMap<String, Integer> map = new HashMap<>();
+        \\        System.out.println(HashMap.hash("x") + map.size);
+        \\        HashMap.Node node = null;
+        \\        List<Integer> list = ImmutableCollections.listOf(new Integer[0]);
+        \\        new ArrayList<String>().removeAt(0);
+        \\        Integer count = 1;
+        \\        count += 1.5;
+        \\    }
+        \\}
+    );
+    try std.testing.expectEqual(@as(u8, 1), result.exit_code);
+    try std.testing.expectEqualStrings(
+        \\Access.java:9:28: error: hash(Object) is not public in HashMap; cannot be accessed from outside package
+        \\Access.java:10:9: error: Node is not public in HashMap; cannot be accessed from outside package
+        \\Access.java:11:30: error: ImmutableCollections is not public in java.util; cannot be accessed from outside package
+        \\Access.java:12:9: error: removeAt(int) has private access in ArrayList
+        \\Access.java:14:9: error: incompatible types: double cannot be converted to Integer
+        \\
+    , result.err);
 }
 
 test "type errors are reported with locations" {

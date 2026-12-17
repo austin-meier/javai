@@ -395,6 +395,7 @@ const Lowering = struct {
                 try l.writeTypeName(w, element.*);
                 try w.writeAll("[]");
             },
+            .type_var => |variable| if (variable.bounds.len > 0) try l.writeTypeName(w, variable.bounds[0]) else try w.writeAll("java.lang.Object"),
             else => try w.writeAll(@tagName(t)),
         }
     }
@@ -1240,15 +1241,26 @@ const Builder = struct {
             try b.emit(.{ .op = .str_ref, .a = old, .b = old });
             try b.emit(.{ .op = .concat, .a = dest, .b = old, .c = piece });
         } else {
+            const stored_type = if (compound.boxing) |boxing| boxing.primitive else result_type;
+            if (compound.boxing) |boxing| try b.emitDirectCall(boxing.unbox, old, old);
             const widened = b.temp();
-            try b.emitConvert(result_type, compound.operation_type, old, widened);
+            try b.emitConvert(stored_type, compound.operation_type, old, widened);
             const operand = try b.lowerExpr(compound.value, null);
             try b.emit(.{ .op = binaryOpcode(compound.op, reprOf(compound.operation_type)), .a = widened, .b = widened, .c = operand });
-            try b.emitConvert(compound.operation_type, result_type, widened, dest);
+            try b.emitConvert(compound.operation_type, stored_type, widened, dest);
+            if (compound.boxing) |boxing| try b.emitDirectCall(boxing.box, dest, dest);
         }
         try b.storePlace(place, result_type, dest);
         b.next_reg = mark;
         return dest;
+    }
+
+    fn emitDirectCall(b: *Builder, method_id: tir.MethodId, argument: Reg, dest: Reg) Allocator.Error!void {
+        const method = b.l.program.methods[method_id];
+        if (method.kind == .static) try b.ensureInit(method.owner);
+        const first = b.temp();
+        try b.emit(.{ .op = .mov, .a = first, .b = argument });
+        try b.emit(.{ .op = .call, .a = dest, .b = @intCast(method_id), .c = first });
     }
 
     fn lowerIncrement(b: *Builder, result_type: Type, increment: tir.Increment, want: ?Reg) Allocator.Error!Reg {
@@ -1258,7 +1270,11 @@ const Builder = struct {
         const current = b.temp();
         try b.loadPlace(place, result_type, current);
         if (!increment.prefix) try b.emit(.{ .op = .mov, .a = dest, .b = current });
-        const operation_type = result_type.unaryPromoted();
+        const stored_type = if (increment.boxing) |boxing| boxing.primitive else result_type;
+        if (increment.boxing) |boxing| try b.emitDirectCall(boxing.unbox, current, current);
+        const operation_type = stored_type.unaryPromoted();
+        const widened = b.temp();
+        try b.emitConvert(stored_type, operation_type, current, widened);
         const one = b.temp();
         const delta: i64 = increment.delta;
         const bits: u64 = switch (operation_type) {
@@ -1268,8 +1284,9 @@ const Builder = struct {
             else => unreachable,
         };
         try b.emit(.{ .op = .load_const, .a = one, .b = try b.constantIndex(bits) });
-        try b.emit(.{ .op = binaryOpcode(.add, reprOf(operation_type)), .a = current, .b = current, .c = one });
-        try b.emitConvert(operation_type, result_type, current, current);
+        try b.emit(.{ .op = binaryOpcode(.add, reprOf(operation_type)), .a = widened, .b = widened, .c = one });
+        try b.emitConvert(operation_type, stored_type, widened, current);
+        if (increment.boxing) |boxing| try b.emitDirectCall(boxing.box, current, current);
         try b.storePlace(place, result_type, current);
         if (increment.prefix) try b.emit(.{ .op = .mov, .a = dest, .b = current });
         b.next_reg = mark;

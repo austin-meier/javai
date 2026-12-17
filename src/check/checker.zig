@@ -39,12 +39,15 @@ pub const Scope = enum { reachable_library, whole_library };
 
 pub fn check(arena: Allocator, sources: []const Source, scope: Scope) Allocator.Error!Result {
     var checker: Checker = .{ .arena = arena };
+    checker.settling = true;
+    for (library.runtime_classes) |name| _ = try checker.loadLibrary(library.find(name).?);
     for (sources) |source| try checker.declareSource(source);
+    if (scope == .whole_library) for (0..library.classes.len) |position| {
+        _ = try checker.loadLibrary(position);
+    };
+    checker.settling = false;
+    try checker.settle();
     checker.requireCoreClasses();
-    for (box_names, &checker.boxes) |names, *slot| slot.* = checker.findClassByQualifiedName(names[1]);
-    for (0..checker.classes.items.len) |id| try checker.resolveSupertypes(@intCast(id));
-    for (0..checker.classes.items.len) |id| try checker.declareMembers(@intCast(id));
-    for (0..checker.classes.items.len) |id| try checker.linkOverrides(@intCast(id));
     for (0..checker.classes.items.len) |id| {
         if (scope == .whole_library or !checker.classes.items[id].library) try checker.checkClass(@intCast(id));
     }
@@ -62,6 +65,7 @@ pub fn check(arena: Allocator, sources: []const Source, scope: Scope) Allocator.
         .superclass = builder.superclass,
         .interfaces = builder.interfaces.items,
         .source_path = builder.source_path,
+        .library = builder.library,
         .methods = builder.methods.items,
         .fields = builder.fields.items,
         .static_init = builder.static_init,
@@ -126,6 +130,7 @@ const ClassBuilder = struct {
     library: bool,
     interfaces: std.ArrayList(ClassId) = .empty,
     imports: []const ImportedName = &.{},
+    static_imports: []const ImportedName = &.{},
     source_text: []const u8 = "",
     closure: ?*Closure = null,
     anonymous_count: u32 = 0,
@@ -134,6 +139,7 @@ const ClassBuilder = struct {
     var_types: []const tir.VarType = &.{},
     superset: bool = false,
     null_marked: bool = false,
+    access: tir.Access = .public,
     type_params: []const *const TypeVar = &.{},
     super_type: ?Type = null,
     interface_types: std.ArrayList(Type) = .empty,
@@ -191,6 +197,63 @@ const Checker = struct {
     pending_classes: std.ArrayList(ClassId) = .empty,
     boxes: [box_names.len]?ClassId = @splat(null),
     type_scope: ?*MethodChecker = null,
+    loaded: [library.classes.len]?ClassId = @splat(null),
+    unsettled: std.ArrayList(ClassId) = .empty,
+    settling: bool = false,
+
+    fn loadLibrary(c: *Checker, position: usize) Allocator.Error!ClassId {
+        if (c.loaded[position]) |id| return id;
+        const class = library.classes[position];
+        const parsed = try parser.parse(c.arena, class.source);
+        if (parsed.diagnostics.len > 0) std.debug.panic("{s} failed to parse: {s}", .{ class.path, parsed.diagnostics[0].message });
+        const id: ClassId = @intCast(c.classes.items.len);
+        c.loaded[position] = id;
+        try c.declareSource(.{ .path = class.path, .unit = parsed.unit, .library = true, .text = class.source });
+        if (c.classes.items.len == id or !std.mem.eql(u8, c.classes.items[id].binary_name, class.name)) {
+            std.debug.panic("{s} must declare {s} first", .{ class.path, class.name });
+        }
+        for (box_names, &c.boxes) |names, *slot| if (std.mem.eql(u8, names[1], class.name)) {
+            slot.* = id;
+        };
+        try c.settle();
+        return id;
+    }
+
+    fn settle(c: *Checker) Allocator.Error!void {
+        if (c.settling) return;
+        c.settling = true;
+        defer c.settling = false;
+        const saved_scope = c.type_scope;
+        c.type_scope = null;
+        defer c.type_scope = saved_scope;
+        var supertypes: usize = 0;
+        var members: usize = 0;
+        while (true) {
+            while (supertypes < c.unsettled.items.len) : (supertypes += 1) try c.resolveSupertypes(c.unsettled.items[supertypes]);
+            if (members == c.unsettled.items.len) break;
+            try c.declareMembers(c.unsettled.items[members]);
+            members += 1;
+        }
+        const settled = c.unsettled.items;
+        c.unsettled = .empty;
+        for (settled) |id| try c.linkOverrides(id);
+        for (settled) |id| try c.reachInheritedCalls(id);
+        std.debug.assert(c.unsettled.items.len == 0);
+    }
+
+    fn reachInheritedCalls(c: *Checker, id: ClassId) Allocator.Error!void {
+        const builder = c.classes.items[id];
+        if (!builder.library) return;
+        for (builder.methods.items) |method_id| {
+            const reached = for (c.methods.items[method_id].overrides) |overridden| {
+                if (c.reached_methods.contains(overridden)) break true;
+            } else false;
+            if (reached) try c.reachMethod(method_id);
+        }
+        for (builder.implementations.items) |entry| {
+            if (c.reached_methods.contains(entry.interface_method)) try c.reachMethod(entry.method);
+        }
+    }
 
     fn note(c: *Checker, path: []const u8, span: ast.Span, comptime format: []const u8, args: anytype) Allocator.Error!void {
         const message = try std.fmt.allocPrint(c.arena, format, args);
@@ -282,9 +345,9 @@ const Checker = struct {
         }
     }
 
-    fn boxedType(c: *const Checker, primitive: Type) ?Type {
-        for (box_names, c.boxes) |names, id| {
-            if (std.mem.eql(u8, names[0], @tagName(primitive))) return Type.of(id orelse return null);
+    fn boxedType(c: *Checker, primitive: Type) Allocator.Error!?Type {
+        for (box_names) |names| {
+            if (std.mem.eql(u8, names[0], @tagName(primitive))) return Type.of(try c.loadLibrary(library.find(names[1]).?));
         }
         return null;
     }
@@ -304,6 +367,15 @@ const Checker = struct {
             .type_var, .wildcard => (try c.erasure(t)).classId(),
             else => null,
         };
+    }
+
+    fn expandVariadic(c: *Checker, method: tir.Method, count: usize) Allocator.Error!?[]const Type {
+        if (!method.variadic or count + 1 < method.params.len) return null;
+        const fixed_count = method.params.len - 1;
+        const expanded = try c.arena.alloc(Type, count);
+        @memcpy(expanded[0..fixed_count], method.params[0..fixed_count]);
+        @memset(expanded[fixed_count..], method.params[fixed_count].array.*);
+        return expanded;
     }
 
     fn findMethod(c: *const Checker, class: ClassId, name: []const u8, params: []const Type) ?tir.MethodId {
@@ -335,14 +407,19 @@ const Checker = struct {
 
     fn checkNullness(c: *Checker, classes: []const tir.Class) Allocator.Error!void {
         const program: tir.Program = .{ .classes = classes, .methods = c.methods.items, .fields = c.fields.items };
-        for (c.methods.items) |method| {
+        for (c.methods.items, c.method_decls.items) |method, decl| {
             const owner = c.classes.items[method.owner];
             if (owner.library) continue;
             const code = switch (method.body) {
                 .code => |code| code,
                 else => continue,
             };
-            for (try nullness.analyze(c.arena, program, method, code, owner.null_marked)) |finding| {
+            const marked = switch (decl) {
+                .method => |syntax| nullMarking(syntax.modifiers.annotations) orelse owner.null_marked,
+                .constructor => |syntax| nullMarking(syntax.modifiers.annotations) orelse owner.null_marked,
+                else => owner.null_marked,
+            };
+            for (try nullness.analyze(c.arena, program, method, code, marked)) |finding| {
                 try c.diagnostics.append(c.arena, .{ .path = owner.source_path orelse "", .message = finding.message, .span = finding.span });
             }
         }
@@ -461,10 +538,12 @@ const Checker = struct {
     fn declareSource(c: *Checker, source: Source) Allocator.Error!void {
         const package = if (source.unit.package) |declared| try joinNames(c.arena, declared.name.parts) else "";
         const first_class = c.classes.items.len;
-        defer for (c.classes.items[first_class..]) |*builder| {
-            builder.imports = c.importedNames(source.unit.imports) catch &.{};
+        defer for (c.classes.items[first_class..], first_class..) |*builder, id| {
+            builder.imports = c.importedNames(source.unit.imports, .single) catch &.{};
+            builder.static_imports = c.importedNames(source.unit.imports, .static) catch &.{};
             builder.source_text = source.text;
             builder.superset = std.mem.endsWith(u8, source.path, ".javai");
+            c.unsettled.append(c.arena, @intCast(id)) catch {};
         };
         var implicit_members: std.ArrayList(ast.Member) = .empty;
         for (source.unit.members) |member| switch (member) {
@@ -527,6 +606,7 @@ const Checker = struct {
             .library = source.library,
             .type_params = try c.declareTypeParams(decl.type_params),
         });
+        c.classes.items[id].access = if (local_name != null) .private else memberAccess(decl.modifiers.flags, enclosing != null and c.classes.items[enclosing.?].kind == .interface);
         const inherited_marking = if (enclosing) |outer| c.classes.items[outer].null_marked else false;
         c.classes.items[id].null_marked = nullMarking(decl.modifiers.annotations) orelse inherited_marking;
         const inner = local_name == null and enclosing != null and decl.kind == .class and !decl.modifiers.flags.static and
@@ -654,7 +734,8 @@ const Checker = struct {
                     .primitive => |primitive| switch (primitive) {
                         .boolean => try std.fmt.allocPrint(arena, "(this.{s} ? 1231 : 1237)", .{field}),
                         .long => try std.fmt.allocPrint(arena, "(int) (this.{0s} ^ (this.{0s} >>> 32))", .{field}),
-                        .float, .double => try std.fmt.allocPrint(arena, "(int) this.{s}", .{field}),
+                        .float => try std.fmt.allocPrint(arena, "Float.hashCode(this.{s})", .{field}),
+                        .double => try std.fmt.allocPrint(arena, "Double.hashCode(this.{s})", .{field}),
                         else => try std.fmt.allocPrint(arena, "this.{s}", .{field}),
                     },
                     else => try std.fmt.allocPrint(arena, "(this.{0s} == null ? 0 : this.{0s}.hashCode())", .{field}),
@@ -691,8 +772,8 @@ const Checker = struct {
         try c.resolveBounds(id, &.{}, decl.type_params, c.classes.items[id].type_params[c.classes.items[id].outer_param_count..]);
         switch (c.classes.items[id].special) {
             .none => {},
-            .enumeration => c.classes.items[id].superclass = c.findClassByQualifiedName("java.lang.Enum"),
-            .record => c.classes.items[id].superclass = c.findClassByQualifiedName("java.lang.Record"),
+            .enumeration => c.classes.items[id].superclass = try c.findClassByQualifiedName("java.lang.Enum"),
+            .record => c.classes.items[id].superclass = try c.findClassByQualifiedName("java.lang.Record"),
         }
         if (kind == .class and decl.kind == .class and decl.extends.len > 0) {
             if (c.resolveClassType(id, decl.extends[0])) |super| {
@@ -755,6 +836,7 @@ const Checker = struct {
                         .static = static,
                         .span = declarator.name.span,
                         .nullness = declaredNullness(field.modifiers, field.type, try c.arrayOf(base, declarator.dims), builder.null_marked),
+                        .access = memberAccess(field.modifiers.flags, builder.kind == .interface),
                     }, declarator.init, member_index, final);
                 }
             },
@@ -780,6 +862,7 @@ const Checker = struct {
                 .return_type = .void,
                 .body = .unchecked,
                 .span = if (builder.decl) |decl| decl.name.span else .{ .start = 0, .end = 0 },
+                .access = if (builder.special == .enumeration) .private else builder.access,
             }, .default_constructor);
         }
     }
@@ -792,12 +875,13 @@ const Checker = struct {
 
     fn resolveParams(c: *Checker, id: ClassId, method_vars: []const *const TypeVar, params: []const ast.Param) Error![]const Type {
         const resolved = try c.arena.alloc(Type, params.len);
-        for (params, resolved) |param, *param_type| {
-            if (param.variadic) {
-                try c.note(c.pathOf(id), param.name.span, "varargs aren't supported yet", .{});
+        for (params, resolved, 1..) |param, *param_type, position| {
+            if (param.variadic and position != params.len) {
+                try c.note(c.pathOf(id), param.name.span, "a varargs parameter must be the last parameter", .{});
                 return error.CheckError;
             }
-            param_type.* = try c.resolveTypeIn(id, method_vars, param.type);
+            const declared = try c.resolveTypeIn(id, method_vars, param.type);
+            param_type.* = if (param.variadic) try c.arrayOf(declared, 1) else declared;
         }
         return resolved;
     }
@@ -837,6 +921,8 @@ const Checker = struct {
             .type_params = type_params,
             .return_nullness = declaredNullness(method.modifiers, method.return_type, return_type, marked),
             .param_nullness = try c.paramNullness(method.params, params, marked),
+            .variadic = isVariadic(method.params),
+            .access = memberAccess(flags, builder.kind == .interface),
         }, .{ .method = method });
     }
 
@@ -864,6 +950,8 @@ const Checker = struct {
                 if (params.len > declared.len) &.{ .unspecified, .unspecified } else &.{},
                 try c.paramNullness(c.constructorParams(owner, constructor), declared, c.classes.items[owner].null_marked),
             }),
+            .variadic = isVariadic(c.constructorParams(owner, constructor)),
+            .access = if (c.classes.items[owner].special == .enumeration) .private else memberAccess(constructor.modifiers.flags, false),
         }, .{ .constructor = constructor });
     }
 
@@ -908,6 +996,10 @@ const Checker = struct {
                     try c.note(path, syntax.span, "cannot find class {s}", .{try segmentsText(c.arena, segments)});
                     return error.CheckError;
                 };
+                if (!c.canAccessClass(context, id)) {
+                    try c.note(path, syntax.span, "{s}", .{try c.classAccessProblem(context, id)});
+                    return error.CheckError;
+                }
                 const vars = c.classes.items[id].type_params;
                 const inherited = c.classes.items[id].outer_param_count;
                 const own = vars.len - inherited;
@@ -987,7 +1079,7 @@ const Checker = struct {
     }
 
     fn findClassBySegments(c: *Checker, context: ClassId, segments: []const ast.Type.Segment) Allocator.Error!?ClassId {
-        if (c.findClass(context, segments[0].name.text)) |first| {
+        if (try c.findClass(context, segments[0].name.text)) |first| {
             var current = first;
             for (segments[1..]) |segment| current = c.findNested(current, segment.name.text) orelse return null;
             return current;
@@ -995,7 +1087,7 @@ const Checker = struct {
         var split = segments.len - 1;
         while (split > 0) : (split -= 1) {
             const qualified = try segmentsText(c.arena, segments[0 .. split + 1]);
-            if (c.findClassByQualifiedName(qualified)) |found| {
+            if (try c.findClassByQualifiedName(qualified)) |found| {
                 var current = found;
                 for (segments[split + 1 ..]) |segment| current = c.findNested(current, segment.name.text) orelse return null;
                 return current;
@@ -1011,10 +1103,10 @@ const Checker = struct {
         return null;
     }
 
-    fn importedNames(c: *Checker, imports: []const ast.Import) Allocator.Error![]const ImportedName {
+    fn importedNames(c: *Checker, imports: []const ast.Import, kind: ast.Import.Kind) Allocator.Error![]const ImportedName {
         var names: std.ArrayList(ImportedName) = .empty;
         for (imports) |import| {
-            if (import.kind != .single) continue;
+            if (import.kind != kind) continue;
             const parts = import.name.parts;
             if (import.on_demand) {
                 try names.append(c.arena, .{ .package = try joinNames(c.arena, parts), .name = null });
@@ -1025,24 +1117,50 @@ const Checker = struct {
         return names.items;
     }
 
-    fn findClass(c: *const Checker, context: ?ClassId, name: []const u8) ?ClassId {
+    fn findClass(c: *Checker, context: ?ClassId, name: []const u8) Allocator.Error!?ClassId {
         var current = context;
         while (current) |id| : (current = c.classes.items[id].enclosing) {
             if (c.enclosing_or_self_named(id, name)) |found| return found;
         }
-        if (context) |id| {
-            for (c.classes.items[id].imports) |import| {
+        const imports: []const ImportedName = if (context) |id| c.classes.items[id].imports else &.{};
+        const static_imports: []const ImportedName = if (context) |id| c.classes.items[id].static_imports else &.{};
+        for ([_][]const ImportedName{ imports, static_imports }) |list| for (list) |import| {
+            const imported = import.name orelse continue;
+            if (!std.mem.eql(u8, imported, name)) continue;
+            if (try c.findImported(import.package, name)) |found| return found;
+        };
+        if (try c.findTopLevel(if (context) |id| c.classes.items[id].package else "", name)) |found| return found;
+        for ([_][]const ImportedName{ imports, static_imports }) |list| for (list) |import| {
+            if (import.name != null) continue;
+            if (try c.findImported(import.package, name)) |found| return found;
+        };
+        return c.findTopLevel("java.lang", name);
+    }
+
+    fn findImported(c: *Checker, container: []const u8, name: []const u8) Allocator.Error!?ClassId {
+        if (try c.findTopLevel(container, name)) |found| return found;
+        const outer = try c.findDotted(container) orelse return null;
+        return c.findNested(outer, name);
+    }
+
+    fn findDotted(c: *Checker, dotted: []const u8) Allocator.Error!?ClassId {
+        if (try c.findClassByQualifiedName(dotted)) |id| return id;
+        const split = std.mem.lastIndexOfScalar(u8, dotted, '.') orelse return null;
+        const outer = try c.findDotted(dotted[0..split]) orelse return null;
+        return c.findNested(outer, dotted[split + 1 ..]);
+    }
+
+    fn staticImportOwners(c: *Checker, context: ClassId, name: []const u8) Allocator.Error![]const ClassId {
+        var owners: std.ArrayList(ClassId) = .empty;
+        for ([_]bool{ true, false }) |single| {
+            for (c.classes.items[context].static_imports) |import| {
+                if (single != (import.name != null)) continue;
                 if (import.name) |imported| if (!std.mem.eql(u8, imported, name)) continue;
-                if (c.findTopLevel(import.package, name)) |found| return found;
+                if (try c.findDotted(import.package)) |owner| try appendUniqueId(c.arena, &owners, owner);
             }
+            if (owners.items.len > 0) return owners.items;
         }
-        for (c.classes.items, 0..) |class, id| {
-            if (class.enclosing != null or !std.mem.eql(u8, class.name, name)) continue;
-            const visible = !class.library or std.mem.eql(u8, class.package, "java.lang") or
-                (context != null and std.mem.eql(u8, class.package, c.classes.items[context.?].package));
-            if (visible) return @intCast(id);
-        }
-        return null;
+        return owners.items;
     }
 
     fn enclosing_or_self_named(c: *const Checker, id: ClassId, name: []const u8) ?ClassId {
@@ -1054,22 +1172,19 @@ const Checker = struct {
         return null;
     }
 
-    fn findTopLevel(c: *const Checker, package: []const u8, name: []const u8) ?ClassId {
+    fn findTopLevel(c: *Checker, package: []const u8, name: []const u8) Allocator.Error!?ClassId {
         for (c.classes.items, 0..) |class, id| {
-            if (class.enclosing == null and std.mem.eql(u8, class.package, package) and std.mem.eql(u8, class.name, name)) return @intCast(id);
+            if (class.enclosing == null and !class.library and std.mem.eql(u8, class.package, package) and std.mem.eql(u8, class.name, name)) return @intCast(id);
         }
-        return null;
+        var buffer: [256]u8 = undefined;
+        const qualified = std.fmt.bufPrint(&buffer, "{s}.{s}", .{ package, name }) catch return null;
+        const position = library.find(qualified) orelse return null;
+        return try c.loadLibrary(position);
     }
 
-    fn findClassByQualifiedName(c: *const Checker, qualified: []const u8) ?ClassId {
-        for (c.classes.items, 0..) |class, id| {
-            if (class.enclosing != null) continue;
-            const split = std.mem.lastIndexOfScalar(u8, qualified, '.') orelse continue;
-            if (std.mem.eql(u8, class.package, qualified[0..split]) and std.mem.eql(u8, class.name, qualified[split + 1 ..])) {
-                return @intCast(id);
-            }
-        }
-        return null;
+    fn findClassByQualifiedName(c: *Checker, qualified: []const u8) Allocator.Error!?ClassId {
+        const split = std.mem.lastIndexOfScalar(u8, qualified, '.') orelse return null;
+        return c.findTopLevel(qualified[0..split], qualified[split + 1 ..]);
     }
 
     fn isSubclass(c: *const Checker, from: ClassId, to: ClassId) bool {
@@ -1200,6 +1315,54 @@ const Checker = struct {
         return from.eql(to) or Type.widensTo(from, to) or try c.isSubtype(from, to);
     }
 
+    fn outermost(c: *const Checker, id: ClassId) ClassId {
+        var current = id;
+        while (c.classes.items[current].enclosing) |outer| current = outer;
+        return current;
+    }
+
+    fn canAccess(c: *const Checker, from: ClassId, owner: ClassId, access: tir.Access) bool {
+        if (access == .public or c.classes.items[from].library) return true;
+        const same_package = std.mem.eql(u8, c.classes.items[from].package, c.classes.items[owner].package);
+        return switch (access) {
+            .public => true,
+            .private => c.outermost(from) == c.outermost(owner),
+            .package => same_package,
+            .protected => same_package or blk: {
+                var current: ?ClassId = from;
+                while (current) |id| : (current = c.classes.items[id].enclosing) {
+                    if (id == owner or c.isSubclass(id, owner)) break :blk true;
+                }
+                break :blk false;
+            },
+        };
+    }
+
+    fn canAccessClass(c: *const Checker, from: ClassId, id: ClassId) bool {
+        var current: ?ClassId = id;
+        while (current) |class_id| : (current = c.classes.items[class_id].enclosing) {
+            if (!c.canAccess(from, class_id, c.classes.items[class_id].access)) return false;
+        }
+        return true;
+    }
+
+    fn classAccessProblem(c: *Checker, from: ClassId, id: ClassId) Allocator.Error![]const u8 {
+        var current = id;
+        while (c.canAccess(from, current, c.classes.items[current].access)) current = c.classes.items[current].enclosing.?;
+        const class = c.classes.items[current];
+        if (class.enclosing) |outer| return c.accessProblem(class.name, outer, class.access);
+        return std.fmt.allocPrint(c.arena, "{s} is not public in {s}; cannot be accessed from outside package", .{ class.name, class.package });
+    }
+
+    fn accessProblem(c: *Checker, member: []const u8, owner: ClassId, access: tir.Access) Allocator.Error![]const u8 {
+        const owner_name = c.classes.items[owner].name;
+        return switch (access) {
+            .private => std.fmt.allocPrint(c.arena, "{s} has private access in {s}", .{ member, owner_name }),
+            .protected => std.fmt.allocPrint(c.arena, "{s} has protected access in {s}", .{ member, owner_name }),
+            else => std.fmt.allocPrint(c.arena, "{s} is not public in {s}; cannot be accessed from outside package", .{ member, owner_name }),
+        };
+    }
+
     fn findField(c: *const Checker, class: ClassId, name: []const u8) ?tir.FieldId {
         var current: ?ClassId = class;
         while (current) |id| : (current = c.classes.items[id].superclass) {
@@ -1250,7 +1413,7 @@ const Checker = struct {
     }
 
     fn reachRuntimeRoots(c: *Checker) Allocator.Error!void {
-        const runtime = c.findClassByQualifiedName("java.lang.JavaiRuntime") orelse return;
+        const runtime = try c.findClassByQualifiedName("java.lang.JavaiRuntime") orelse return;
         for (c.classes.items[runtime].methods.items) |method_id| try c.reachMethod(method_id);
     }
 
@@ -1456,7 +1619,7 @@ const Inference = struct {
         const c = inference.c;
         if (actual == .null or actual == .void or !generics.mentions(formal, inference.vars)) return;
         if (inference.indexOf(formal)) |index| {
-            const reference = if (actual.isPrimitive()) c.boxedType(actual) orelse return else actual;
+            const reference = if (actual.isPrimitive()) (try c.boxedType(actual)) orelse return else actual;
             const bounds = &inference.bounds[index];
             switch (relation) {
                 .argument => try bounds.lower.append(c.arena, generics.upperBound(reference)),
@@ -1763,7 +1926,8 @@ const MethodChecker = struct {
 
     fn declareParams(mc: *MethodChecker, params: []const ast.Param) Allocator.Error!void {
         for (params) |param| {
-            const param_type = mc.resolveType(param.type) catch object_type;
+            const declared = mc.resolveType(param.type) catch object_type;
+            const param_type = if (param.variadic) try mc.c.arrayOf(declared, 1) else declared;
             _ = try mc.declareLocal(param.name.text, param_type);
         }
         mc.param_count = @intCast(mc.locals.items.len);
@@ -1865,10 +2029,14 @@ const MethodChecker = struct {
     }
 
     fn outerThis(mc: *MethodChecker, span: ast.Span, target: ClassId, subject: []const u8) Error!*const tir.Expr {
+        return mc.enclosingInstance(span, target, subject, .inherited);
+    }
+
+    fn enclosingInstance(mc: *MethodChecker, span: ast.Span, target: ClassId, subject: []const u8, match: enum { inherited, exact }) Error!*const tir.Expr {
         if (mc.static_context) return mc.fail(span, "non-static {s} cannot be referenced from a static context", .{subject});
         var expr = try mc.makeExpr(span, mc.locals.items[0].type, .{ .local = 0 });
         var current = mc.class;
-        while (current != target and !mc.c.isSubclass(current, target)) {
+        while (current != target and (match == .exact or !mc.c.isSubclass(current, target))) {
             const closure = mc.c.classes.items[current].closure orelse
                 return mc.fail(span, "non-static {s} cannot be referenced from a static context", .{subject});
             const outer = closure.outer orelse
@@ -2027,6 +2195,7 @@ const MethodChecker = struct {
             .implicit = false,
             .library = false,
             .imports = lexical.imports,
+            .static_imports = lexical.static_imports,
             .source_text = lexical.source_text,
             .null_marked = lexical.null_marked,
         });
@@ -2042,6 +2211,7 @@ const MethodChecker = struct {
         try c.declareType(decl, source, lexical.package, mc.lexicalClass(), try mc.closureName(.local, decl.name.text));
         if (c.classes.items.len == id) return error.CheckError;
         c.classes.items[id].imports = lexical.imports;
+        c.classes.items[id].static_imports = lexical.static_imports;
         try mc.scope.append(c.arena, .{ .name = decl.name.text, .local = 0, .class = id });
         try c.resolveSupertypes(id);
         try mc.attachClosure(id, decl.span, decl.kind == .class and !decl.modifiers.flags.static, false);
@@ -2067,10 +2237,9 @@ const MethodChecker = struct {
         } else {
             const candidates = try mc.constructorsOf(super_id);
             const checked = try mc.checkArgumentsFor(candidates, new.arguments, super_type, &.{});
-            arguments = checked.arguments;
-            super_constructor = try mc.selectMethod(span, candidates, arguments, .{ .receiver = super_type, .pending = checked.pending }) orelse
-                return mc.fail(span, "no suitable constructor found for {s}({s})", .{ c.classes.items[super_id].name, try mc.argumentTypes(arguments) });
-            try mc.convertArguments(arguments, super_constructor.?.params);
+            super_constructor = try mc.selectMethod(span, candidates, checked.arguments, .{ .receiver = super_type, .pending = checked.pending }) orelse
+                return mc.fail(span, "no suitable constructor found for {s}({s})", .{ c.classes.items[super_id].name, try mc.argumentTypes(checked.arguments) });
+            arguments = try mc.passArguments(span, checked.arguments, super_constructor.?);
         }
         const id = try mc.syntheticClass(try mc.closureName(.anonymous, ""), if (is_interface) types.object_id else super_id, new.body.?);
         if (is_interface) {
@@ -2084,7 +2253,9 @@ const MethodChecker = struct {
             if (c.methods.items[method_id].kind == .constructor) break method_id;
         } else unreachable;
         c.method_decls.items[constructor_id] = .none;
-        c.methods.items[constructor_id].params = if (super_constructor) |chosen| chosen.params else &.{};
+        const passed_types = try c.arena.alloc(Type, arguments.len);
+        for (arguments, passed_types) |argument, *slot| slot.* = argument.type;
+        c.methods.items[constructor_id].params = passed_types;
         try c.checkClassWithin(id, mc);
         try mc.checkAnonymousConstructor(span, id, constructor_id, super_id, super_constructor);
         const hidden = try mc.closureArguments(span, id, null);
@@ -2256,7 +2427,7 @@ const MethodChecker = struct {
                 _ = try lm.declareLocal(name.text, param);
             },
             .typed => |params| for (params, functional.params) |param, expected| {
-                const declared = if (isVar(c, mc.class, param.type)) expected else try lm.resolveType(param.type);
+                const declared = if (try isVar(c, mc.class, param.type)) expected else try lm.resolveType(param.type);
                 if (!declared.eql(expected)) return mc.fail(param.name.span, "incompatible parameter types in lambda expression: expected {s}, found {s}", .{ try mc.typeName(expected), try mc.typeName(declared) });
                 _ = try lm.declareLocal(param.name.text, declared);
             },
@@ -2347,13 +2518,13 @@ const MethodChecker = struct {
             const context: CallContext = if (diamond) .{ .diamond = class_id } else .{ .receiver = created };
             const chosen = try rm.selectMethod(span, try rm.constructorsOf(class_id), params, context) orelse
                 return rm.fail(span, "no suitable constructor found for {s}({s})", .{ c.classes.items[class_id].name, try rm.argumentTypes(params) });
-            try rm.convertArguments(params, chosen.params);
+            const passed = try rm.passArguments(span, params, chosen);
             const created_type: Type = if (diamond) .{ .class = .{ .id = class_id, .args = chosen.class_args } } else created;
             const hidden = try rm.closureArguments(span, class_id, null);
             return rm.makeExpr(span, created_type, .{ .new_object = .{
                 .class = class_id,
                 .constructor = chosen.method,
-                .arguments = try std.mem.concat(c.arena, *const tir.Expr, &.{ hidden, params }),
+                .arguments = try std.mem.concat(c.arena, *const tir.Expr, &.{ hidden, passed }),
                 .runtime = if (c.classes.items[class_id].type_params.len > 0) try rm.runtimeType(span, created_type) else null,
             } });
         }
@@ -2390,7 +2561,7 @@ const MethodChecker = struct {
     fn finishCall(mc: *MethodChecker, span: ast.Span, chosen: Invocation, receiver: ?*const tir.Expr, arguments: []*const tir.Expr, super_call: bool) Error!*const tir.Expr {
         const method = mc.c.methods.items[chosen.method];
         if (method.kind != .static and receiver == null) return mc.fail(span, "non-static method {s} cannot be referenced from a static context", .{method.name});
-        try mc.convertArguments(arguments, chosen.params);
+        const passed = try mc.passArguments(span, arguments, chosen);
         const dispatch: tir.Dispatch = if (method.kind == .static)
             .static
         else if (super_call or method.private)
@@ -2403,7 +2574,7 @@ const MethodChecker = struct {
             .method = chosen.method,
             .dispatch = dispatch,
             .receiver = if (method.kind == .static) null else receiver,
-            .arguments = arguments,
+            .arguments = passed,
             .type_arguments = try mc.runtimeTypes(span, chosen.type_args),
         } });
     }
@@ -2493,12 +2664,12 @@ const MethodChecker = struct {
     }
 
     fn isThrowable(mc: *MethodChecker, t: Type) Allocator.Error!bool {
-        const throwable = mc.c.findClassByQualifiedName("java.lang.Throwable") orelse return false;
+        const throwable = try mc.c.findClassByQualifiedName("java.lang.Throwable") orelse return false;
         return t == .null or try mc.c.isSubtype(t, Type.of(throwable));
     }
 
     fn checkLocal(mc: *MethodChecker, local: ast.Local) Error![]const tir.Stmt {
-        const inferred = isVar(mc.c, mc.class, local.type);
+        const inferred = try isVar(mc.c, mc.class, local.type);
         const base: ?Type = if (inferred) null else try mc.resolveType(local.type);
         var inits: std.ArrayList(tir.Stmt) = .empty;
         for (local.declarators) |declarator| {
@@ -2611,7 +2782,7 @@ const MethodChecker = struct {
         const length = try mc.makeExpr(span, .int, .{ .array_length = array_ref });
         const condition = try mc.makeExpr(span, .boolean, .{ .binary = .{ .op = .less, .operand_type = .int, .lhs = index_ref, .rhs = length } });
         const update = try mc.makeExpr(span, .int, .{ .increment = .{ .target = .{ .local = index_local }, .delta = 1, .prefix = true } });
-        const declared = if (isVar(mc.c, mc.class, loop.type)) element_type else try mc.resolveType(loop.type);
+        const declared = if (try isVar(mc.c, mc.class, loop.type)) element_type else try mc.resolveType(loop.type);
         const element = try mc.makeExpr(span, element_type, .{ .index = .{ .array = array_ref, .index = index_ref } });
         const variable = try mc.declareLocal(loop.name.text, declared);
         const assigned = try mc.coerce(element, declared);
@@ -2633,7 +2804,7 @@ const MethodChecker = struct {
 
     fn checkForEachIterable(mc: *MethodChecker, span: ast.Span, target: tir.TargetId, loop: ast.ForEach, iterable: *const tir.Expr) Error!tir.Stmt {
         const c = mc.c;
-        const iterable_id = c.findClassByQualifiedName("java.lang.Iterable") orelse return mc.fail(span, "java.lang.Iterable is missing from the class library", .{});
+        const iterable_id = try c.findClassByQualifiedName("java.lang.Iterable") orelse return mc.fail(span, "java.lang.Iterable is missing from the class library", .{});
         const view = try c.asSuper(iterable.type, iterable_id) orelse
             return mc.fail(loop.iterable.span, "for-each not applicable to expression type {s}", .{try mc.typeName(iterable.type)});
         const iterator_method = c.findMethod(iterable_id, "iterator", &.{}).?;
@@ -2646,7 +2817,7 @@ const MethodChecker = struct {
         const start_iteration = try mc.makeExpr(span, iterator_type, .{ .call = .{ .method = iterator_method, .dispatch = .interface, .receiver = iterable, .arguments = &.{} } });
         const condition = try mc.makeExpr(span, .boolean, .{ .call = .{ .method = c.findMethod(iterator_id, "hasNext", &.{}).?, .dispatch = .interface, .receiver = iterator_ref, .arguments = &.{} } });
         const element = try mc.makeExpr(span, element_type, .{ .call = .{ .method = c.findMethod(iterator_id, "next", &.{}).?, .dispatch = .interface, .receiver = iterator_ref, .arguments = &.{} } });
-        const declared = if (isVar(c, mc.class, loop.type)) element_type else try mc.resolveType(loop.type);
+        const declared = if (try isVar(c, mc.class, loop.type)) element_type else try mc.resolveType(loop.type);
         const variable = try mc.declareLocal(loop.name.text, declared);
         const assigned = try mc.coerce(element, declared);
         const body = try mc.checkNestedStatement(loop.body);
@@ -2734,7 +2905,9 @@ const MethodChecker = struct {
     }
 
     fn checkSwitch(mc: *MethodChecker, span: ast.Span, switch_syntax: ast.Switch, is_expression: bool) Error!*const tir.Switch {
-        const selector = try mc.checkExpression(switch_syntax.selector);
+        const checked_selector = try mc.checkExpression(switch_syntax.selector);
+        const unboxes = if (mc.c.unboxedType(checked_selector.type)) |primitive| primitive.isIntegral() and primitive != .long and !hasPatternLabels(switch_syntax) else false;
+        const selector = if (unboxes) try mc.unbox(checked_selector) else checked_selector;
         const kind: tir.SwitchKind = if (selector.type.isIntegral() and selector.type != .long)
             .integral
         else if (MethodChecker.isString(selector.type))
@@ -2991,11 +3164,10 @@ const MethodChecker = struct {
     fn invokeConstructor(mc: *MethodChecker, span: ast.Span, class: ClassId, declared_arguments: []*const tir.Expr) Error!*const tir.Expr {
         const builder = mc.c.classes.items[mc.class];
         const hidden = if (class == mc.class) try mc.hiddenParamReads(span) else try mc.closureArguments(span, class, null);
-        const arguments = try std.mem.concat(mc.c.arena, *const tir.Expr, &.{ hidden, declared_arguments });
         const receiver: Type = if (class == mc.class) try mc.c.thisType(class) else builder.super_type orelse Type.of(class);
         const chosen = try mc.selectMethod(span, try mc.constructorsOf(class), declared_arguments, .{ .receiver = receiver }) orelse
             return mc.fail(span, "no suitable constructor found for {s}({s})", .{ mc.c.classes.items[class].name, try mc.argumentTypes(declared_arguments) });
-        try mc.convertArguments(arguments[hidden.len..], chosen.params);
+        const arguments = try std.mem.concat(mc.c.arena, *const tir.Expr, &.{ hidden, try mc.passArguments(span, declared_arguments, chosen) });
         const constructor = chosen.method;
         return mc.makeExpr(span, .void, .{ .call = .{
             .method = constructor,
@@ -3028,29 +3200,50 @@ const MethodChecker = struct {
             },
             .field => |member| {
                 const field = mc.c.fields.items[member.field];
+                try mc.requireFieldAccess(span, member.field);
                 if (field.static) return .{ .value = try mc.makeExpr(span, field.type, .{ .static_field = member.field }) };
                 const object = try mc.outerThis(span, member.class, try std.fmt.allocPrint(mc.c.arena, "variable {s}", .{name}));
                 return .{ .value = try mc.makeExpr(span, field.type, .{ .field = .{ .object = object, .field = member.field } }) };
             },
             .class => |id| return .{ .class = id },
         };
-        if (mc.c.findClass(mc.class, name)) |id| return .{ .class = id };
+        for (try mc.c.staticImportOwners(mc.lexicalClass(), name)) |owner| {
+            const field_id = mc.c.findField(owner, name) orelse continue;
+            const field = mc.c.fields.items[field_id];
+            if (!field.static) continue;
+            try mc.requireFieldAccess(span, field_id);
+            return .{ .value = try mc.makeExpr(span, field.type, .{ .static_field = field_id }) };
+        }
+        if (try mc.c.findClass(mc.class, name)) |id| return mc.classOperand(span, id);
         return .{ .package = name };
+    }
+
+    fn classOperand(mc: *MethodChecker, span: ast.Span, id: ClassId) Error!Operand {
+        const c = mc.c;
+        if (!c.canAccessClass(mc.class, id)) return mc.fail(span, "{s}", .{try c.classAccessProblem(mc.class, id)});
+        return .{ .class = id };
+    }
+
+    fn requireFieldAccess(mc: *MethodChecker, span: ast.Span, field_id: tir.FieldId) Error!void {
+        const field = mc.c.fields.items[field_id];
+        if (mc.c.canAccess(mc.class, field.owner, field.access)) return;
+        return mc.fail(span, "{s}", .{try mc.c.accessProblem(field.name, field.owner, field.access)});
     }
 
     fn resolveMember(mc: *MethodChecker, span: ast.Span, target: Operand, name: []const u8) Error!Operand {
         switch (target) {
             .class => |id| {
-                if (mc.c.findNested(id, name)) |nested| return .{ .class = nested };
+                if (mc.c.findNested(id, name)) |nested| return mc.classOperand(span, nested);
                 const field_id = mc.c.findField(id, name) orelse
                     return mc.fail(span, "cannot find symbol: {s}.{s}", .{ mc.c.classes.items[id].name, name });
+                try mc.requireFieldAccess(span, field_id);
                 const field = mc.c.fields.items[field_id];
                 if (!field.static) return mc.fail(span, "non-static variable {s} cannot be referenced from a static context", .{name});
                 return .{ .value = try mc.makeExpr(span, field.type, .{ .static_field = field_id }) };
             },
             .package => |package| {
                 const qualified = try std.fmt.allocPrint(mc.c.arena, "{s}.{s}", .{ package, name });
-                if (mc.c.findClassByQualifiedName(qualified)) |id| return .{ .class = id };
+                if (try mc.c.findClassByQualifiedName(qualified)) |id| return mc.classOperand(span, id);
                 return .{ .package = qualified };
             },
             .value => |object| {
@@ -3061,6 +3254,7 @@ const MethodChecker = struct {
                     return mc.fail(span, "cannot find symbol: {s} on {s}", .{ name, try mc.typeName(object.type) });
                 const field_id = mc.c.findField(class, name) orelse
                     return mc.fail(span, "cannot find symbol: {s}.{s}", .{ mc.c.classes.items[class].name, name });
+                try mc.requireFieldAccess(span, field_id);
                 const field = mc.c.fields.items[field_id];
                 if (field.static) return .{ .value = try mc.makeExpr(span, field.type, .{ .static_field = field_id }) };
                 const s = try mc.c.memberSubstitution(object.type, field.owner);
@@ -3083,7 +3277,7 @@ const MethodChecker = struct {
             .this => |qualifier| {
                 const outer = qualifier orelse return mc.thisExpr(span);
                 return switch (try mc.checkOperand(outer)) {
-                    .class => |id| mc.outerThis(span, id, "variable this"),
+                    .class => |id| mc.enclosingInstance(span, id, "variable this", .exact),
                     else => mc.fail(span, "qualified this needs a class name", .{}),
                 };
             },
@@ -3127,7 +3321,7 @@ const MethodChecker = struct {
         const id = created.class.id;
         const class = mc.c.classes.items[id];
         if (class.abstract) return mc.fail(span, "{s} is abstract; cannot be instantiated", .{class.name});
-        if (id == types.string_id) return mc.fail(span, "cannot instantiate {s} yet", .{class.name});
+        if (id == types.string_id) return mc.checkStringCreation(span, new.arguments);
         if (diamond and class.type_params.len == 0) return mc.fail(span, "cannot use '<>' with non-generic class {s}", .{class.name});
         if (explicit_outer != null and (class.closure == null or class.closure.?.outer == null)) {
             return mc.fail(span, "qualified new of static class {s}", .{class.name});
@@ -3141,15 +3335,23 @@ const MethodChecker = struct {
             .{ .receiver = created, .pending = checked.pending };
         const chosen = try mc.selectMethod(span, candidates, arguments, context) orelse
             return mc.fail(span, "no suitable constructor found for {s}({s})", .{ class.name, try mc.argumentTypes(arguments) });
-        try mc.convertArguments(arguments, chosen.params);
+        const passed = try mc.passArguments(span, arguments, chosen);
         const created_type: Type = if (diamond) .{ .class = .{ .id = id, .args = chosen.class_args } } else created;
         const hidden = try mc.closureArguments(span, id, explicit_outer);
         return mc.makeExpr(span, created_type, .{ .new_object = .{
             .class = id,
             .constructor = chosen.method,
-            .arguments = try std.mem.concat(mc.c.arena, *const tir.Expr, &.{ hidden, arguments }),
+            .arguments = try std.mem.concat(mc.c.arena, *const tir.Expr, &.{ hidden, passed }),
             .runtime = if (class.type_params.len > 0) try mc.runtimeType(span, created_type) else null,
         } });
+    }
+
+    fn checkStringCreation(mc: *MethodChecker, span: ast.Span, syntax: []const *const ast.Expr) Error!*const tir.Expr {
+        const candidates = try mc.collectMethods(types.string_id, "$new");
+        const checked = try mc.checkArgumentsFor(candidates, syntax, null, &.{});
+        const chosen = try mc.selectMethod(span, candidates, checked.arguments, .{ .pending = checked.pending, .trusted = true }) orelse
+            return mc.fail(span, "no suitable constructor found for String({s})", .{try mc.argumentTypes(checked.arguments)});
+        return mc.finishCall(span, chosen, null, checked.arguments, false);
     }
 
     fn memberClassOf(mc: *MethodChecker, outer: *const tir.Expr, syntax: ast.Type) Error!Type {
@@ -3256,10 +3458,12 @@ const MethodChecker = struct {
         switch (unary.op) {
             .pre_increment, .pre_decrement, .post_increment, .post_decrement => {
                 const variable = try mc.checkVariable(unary.operand);
-                if (!variable.type.isNumeric()) return mc.fail(span, "bad operand type {s} for {s}", .{ try mc.typeName(variable.type), @tagName(unary.op) });
+                const boxing = try mc.boxingFor(variable.type);
+                const arithmetic_type = if (boxing) |found| found.primitive else variable.type;
+                if (!arithmetic_type.isNumeric()) return mc.fail(span, "bad operand type {s} for {s}", .{ try mc.typeName(variable.type), @tagName(unary.op) });
                 const delta: i8 = if (unary.op == .pre_increment or unary.op == .post_increment) 1 else -1;
                 const prefix = unary.op == .pre_increment or unary.op == .pre_decrement;
-                return mc.makeExpr(span, variable.type, .{ .increment = .{ .target = variable.target, .delta = delta, .prefix = prefix } });
+                return mc.makeExpr(span, variable.type, .{ .increment = .{ .target = variable.target, .delta = delta, .prefix = prefix, .boxing = boxing } });
             },
             .negate => if (try mc.negatedLiteral(span, unary.operand)) |folded| return folded,
             else => {},
@@ -3398,22 +3602,29 @@ const MethodChecker = struct {
                 .concat = true,
             } });
         }
+        const boxing = try mc.boxingFor(variable.type);
+        const stored_type = if (boxing) |found| found.primitive else variable.type;
+        const operand = try mc.unboxed(value);
         const operation_type: Type = blk: {
             if (op.isShift()) {
-                if (!variable.type.isIntegral() or !value.type.isIntegral()) break :blk null;
-                break :blk variable.type.unaryPromoted();
+                if (!stored_type.isIntegral() or !operand.type.isIntegral()) break :blk null;
+                break :blk stored_type.unaryPromoted();
             }
-            if (variable.type == .boolean and value.type == .boolean and (op == .bit_and or op == .bit_or or op == .bit_xor)) break :blk .boolean;
-            if (!variable.type.isNumeric() or !value.type.isNumeric()) break :blk null;
-            break :blk Type.binaryPromoted(variable.type, value.type);
+            if (stored_type == .boolean and operand.type == .boolean and (op == .bit_and or op == .bit_or or op == .bit_xor)) break :blk .boolean;
+            if (!stored_type.isNumeric() or !operand.type.isNumeric()) break :blk null;
+            break :blk Type.binaryPromoted(stored_type, operand.type);
         } orelse return mc.fail(span, "bad operand types for compound assignment: {s} and {s}", .{ try mc.typeName(variable.type), try mc.typeName(value.type) });
-        const converted = try mc.convert(value, if (op.isShift()) .int else operation_type);
+        if (boxing != null and !operation_type.eql(stored_type)) {
+            return mc.fail(span, "incompatible types: {s} cannot be converted to {s}", .{ try mc.typeName(operation_type), try mc.typeName(variable.type) });
+        }
+        const converted = try mc.convert(operand, if (op.isShift()) .int else operation_type);
         return mc.makeExpr(span, variable.type, .{ .compound_assign = .{
             .target = variable.target,
             .op = op,
             .operation_type = operation_type,
             .value = converted,
             .concat = false,
+            .boxing = boxing,
         } });
     }
 
@@ -3464,7 +3675,7 @@ const MethodChecker = struct {
         const target = try c.resolveTypeWith(mc.class, mc.type_params, syntax, .wildcards);
         if (target.isPrimitive() or target == .void) return mc.fail(span, "primitive class literals aren't supported yet", .{});
         if (hasTypeVars(target) and !mc.superset()) return mc.fail(span, "{s}.class needs a .javai file", .{try mc.typeName(target)});
-        const class_id = c.findClassByQualifiedName("java.lang.Class") orelse return mc.fail(span, "java.lang.Class is missing", .{});
+        const class_id = try c.findClassByQualifiedName("java.lang.Class") orelse return mc.fail(span, "java.lang.Class is missing", .{});
         const erased = if (hasTypeVars(target)) target else try c.erasureWithWildcards(target);
         const literal_type: Type = .{ .class = .{ .id = class_id, .args = try c.arena.dupe(Type, &.{erased}) } };
         return mc.makeExpr(span, literal_type, .{ .class_literal = try mc.runtimeType(span, erased) });
@@ -3513,6 +3724,19 @@ const MethodChecker = struct {
             lexical_depth += 1;
             candidates = try mc.collectMethods(class, invocation.name.text);
         }
+        if (candidates.len == 0 and search_enclosing) {
+            var imported: std.ArrayList(tir.MethodId) = .empty;
+            for (try mc.c.staticImportOwners(mc.lexicalClass(), invocation.name.text)) |owner| {
+                for (try mc.collectMethods(owner, invocation.name.text)) |method_id| {
+                    if (mc.c.methods.items[method_id].kind == .static) try imported.append(mc.c.arena, method_id);
+                }
+            }
+            if (imported.items.len > 0) {
+                candidates = imported.items;
+                search_enclosing = false;
+                class = mc.c.methods.items[imported.items[0]].owner;
+            }
+        }
         const scope_receiver = receiver_type orelse if (search_enclosing) try mc.c.thisType(class) else null;
         const checked = try mc.checkArgumentsFor(candidates, invocation.arguments, scope_receiver, &.{});
         const arguments = checked.arguments;
@@ -3523,7 +3747,7 @@ const MethodChecker = struct {
             receiver = try mc.outerThis(span, class, try std.fmt.allocPrint(mc.c.arena, "method {s}", .{method.name}));
         }
         if (super_call and method.abstract) return mc.fail(span, "abstract method {s} cannot be accessed directly", .{method.name});
-        try mc.convertArguments(arguments, chosen.params);
+        const passed = try mc.passArguments(span, arguments, chosen);
         const dispatch: tir.Dispatch = if (method.kind == .static)
             .static
         else if (super_call or method.private)
@@ -3536,7 +3760,7 @@ const MethodChecker = struct {
             .method = chosen.method,
             .dispatch = dispatch,
             .receiver = if (method.kind == .static) null else receiver,
-            .arguments = arguments,
+            .arguments = passed,
             .type_arguments = try mc.runtimeTypes(span, chosen.type_args),
         } });
     }
@@ -3621,7 +3845,7 @@ const MethodChecker = struct {
         return false;
     }
 
-    const Phase = enum { strict, loose };
+    const Phase = enum { strict, loose, variable };
 
     const CallContext = struct {
         receiver: ?Type = null,
@@ -3629,6 +3853,7 @@ const MethodChecker = struct {
         expected: ?Type = null,
         diamond: ?ClassId = null,
         pending: []const ?*const ast.Expr = &.{},
+        trusted: bool = false,
 
         fn hasPending(context: CallContext) bool {
             for (context.pending) |entry| if (entry != null) return true;
@@ -3643,10 +3868,31 @@ const MethodChecker = struct {
         class_args: []const Type = &.{},
         type_args: []const Type = &.{},
         phase: Phase = .strict,
+        variadic_element: Type = .void,
     };
 
     fn selectMethod(mc: *MethodChecker, span: ast.Span, candidates: []const tir.MethodId, arguments: []*const tir.Expr, context: CallContext) Error!?Invocation {
-        for ([_]Phase{ .strict, .loose }) |phase| {
+        const c = mc.c;
+        if (context.trusted or c.classes.items[mc.class].library) return mc.selectAmong(span, candidates, arguments, context);
+        var visible: std.ArrayList(tir.MethodId) = .empty;
+        for (candidates) |method_id| {
+            const method = c.methods.items[method_id];
+            if (c.canAccess(mc.class, method.owner, method.access)) try visible.append(c.arena, method_id);
+        }
+        if (try mc.selectAmong(span, visible.items, arguments, context)) |found| return found;
+        if (visible.items.len == candidates.len) return null;
+        const hidden = try mc.selectAmong(span, candidates, arguments, context) orelse return null;
+        const method = c.methods.items[hidden.method];
+        var signature: std.ArrayList(u8) = .empty;
+        const shown_name = if (method.kind == .constructor) c.classes.items[method.owner].name else method.name;
+        try signature.print(c.arena, "{s}(", .{shown_name});
+        for (method.params, 0..) |param, index| try signature.print(c.arena, "{s}{s}", .{ if (index > 0) "," else "", try mc.typeName(param) });
+        try signature.append(c.arena, ')');
+        return mc.fail(span, "{s}", .{try c.accessProblem(signature.items, method.owner, method.access)});
+    }
+
+    fn selectAmong(mc: *MethodChecker, span: ast.Span, candidates: []const tir.MethodId, arguments: []*const tir.Expr, context: CallContext) Error!?Invocation {
+        for ([_]Phase{ .strict, .loose, .variable }) |phase| {
             var applicable: std.ArrayList(Invocation) = .empty;
             for (candidates) |method_id| {
                 if (try mc.instantiate(method_id, arguments, context, phase, false)) |found| try applicable.append(mc.c.arena, found);
@@ -3669,12 +3915,13 @@ const MethodChecker = struct {
     fn instantiate(mc: *MethodChecker, method_id: tir.MethodId, arguments: []*const tir.Expr, context: CallContext, phase: Phase, complete: bool) Error!?Invocation {
         const c = mc.c;
         const method = c.methods.items[method_id];
-        if (method.params.len != arguments.len) return null;
+        const declared = if (phase == .variable) try c.expandVariadic(method, arguments.len) orelse return null else method.params;
+        if (declared.len != arguments.len) return null;
         const fixed: Substitution = if (context.diamond == null and context.receiver != null and method.kind != .static)
             try c.memberSubstitution(context.receiver.?, method.owner)
         else
             .empty;
-        const params = try generics.substituteAll(c.arena, method.params, fixed);
+        const params = try generics.substituteAll(c.arena, declared, fixed);
         const return_type = try generics.substitute(c.arena, method.return_type, fixed);
         const class_vars: []const *const TypeVar = if (context.diamond) |id| c.classes.items[id].type_params else &.{};
         const vars = try std.mem.concat(c.arena, *const TypeVar, &.{ method.type_params, class_vars });
@@ -3732,6 +3979,10 @@ const MethodChecker = struct {
             .class_args = class_args,
             .type_args = if (method.type_params.len > 0 and s.args.len >= method.type_params.len) s.args[0..method.type_params.len] else &.{},
             .phase = phase,
+            .variadic_element = if (phase == .variable)
+                generics.lowerBound(try generics.substitute(c.arena, try generics.substitute(c.arena, method.params[method.params.len - 1].array.*, fixed), s))
+            else
+                .void,
         };
     }
 
@@ -3745,7 +3996,7 @@ const MethodChecker = struct {
         if (try mc.c.invocationConvertible(from, to)) return true;
         if (phase == .strict) return false;
         if (from.isPrimitive() and to.isReference()) {
-            const boxed = mc.c.boxedType(from) orelse return false;
+            const boxed = (try mc.c.boxedType(from)) orelse return false;
             return mc.c.isSubtype(boxed, to);
         }
         if (to.isPrimitive()) {
@@ -3775,6 +4026,15 @@ const MethodChecker = struct {
         for (arguments, params) |*argument, param| argument.* = try mc.convertForInvocation(argument.*, param);
     }
 
+    fn passArguments(mc: *MethodChecker, span: ast.Span, arguments: []*const tir.Expr, chosen: Invocation) Error![]*const tir.Expr {
+        try mc.convertArguments(arguments, chosen.params);
+        if (chosen.phase != .variable) return arguments;
+        const fixed_count = mc.c.methods.items[chosen.method].params.len - 1;
+        const array_type = try mc.c.arrayOf(try mc.c.erasure(chosen.variadic_element), 1);
+        const packed_array = try mc.makeExpr(span, array_type, .{ .array_literal = arguments[fixed_count..] });
+        return std.mem.concat(mc.c.arena, *const tir.Expr, &.{ arguments[0..fixed_count], &.{packed_array} });
+    }
+
     fn convertForInvocation(mc: *MethodChecker, value: *const tir.Expr, target: Type) Error!*const tir.Expr {
         if (value.type.isPrimitive() and target.isPrimitive()) return mc.convert(value, target);
         if (value.type.isPrimitive() and target.isReference()) return mc.box(value);
@@ -3782,8 +4042,20 @@ const MethodChecker = struct {
         return value;
     }
 
+    fn boxingFor(mc: *MethodChecker, boxed: Type) Error!?tir.Boxing {
+        const primitive = mc.c.unboxedType(boxed) orelse return null;
+        const name = try std.fmt.allocPrint(mc.c.arena, "{s}Value", .{@tagName(primitive)});
+        const unbox_method = mc.c.findMethod(boxed.class.id, name, &.{}) orelse
+            return mc.fail(.{ .start = 0, .end = 0 }, "{s}.{s} is missing from the class library", .{ try mc.typeName(boxed), name });
+        const box_method = mc.c.findMethod(boxed.class.id, "valueOf", &.{primitive}) orelse
+            return mc.fail(.{ .start = 0, .end = 0 }, "{s}.valueOf is missing from the class library", .{try mc.typeName(boxed)});
+        try mc.c.reachMethod(unbox_method);
+        try mc.c.reachMethod(box_method);
+        return .{ .primitive = primitive, .unbox = unbox_method, .box = box_method };
+    }
+
     fn box(mc: *MethodChecker, value: *const tir.Expr) Error!*const tir.Expr {
-        const boxed = mc.c.boxedType(value.type) orelse return mc.fail(value.span, "cannot box {s}", .{try mc.typeName(value.type)});
+        const boxed = (try mc.c.boxedType(value.type)) orelse return mc.fail(value.span, "cannot box {s}", .{try mc.typeName(value.type)});
         const method_id = mc.c.findMethod(boxed.class.id, "valueOf", &.{value.type}) orelse
             return mc.fail(value.span, "{s}.valueOf is missing from the class library", .{try mc.typeName(boxed)});
         const arguments = try mc.c.arena.dupe(*const tir.Expr, &.{value});
@@ -3811,7 +4083,7 @@ const MethodChecker = struct {
                     if (narrowedConstant(value, primitive)) |constant| return mc.box(try mc.makeExpr(value.span, primitive, .{ .constant = constant }));
                 }
             }
-            if (mc.c.boxedType(value.type)) |boxed| {
+            if (try mc.c.boxedType(value.type)) |boxed| {
                 if (try mc.c.isSubtype(boxed, target)) return mc.box(value);
             }
         }
@@ -3902,6 +4174,24 @@ fn isObjectMethod(method: tir.Method) bool {
     return method.params.len == 1 and std.mem.eql(u8, method.name, "equals") and method.params[0].isClass(types.object_id);
 }
 
+fn hasPatternLabels(switch_syntax: ast.Switch) bool {
+    for (switch_syntax.cases) |case| for (case.labels) |label| {
+        if (label == .pattern) return true;
+    };
+    return false;
+}
+
+fn memberAccess(flags: ast.Modifiers.Flags, in_interface: bool) tir.Access {
+    if (flags.public or in_interface) return .public;
+    if (flags.protected) return .protected;
+    if (flags.private) return .private;
+    return .package;
+}
+
+fn isVariadic(params: []const ast.Param) bool {
+    return params.len > 0 and params[params.len - 1].variadic;
+}
+
 fn isDiamond(syntax: ast.Type) bool {
     if (syntax.kind != .named) return false;
     const segments = syntax.kind.named;
@@ -3916,9 +4206,9 @@ fn declaresMethod(decl: *const ast.TypeDecl, name: []const u8, param_count: usiz
     return false;
 }
 
-fn isVar(c: *const Checker, context: ClassId, syntax: ast.Type) bool {
+fn isVar(c: *Checker, context: ClassId, syntax: ast.Type) Allocator.Error!bool {
     return syntax.kind == .named and syntax.kind.named.len == 1 and
-        std.mem.eql(u8, syntax.kind.named[0].name.text, "var") and c.findClass(context, "var") == null;
+        std.mem.eql(u8, syntax.kind.named[0].name.text, "var") and try c.findClass(context, "var") == null;
 }
 
 fn conditionalNumericType(then: *const tir.Expr, otherwise: *const tir.Expr) Type {
@@ -4069,13 +4359,13 @@ fn sameTypes(a: []const Type, b: []const Type) bool {
 
 fn checkWithLibrary(arena: Allocator, user_source: ?[]const u8, scope: Scope) !Result {
     var sources: std.ArrayList(Source) = .empty;
-    for (library.files) |file| {
-        const parsed = try parser.parse(arena, file.source);
-        try std.testing.expectEqual(0, parsed.diagnostics.len);
-        try sources.append(arena, .{ .path = file.path, .unit = parsed.unit, .library = true, .text = file.source });
-    }
     if (user_source) |text| try sources.append(arena, .{ .path = "Main.java", .unit = (try parser.parse(arena, text)).unit, .text = text });
     return check(arena, sources.items, scope);
+}
+
+fn hasClass(program: tir.Program, binary_name: []const u8) bool {
+    for (program.classes) |class| if (std.mem.eql(u8, class.binary_name, binary_name)) return true;
+    return false;
 }
 
 fn findMethod(program: tir.Program, class_name: []const u8, method_name: []const u8, params: []const Type) tir.Method {
@@ -4094,7 +4384,8 @@ test "library bodies are checked only when user code can reach them" {
     try std.testing.expect(findMethod(result.program, "java.io.PrintStream", "println", &.{.int}).body == .code);
     try std.testing.expect(findMethod(result.program, "java.io.PrintStream", "print", &.{.int}).body == .code);
     try std.testing.expect(findMethod(result.program, "java.io.PrintStream", "println", &.{.double}).body == .unchecked);
-    try std.testing.expect(findMethod(result.program, "java.lang.Math", "abs", &.{.int}).body == .unchecked);
+    try std.testing.expect(!hasClass(result.program, "java.lang.Math"));
+    try std.testing.expect(!hasClass(result.program, "java.util.Comparator"));
     try std.testing.expect(findMethod(result.program, "java.lang.Throwable", "toString", &.{}).body == .code);
 }
 

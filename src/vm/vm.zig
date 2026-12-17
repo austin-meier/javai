@@ -724,7 +724,7 @@ pub const Vm = struct {
         return vm.heap.arrayElements(ref) + @as(usize, @intCast(position)) * size;
     }
 
-    fn newArray(vm: *Vm, class: u32, length: i32) Error!u64 {
+    pub fn newArray(vm: *Vm, class: u32, length: i32) Error!u64 {
         if (length < 0) return vm.throwKind(vm.program.well_known.negative_array_size_exception, "{d}", .{length});
         return try vm.heap.allocateArray(class, @intCast(length), vm.classes.items[class].element.?.size());
     }

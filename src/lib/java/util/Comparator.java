@@ -1,15 +1,5 @@
 package java.util;
 
-public interface Iterator<E> {
-    boolean hasNext();
-
-    E next();
-
-    default void remove() {
-        throw new UnsupportedOperationException("remove");
-    }
-}
-
 public interface Comparator<T> {
     int compare(T first, T second);
 

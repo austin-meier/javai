@@ -486,8 +486,11 @@ differential test for the native one.
 **Startup cost, and how it gets paid.** Compiling the library every run costs startup time and
 grows with the library. In order:
 
-1. **Lazy checking.** Parse everything, but only check and lower a method body the first time
-   something calls it. Most of the library is never touched by any given program.
+1. **Lazy loading and lazy checking.** Each top-level library class lives in its own file
+   (`src/lib/java/util/HashMap.java`, JDK layout), and `src/library.zig` indexes them by binary
+   name at build time. A class is parsed and declared the first time a name resolves to it, and a
+   method body is checked only once something can call it. It's the JVM's own model: Hello
+   touches 28 of the 81 library classes, and adding a class costs nothing until a program uses it.
 2. **A precompiled library baked into the binary.** `build.zig` runs javai over the library and
    embeds the result. This is the deploy image design, applied to the library first.
 3. **Intrinsics** for the hot paths where interpretation is too slow.
@@ -731,19 +734,21 @@ programs (a JSON parser first) directly in javai.
 
 ## Known gaps
 
-Things javai gets wrong or refuses today that step 3 (generics, closures, reification, JSpecify)
-won't touch. Anything step 3 does cover (inner and anonymous classes, lambdas, `new T[]`,
-`List<int>`, null checks) isn't listed. When a gap gets fixed, delete its row.
+Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 
 | Gap | What happens today | Planned fix |
 | --- | --- | --- |
-| `++`, `--`, `+=` on a boxed variable (`Integer count; count++`) | Checker error | Step 4, core library |
-| `switch` on a boxed selector (`Integer`, `Character`) | Checker error | Step 4 |
-| Varargs (`String.format`, `List.of(a, b, c)`) | Checker error | Step 4, the library needs it |
-| `new String(...)` | Checker error, since String's layout isn't an ordinary object | Step 4 |
-| Record `hashCode` with `float`/`double` components | Doesn't match the JDK's hash | Step 4, now that `Double.hashCode` exists |
-| Access modifiers | Parsed but not enforced, so `private` library helpers are callable | Step 4, before the library gets big |
-| Static imports, imports of nested classes | Ignored, so the name isn't found | Step 4 |
+| Library classes that don't exist yet: `TreeMap`, `TreeSet`, `ArrayDeque`, `LinkedList`, `PriorityQueue`, `Optional`, `Random`, streams, `java.util.regex` | `cannot find class` | As real code asks for them, ported with JDK golden tests |
+| `String.split` takes literal patterns and `\\s+` only | Any other regex throws `UnsupportedOperationException` | With `java.util.regex` |
+| `String.format` covers `%s %d %f %e %x %o %c %b %h %n %%` with width, precision and the `-0+ ,(` flags | `%g`, `%a`, dates and `Locale` throw `UnknownFormatConversionException` | When real code asks |
+| Sorting by natural order without a `Comparator` (`list.sort(null)`) | Throws `UnsupportedOperationException`, since there's no way to call `compareTo` on an `Object` without raw types | Needs an intrinsic |
+| A few library signatures are tighter than the JDK's: `Arrays.sort(T[])` and `Collections.max` need `T extends Comparable<? super T>`, `Collections.reverse` and `swap` take `List<T>` | Rare calls the JDK accepts get rejected | When the checker handles intersection bounds and wildcard capture |
+| `HashMap` bins never become trees | Order inside a bin with 8 or more colliding keys can differ from the JDK, whose own order there depends on identity hashes | Not scheduled |
+| `Set.of` and `Map.of` iterate in insertion order | The JDK randomizes this order per run, so no program can depend on it | Deliberate |
+| `Collections.unmodifiableList` copies | Later changes to the source list don't show through | When something needs the live view |
+| `Math.sin`, `log` and friends use Zig's math, not fdlibm | The last bit can differ from `StrictMath` | Port fdlibm if a golden test trips on it |
+| Iterating `entrySet()` builds a generic view per entry | About 430 ns an entry, mostly the `instantiate` lookup | Cache instantiations per call site |
+| Library code isn't access checked | Only user code gets `private`/package/`protected` errors, so the library can share helpers across packages the way the JDK does with internal APIs | Deliberate |
 | Explicit type arguments aren't checked against bounds | `Box<Foo>` passes even if `Foo` breaks `T`'s bound | Before `javai check` ships |
 | Inference picks a common superclass, never a shared interface | `List.of(1, "a")` infers `Object` where javac infers an intersection | When real code trips on it |
 | Wildcard capture is approximated | A few javac-legal calls through wildcards get rejected | See the wildcard open question |
@@ -768,8 +773,6 @@ won't touch. Anything step 3 does cover (inner and anonymous classes, lambdas, `
 | Non-null fields aren't checked for initialization in constructors | A `@NullMarked` field can still be read as null before it's assigned | Not scheduled |
 | `@NullMarked` on a package (`package-info.java`) or module | Not recognized, so mark classes instead | Not scheduled |
 | Field narrowing survives method calls | `if (this.f != null) { reset(); f.use(); }` isn't flagged, same tradeoff NullAway makes | Deliberate for now |
-| The class library has no nullness annotations | `Map.get` and friends read as unspecified | Step 4, annotate as the collections land |
-| The whole class library is parsed on every run | Hello takes about 1.9 ms and grows with the library | The startup image, milestone 8 |
 
 ## Open questions
 

@@ -26,6 +26,7 @@ pub const Class = struct {
     superclass: ?ClassId,
     interfaces: []const ClassId,
     source_path: ?[]const u8,
+    library: bool = false,
     methods: []const MethodId,
     fields: []const FieldId,
     static_init: ?MethodId,
@@ -82,6 +83,8 @@ pub const Method = struct {
     overrides: []const MethodId = &.{},
     return_nullness: Nullness = .unspecified,
     param_nullness: []const Nullness = &.{},
+    variadic: bool = false,
+    access: Access = .public,
 
     pub fn isStatic(method: Method) bool {
         return method.kind == .static;
@@ -108,12 +111,15 @@ pub const Local = struct {
 
 pub const Nullness = enum { unspecified, nullable, non_null };
 
+pub const Access = enum { public, protected, package, private };
+
 pub const Field = struct {
     name: []const u8,
     owner: ClassId,
     type: Type,
     static: bool,
     nullness: Nullness = .unspecified,
+    access: Access = .public,
     span: Span,
 };
 
@@ -328,18 +334,26 @@ pub const Assign = struct {
     value: *const Expr,
 };
 
+pub const Boxing = struct {
+    primitive: Type,
+    unbox: MethodId,
+    box: MethodId,
+};
+
 pub const CompoundAssign = struct {
     target: Target,
     op: BinaryOp,
     operation_type: Type,
     value: *const Expr,
     concat: bool,
+    boxing: ?Boxing = null,
 };
 
 pub const Increment = struct {
     target: Target,
     delta: i8,
     prefix: bool,
+    boxing: ?Boxing = null,
 };
 
 pub const Dispatch = enum { static, special, virtual, interface };

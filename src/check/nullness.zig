@@ -440,7 +440,9 @@ const Analyzer = struct {
                     } else try a.dereference(receiver, state);
                 }
                 try a.arguments(invocation.method, invocation.arguments, state);
-                return Fact.of(a.program.methods[invocation.method].return_nullness);
+                const callee = a.program.methods[invocation.method];
+                if (!a.marked and a.program.classes[callee.owner].library) return .unknown;
+                return Fact.of(callee.return_nullness);
             },
             .new_object => |new| {
                 try a.arguments(new.constructor, new.arguments, state);
