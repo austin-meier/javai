@@ -257,6 +257,13 @@ pub const Class = struct {
     args: []const u32 = &.{},
     bindings: []const Binding = &.{},
     templates: []const VarTemplate = &.{},
+    frame: Frame = .own,
+};
+
+pub const Frame = union(enum) {
+    own,
+    hidden,
+    lambda: struct { class: []const u8, method: []const u8 },
 };
 
 pub const Binding = struct {
@@ -296,6 +303,7 @@ pub const WellKnown = struct {
     int_array_class: u32,
     string_array_class: u32,
     describe_function: u32,
+    trace_function: u32,
     class_class: u32,
     class_id_offset: u32,
 };

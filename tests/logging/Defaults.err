@@ -1,0 +1,23 @@
+TIME Defaults main
+INFO: hello
+TIME Defaults main
+SEVERE: from a supplier
+TIME Defaults$Worker run
+INFO: working
+TIME Defaults$Worker run
+WARNING: slow: 1,234 ms for job
+TIME Defaults lambda$main$1
+WARNING: inside a lambda
+TIME Defaults main
+SEVERE: failed
+java.lang.IllegalStateException: boom
+	at Defaults.main(Defaults.java:21)
+Caused by: java.lang.RuntimeException: root
+	... 1 more
+
+TIME Explicit method
+INFO: with an explicit source
+TIME Defaults main
+INFO: root
+TIME Defaults main
+INFO: anonymous

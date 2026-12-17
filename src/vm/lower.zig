@@ -190,6 +190,7 @@ const Lowering = struct {
         }
 
         l.classes.items[id] = .{
+            .frame = try l.frameOf(class),
             .name = class.binary_name,
             .simple_name = class.name,
             .source_path = class.source_path,
@@ -312,6 +313,21 @@ const Lowering = struct {
         }
     }
 
+    fn frameOf(l: *Lowering, class: tir.Class) Allocator.Error!bytecode.Frame {
+        const lambda = class.lambda orelse return .own;
+        if (lambda.reference) return .hidden;
+        var earlier: std.ArrayList(u32) = .empty;
+        for (l.program.classes) |other| {
+            const sibling = other.lambda orelse continue;
+            if (sibling.reference or sibling.outer != lambda.outer or !std.mem.eql(u8, sibling.method, lambda.method)) continue;
+            if (sibling.offset < lambda.offset and std.mem.indexOfScalar(u32, earlier.items, sibling.offset) == null) try earlier.append(l.arena, sibling.offset);
+        }
+        return .{ .lambda = .{
+            .class = l.program.classes[lambda.outer].binary_name,
+            .method = try std.fmt.allocPrint(l.arena, "lambda${s}${d}", .{ lambda.method, earlier.items.len }),
+        } };
+    }
+
     fn arrayClass(l: *Lowering, element: Type) Allocator.Error!u32 {
         const name = try std.fmt.allocPrint(l.arena, "[{s}", .{try l.descriptor(element)});
         if (l.array_classes.get(name)) |existing| return existing;
@@ -376,6 +392,7 @@ const Lowering = struct {
             .int_array_class = try l.arrayClass(.int),
             .string_array_class = try l.arrayClass(Type.of(types.string_id)),
             .describe_function = l.methodNamed(l.classNamed("java.lang.JavaiRuntime"), "describe"),
+            .trace_function = l.methodNamed(l.classNamed("java.lang.JavaiRuntime"), "trace"),
             .class_class = class_class,
             .class_id_offset = l.fieldOffset(class_class, "id"),
         };

@@ -1,7 +1,7 @@
 const std = @import("std");
 const javai = @import("javai");
 
-const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "ObjectBasics", "ArrayBasics", "Exceptions", "Switches", "EnumsRecords", "Garbage", "Generics", "Closures", "NestedClasses", "Reified", "Varargs", "CollectionsDemo", "HashOrder", "Boxing", "StaticImports", "NumberText", "FormatFuzz", "Patterns", "JsonParser", "JsonRoundTrip", "AssertionMessages", "CodePoints", "EnumBodies", "Resources", "PortedCollections", "TargetTyping", "Cloning" };
+const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "ObjectBasics", "ArrayBasics", "Exceptions", "Switches", "EnumsRecords", "Garbage", "Generics", "Closures", "NestedClasses", "Reified", "Varargs", "CollectionsDemo", "HashOrder", "Boxing", "StaticImports", "NumberText", "FormatFuzz", "Patterns", "JsonParser", "JsonRoundTrip", "AssertionMessages", "CodePoints", "EnumBodies", "Resources", "PortedCollections", "TargetTyping", "Cloning", "Logging", "Traces", "LambdaFrames" };
 
 const superset_programs = [_][]const u8{ "Superset", "PrimitiveGenerics", "SpecializedClasses", "SpecializedMethods", "JsonEncode", "ComptimeTypes", "ComptimeValues", "ComptimeParameters", "JsonMarked" };
 
@@ -89,6 +89,51 @@ test "uncaught exceptions print a stack trace and exit with 1" {
             "\tat Divide.main(Divide.java:5)\n",
         result.err,
     );
+}
+
+test "uncaught exceptions show their causes like the JDK" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try runProgram(arena.allocator(), "Wrap.java",
+        \\class Wrap {
+        \\    static void inner() { throw new IllegalStateException("inner"); }
+        \\    static void outer() {
+        \\        try { inner(); } catch (IllegalStateException e) { throw new RuntimeException("outer", e); }
+        \\    }
+        \\    public static void main(String[] args) {
+        \\        Runnable run = () -> outer();
+        \\        run.run();
+        \\    }
+        \\}
+    );
+    try std.testing.expectEqual(@as(u8, 1), result.exit_code);
+    try std.testing.expectEqualStrings(
+        "Exception in thread \"main\" java.lang.RuntimeException: outer\n" ++
+            "\tat Wrap.outer(Wrap.java:4)\n" ++
+            "\tat Wrap.lambda$main$0(Wrap.java:7)\n" ++
+            "\tat Wrap.main(Wrap.java:8)\n" ++
+            "Caused by: java.lang.IllegalStateException: inner\n" ++
+            "\tat Wrap.inner(Wrap.java:2)\n" ++
+            "\t... 3 more\n",
+        result.err,
+    );
+}
+
+test "logging prints the JDK's default format on stderr" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const result = try runProgram(arena, "Defaults.java", @embedFile("logging/Defaults.java"));
+    try std.testing.expectEqual(@as(u8, 0), result.exit_code);
+    var masked: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, result.err, '\n');
+    while (lines.next()) |line| {
+        const stamped = line.len > 12 and std.ascii.isUpper(line[0]) and line[3] == ' ' and line[6] == ',' and
+            (std.mem.indexOf(u8, line, " AM ") != null or std.mem.indexOf(u8, line, " PM ") != null);
+        const rest = if (stamped) line[std.mem.indexOf(u8, line, "M ").? + 2 ..] else line;
+        try masked.print(arena, "{s}{s}\n", .{ if (stamped) "TIME " else "", rest });
+    }
+    try std.testing.expectEqualStrings(@embedFile("logging/Defaults.err"), masked.items[0 .. masked.items.len - 1]);
 }
 
 test "user code can't reach private and package-private library members" {

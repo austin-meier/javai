@@ -1,0 +1,33 @@
+a.b a true true
+null INFO true false
+a.b.c INFO plain @Logging.main
+a.b.c FINE now visible @Logging.main
+a.b.c INFO one 1,234,567 two -9,876.543 three x @Logging.main
+a.b.c INFO quoted {0} and it's arg @Logging.main
+a.b.c INFO no digits {here} @Logging.main
+a.b.c INFO missing {3} and null null @Logging.main
+a.b.c INFO 2 and 2.5 @Logging.main
+a.b.c WARNING failure @Logging.main !bad
+a.b.c INFO explicit @Somewhere.else
+a.b.c FINER ENTRY 1 two @Klass.method
+a.b.c FINER RETURN 3 @Klass.method
+a.b.c FINER THROW @Klass.method !thrown
+a.b.c WARNING from a helper @Logging.helper
+a.b.c INFO lazy @Logging.lambda$main$0
+a.b.c INFO public @Logging.main
+a.b.c WARNING at the handler @Logging.main
+WARNING INFO 850 850 true
+Bad level "LOUD"
+null CONFIG true 3
+global a.b null
+<head>
+[Logging main
+INFO: first
+[Logging main
+SEVERE: with a cause
+java.lang.RuntimeException: outer
+	at Logging.main(Logging.java:106)
+Caused by: java.lang.Error: inner
+	... 1 more
+
+<tail>

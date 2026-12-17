@@ -2,9 +2,16 @@
   "repository": "https://github.com/konsoletyper/teavm",
   "commit": "630bd7c60a09084fe62d6dc27bc9ba491632e481",
   "classes": [
+    "java.io.Flushable",
+    "java.io.OutputStream",
+    "java.io.PrintWriter",
+    "java.io.StringWriter",
+    "java.io.UnsupportedEncodingException",
+    "java.io.Writer",
     "java.lang.Appendable",
     "java.lang.AssertionError",
     "java.lang.CloneNotSupportedException",
+    "java.lang.StackTraceElement",
     "java.util.AbstractQueue",
     "java.util.ArrayDeque",
     "java.util.Comparator",
@@ -98,6 +105,22 @@
       [
         "    public AssertionError(Object message) {\n        super(String.valueOf(message));\n    }",
         "    public AssertionError(Object message) {\n        super(String.valueOf(message));\n        if (message instanceof Throwable throwable) initCause(throwable);\n    }"
+      ]
+    ],
+    "java.io.PrintWriter": [
+      [
+        "new Formatter(this, l).format(format, args);",
+        "write(String.format(format, args));"
+      ]
+    ],
+    "java.lang.StackTraceElement": [
+      [
+        "    @Override\n    public int hashCode() {\n        return Objects.hash(declaringClass, methodName, fileName, lineNumber);\n    }\n\n    @Override\n    public boolean equals(Object obj) {\n        if (this == obj) {\n            return true;\n        }\n        if (!(obj instanceof StackTraceElement)) {\n            return false;\n        }\n        StackTraceElement other = (StackTraceElement) obj;\n        return Objects.equals(declaringClass, other.declaringClass)\n                && Objects.equals(methodName, other.methodName)\n                && Objects.equals(fileName, other.fileName)\n                && lineNumber == other.lineNumber;\n    }\n\n",
+        "    @Override\n    public int hashCode() {\n        int hash = 31 * declaringClass.hashCode() + methodName.hashCode();\n        return 31 * (31 * hash + (fileName == null ? 0 : fileName.hashCode())) + lineNumber;\n    }\n\n    @Override\n    public boolean equals(Object obj) {\n        return obj instanceof StackTraceElement other\n                && declaringClass.equals(other.declaringClass)\n                && methodName.equals(other.methodName)\n                && (fileName == null ? other.fileName == null : fileName.equals(other.fileName))\n                && lineNumber == other.lineNumber;\n    }\n\n"
+      ],
+      [
+        "    @Override\n    public String toString() {\n        StringBuilder sb = new StringBuilder();\n        sb.append(declaringClass).append('.').append(methodName).append('(');\n        if (fileName != null) {\n            sb.append(fileName).append(':').append(lineNumber);\n        } else {\n            sb.append(\"Unknown Source\");\n        }\n        sb.append(\")\");\n        return sb.toString();\n    }\n",
+        "    @Override\n    public String toString() {\n        String location = fileName == null ? \"Unknown Source\" : lineNumber >= 0 ? fileName + \":\" + lineNumber : fileName;\n        return declaringClass + \".\" + methodName + \"(\" + location + \")\";\n    }\n"
       ]
     ]
   }

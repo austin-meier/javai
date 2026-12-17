@@ -632,6 +632,33 @@ the ones no program calls, so a ported class that doesn't check fails right away
 - **License headers stay.** Apache-2.0 requires them, so ported files are the one place with
   comments.
 
+**Later: a javai task instead of a Node script.** Once javai can do what the script does, it should
+be a task in a `build.java` for this repo, so importing is `javai do teavm java.util.TreeMap`. It's
+waiting on file I/O and walking directories (milestone 6), a Java API for running `git`, and either
+`java.util.regex` or, better, translating with javai's own parser: rename names in the syntax tree
+and drop comment tokens, which is sturdier than regexes and shows off the toolchain.
+
+### Logging
+
+`java.util.logging` acts like the JDK's default setup, so a program that logs prints the same thing
+on javai as on Java:
+
+```
+Dec 17, 2026 4:05:45 PM com.example.Worker run
+WARNING: slow: 1,234 ms for job
+```
+
+- The root logger is at `INFO` with a `ConsoleHandler` on stderr. Loggers get their level and
+  handlers from their parents, the same name tree the JDK builds.
+- `SimpleFormatter` uses the JDK's default format in local time, from `/etc/localtime`. The source
+  class and method come from the stack, so a call inside a lambda says `lambda$main$1` like Java does.
+- `{0}` parameters work, numbers get grouped like `1,234`, and a logged exception prints its full
+  stack trace with `Caused by:` sections.
+- Handlers, formatters, filters, `StreamHandler` and `LogManager.reset()` work for code that sets
+  up its own logging.
+
+It's written for javai, not ported: TeaVM's version is a stub that writes to the browser console.
+
 **Startup cost, and how it gets paid.** Compiling the library every run costs startup time and
 grows with the library. In order:
 
@@ -973,7 +1000,7 @@ programs (a JSON parser first) directly in javai.
 ## Where we are
 
 Milestones 1 to 5 are done. Right now we're filling in the class library from TeaVM so real
-libraries like Guava run (4 of 8 sample Guava calls work, up from 1). After that comes milestone 6,
+libraries like Guava run (7 of 9 sample Guava calls work, up from 1). After that comes milestone 6,
 green threads and I/O. Update this section whenever a step lands, so
 whoever picks the work up next (or me, on another machine) knows where to start.
 
@@ -993,7 +1020,7 @@ whoever picks the work up next (or me, on another machine) knows where to start.
 | 12 | `javai test`: the JUnit subset, table tests, structural diffs, plus line numbers in stack traces | Done |
 | 13 | Git dependencies: `Git.at`, `javai.lock`, `javai deps` | Done |
 | 14 | Maven dependencies: `Maven.of`, POMs, version rules, source jars. Closes milestone 5 | Done |
-| 15 | Library detour: porting from TeaVM, plus the language features ported code needed | In progress |
+| 15 | Library detour: porting from TeaVM, the language features ported code needed, stack traces, logging | In progress |
 | 16 | **Milestone 6: green threads and I/O** | **Next** |
 
 **The JSON parser** is `tests/programs/JsonParser.java`. A sealed `JsonValue` made of records, with
@@ -1039,7 +1066,13 @@ Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 | Maven version ranges | `[1.0,2.0)` uses 1.0, since we don't ask the server what exists | When a library needs it |
 | Private Maven repositories with a login, classifiers, snapshots | Not supported | When somebody needs one |
 | A dependency's `comptimeInputs`, git submodules and LFS | Not read, so a library can only embed files next to its source | When a library needs it |
-| JDK classes that real libraries ask for first: `java.util.logging`, `Spliterator`, `StringBuffer`, `Reader`, `Writer`, `Locale`, `Charset`, `java.lang.reflect.Array`, streams, array `clone()` | The library methods that use them are checker errors | The next round of porting. `Logger` needs our own `log`, since TeaVM's writes to a browser console |
+| JDK classes that real libraries ask for first: `Spliterator`, `AbstractSequentialList`, `Reader`, `Charset`, `ByteArrayOutputStream`, `java.lang.reflect.Array`, streams, array `clone()` | The library methods that use them are checker errors | The next round of porting |
+| `Locale` only has languages, countries and the usual constants | No display names or locale-specific formatting, and the default is always `en_US` | When real code asks |
+| `PrintStream` only writes to stdout and stderr | No `new PrintStream(OutputStream)` | Milestone 6, with I/O |
+| Logging configuration: `logging.properties`, the `java.util.logging.SimpleFormatter.format` property, resource bundles, `System.Logger` | Always the JDK's default setup | When real code asks. There's no `System.getProperty` yet either |
+| `MessageFormat`-style parameters in log messages | `{0}`, `{0,number}` and `{0,number,integer}` work. Dates, choices and number patterns print the plain value | With `java.text` |
+| The local time zone comes from `/etc/localtime` only, and stops at the file's last transition | `TZ` is ignored, and DST changes after 2037 come out an hour off | With `java.time` |
+| `LogRecord` says the thread is 3, the id of the JDK's main thread | Right for today's single thread | Milestone 6, with threads |
 | `LinkedHashMap` and `LinkedHashSet` aren't `SequencedMap` and `SequencedSet` | No `reversed()`, `firstEntry()` and friends on them | With the next round of porting |
 | JUnit features that aren't there: `@Tag`, `@Timeout`, `@TestInstance`, `@NullSource`, `@CsvFileSource`, `Assumptions`, `assertTimeout`, the value-returning `assertDoesNotThrow` | `@Tag` and `@Timeout` are ignored, the rest are checker errors | When real tests ask |
 | Test output isn't captured | What a test prints shows up above its class's result | Not scheduled |

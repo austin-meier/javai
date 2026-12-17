@@ -1,0 +1,14 @@
+java.lang.RuntimeException: outer
+	at Traces.outer(Traces.java:18)
+	at Traces.main(Traces.java:24)
+Caused by: java.lang.IllegalStateException: inner
+	at Traces.inner(Traces.java:11)
+	at Traces.outer(Traces.java:16)
+	... 1 more
+Traces outer Traces.java 18 2
+java.lang.Exception: main
+	at Traces.main(Traces.java:32)
+	Suppressed: java.io.IOException: closing
+		at Traces.main(Traces.java:33)
+0 0
+c1ba 4

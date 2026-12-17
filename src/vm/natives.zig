@@ -37,6 +37,10 @@ pub const Native = enum {
     @"java.lang.System.arraycopy(java.lang.Object,int,java.lang.Object,int,int)",
     @"java.lang.JavaiRuntime.clear(java.lang.Object,int,int)",
     @"java.lang.JavaiRuntime.shallowCopy(java.lang.Object)",
+    @"java.lang.JavaiRuntime.frameNames(java.lang.Throwable)",
+    @"java.lang.JavaiRuntime.frameLines(java.lang.Throwable)",
+    @"java.lang.JavaiRuntime.offsetSeconds(long)",
+    @"java.lang.Throwable.fillInStackTrace()",
     @"java.lang.System.nanoTime()",
     @"java.lang.System.currentTimeMillis()",
     @"java.lang.System.identityHashCode(java.lang.Object)",
@@ -59,6 +63,7 @@ pub const Native = enum {
     @"java.lang.Double.doubleToRawLongBits(double)",
     @"java.lang.Double.parseDecimal(java.lang.String)",
     @"java.io.PrintStream.writeString(int,java.lang.String)",
+    @"java.io.PrintStream.writeBytes(int,byte[],int,int)",
     @"javai.test.Runner.framesOf(java.lang.Throwable)",
     @"javai.build.Build.step(java.lang.String,java.lang.String[])",
     @"java.util.Arrays.copyOfArray(java.lang.Object[],int,int)",
@@ -189,6 +194,17 @@ pub fn invoke(vm: *Vm, native: Native, args: []const u64) Error!u64 {
             try vm.forbidAtComptime("run build steps");
             return runStep(vm, try vm.nonNull(args[0]), try vm.nonNull(args[1]));
         },
+        .@"java.lang.JavaiRuntime.frameNames(java.lang.Throwable)" => frameNames(vm, try vm.nonNull(args[0])),
+        .@"java.lang.JavaiRuntime.frameLines(java.lang.Throwable)" => frameLines(vm, try vm.nonNull(args[0])),
+        .@"java.lang.JavaiRuntime.offsetSeconds(long)" => {
+            try vm.forbidAtComptime("read the time zone");
+            return fromI32(vm.offsetSeconds(asI64(args[0])));
+        },
+        .@"java.lang.Throwable.fillInStackTrace()" => {
+            const thrown = try vm.nonNull(args[0]);
+            try vm.fillBacktrace(thrown);
+            return thrown;
+        },
         .@"java.lang.JavaiRuntime.shallowCopy(java.lang.Object)" => {
             const original = try vm.nonNull(args[0]);
             const words = vm.objectWords(original);
@@ -202,6 +218,13 @@ pub fn invoke(vm: *Vm, native: Native, args: []const u64) Error!u64 {
             const from: usize = @intCast(asI32(args[1]));
             const to: usize = @intCast(asI32(args[2]));
             @memset(vm.heap.arrayElements(array)[from * size .. to * size], 0);
+            return 0;
+        },
+        .@"java.io.PrintStream.writeBytes(int,byte[],int,int)" => {
+            try vm.forbidAtComptime("print");
+            const stream = if (asI32(args[0]) == 2) vm.err else vm.out;
+            const bytes = vm.heap.arrayElements(try vm.nonNull(args[1]));
+            try stream.writeAll(bytes[@intCast(asI32(args[2]))..][0..@intCast(asI32(args[3]))]);
             return 0;
         },
         .@"java.io.PrintStream.writeString(int,java.lang.String)" => {
@@ -266,6 +289,46 @@ fn traceOf(vm: *Vm, thrown: Ref) Error!u64 {
     for (lines.items, 0..) |line, index| {
         const text = try vm.stringFromUtf8(line);
         std.mem.writeInt(u32, (vm.heap.arrayElements(array) + index * 4)[0..4], text, .little);
+    }
+    return array;
+}
+
+fn shownFrames(vm: *Vm, thrown: Ref) Error![]const Vm.TraceFrame {
+    const backtrace = vm.readU32(thrown, vm.program.well_known.throwable_backtrace_offset);
+    if (backtrace == 0) return &.{};
+    var frames: std.ArrayList(Vm.TraceFrame) = .empty;
+    for (0..vm.heap.arrayLength(backtrace) / 2) |index| {
+        const frame = vm.traceFrame(backtrace, index);
+        if (Vm.frameName(vm.classes.items[frame.function.class], frame.function) != null) try frames.append(vm.gpa, frame);
+    }
+    return frames.toOwnedSlice(vm.gpa);
+}
+
+fn frameNames(vm: *Vm, thrown: Ref) Error!u64 {
+    const frames = try shownFrames(vm, thrown);
+    defer vm.gpa.free(frames);
+    const array = try vm.heap.allocateArray(vm.program.well_known.string_array_class, @intCast(frames.len * 3), 4);
+    var buffer: [512]u8 = undefined;
+    for (frames, 0..) |frame, index| {
+        const class = vm.classes.items[frame.function.class];
+        const shown = Vm.frameName(class, frame.function).?;
+        const file: Ref = if (Vm.sourceFile(class)) |source|
+            try vm.stringFromUtf8(std.fmt.bufPrint(&buffer, "{s}{s}", .{ source.name, source.extension }) catch source.name)
+        else
+            heap_module.null_ref;
+        const names = [_]Ref{ try vm.stringFromUtf8(shown.class), try vm.stringFromUtf8(shown.method), file };
+        for (names, 0..) |name, slot| std.mem.writeInt(u32, (vm.heap.arrayElements(array) + (index * 3 + slot) * 4)[0..4], name, .little);
+    }
+    return array;
+}
+
+fn frameLines(vm: *Vm, thrown: Ref) Error!u64 {
+    const frames = try shownFrames(vm, thrown);
+    defer vm.gpa.free(frames);
+    const array = try vm.heap.allocateArray(vm.program.well_known.int_array_class, @intCast(frames.len), 4);
+    for (frames, 0..) |frame, index| {
+        const line: i32 = if (frame.line) |known| @intCast(known) else -1;
+        std.mem.writeInt(i32, (vm.heap.arrayElements(array) + index * 4)[0..4], line, .little);
     }
     return array;
 }

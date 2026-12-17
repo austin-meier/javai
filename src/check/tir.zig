@@ -35,6 +35,14 @@ pub const Class = struct {
     implementations: []const Implementation,
     var_types: []const VarType,
     origin: ?ClassId = null,
+    lambda: ?Lambda = null,
+};
+
+pub const Lambda = struct {
+    outer: ClassId,
+    method: []const u8,
+    offset: u32,
+    reference: bool,
 };
 
 pub const VarType = struct {

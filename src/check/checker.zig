@@ -130,6 +130,7 @@ const ClassBuilder = struct {
     implicit: bool,
     library: bool,
     interfaces: std.ArrayList(ClassId) = .empty,
+    lambda: ?tir.Lambda = null,
     supertypes: enum { unresolved, resolving, resolved } = .unresolved,
     imports: []const ImportedName = &.{},
     static_imports: []const ImportedName = &.{},
@@ -897,6 +898,7 @@ pub const Checker = struct {
             .type_params = builder.type_params,
             .implementations = builder.implementations.items,
             .origin = builder.origin,
+            .lambda = builder.lambda,
             .var_types = builder.var_types,
         };
         return classes;
@@ -1562,6 +1564,7 @@ pub const Checker = struct {
                     try c.note(path, syntax.span, "cannot find class {s}", .{try segmentsText(c.arena, segments)});
                     return error.CheckError;
                 };
+                if (segments.len == 1) try c.rejectImportClash(path, syntax.span, context, segments[0].name.text);
                 if (!c.canAccessClass(context, id)) {
                     try c.note(path, syntax.span, "{s}", .{try c.classAccessProblem(context, id)});
                     return error.CheckError;
@@ -1710,6 +1713,34 @@ pub const Checker = struct {
             if (try c.findImported(import.package, name)) |found| return found;
         };
         return try c.findTopLevel("java.lang", name) orelse c.findUnlisted(if (context) |id| c.classes.items[id].package else "", name);
+    }
+
+    fn rejectImportClash(c: *Checker, path: []const u8, span: ast.Span, context: ClassId, name: []const u8) Error!void {
+        const both = try c.importClash(context, name) orelse return;
+        try c.note(path, span, "reference to {s} is ambiguous: both {s} and {s} match", .{ name, c.classes.items[both[0]].binary_name, c.classes.items[both[1]].binary_name });
+        return error.CheckError;
+    }
+
+    fn importClash(c: *Checker, context: ClassId, name: []const u8) Allocator.Error!?[2]ClassId {
+        const class = c.classes.items[context];
+        for (class.imports) |import| if (import.name == null) break else {} else return null;
+        var current: ?ClassId = context;
+        while (current) |id| : (current = c.classes.items[id].enclosing) {
+            if (try c.findMemberType(id, name) != null) return null;
+        }
+        for (class.imports) |import| if (import.name) |imported| if (std.mem.eql(u8, imported, name)) return null;
+        if (try c.findTopLevel(class.package, name) != null) return null;
+        var first: ?ClassId = null;
+        for (class.imports) |import| {
+            if (import.name != null) continue;
+            const found = try c.findImported(import.package, name) orelse continue;
+            if (first) |seen| {
+                if (seen != found) return .{ seen, found };
+            } else first = found;
+        }
+        const seen = first orelse return null;
+        const lang = try c.findTopLevel("java.lang", name) orelse return null;
+        return if (lang != seen) .{ seen, lang } else null;
     }
 
     fn findUnlisted(c: *Checker, package: []const u8, name: []const u8) Allocator.Error!?ClassId {
@@ -2657,6 +2688,7 @@ pub const MethodChecker = struct {
     parent: ?*MethodChecker = null,
     flags: std.ArrayList(LocalFlags) = .empty,
     lambda: bool = false,
+    method_name: []const u8 = "",
     inferred_returns: ?*std.ArrayList(Type) = null,
     type_locals: []const tir.LocalId = &.{},
 
@@ -2670,6 +2702,7 @@ pub const MethodChecker = struct {
             .type_params = method.type_params,
             .type_names = method.type_params,
             .parent = parent,
+            .method_name = method.name,
         };
         if (!mc.static_context) {
             try mc.locals.append(c.arena, .{ .name = "this", .type = try c.thisType(class) });
@@ -3269,6 +3302,14 @@ pub const MethodChecker = struct {
     fn functionalClass(mc: *MethodChecker, span: ast.Span, functional: Functional, capturing: bool) Error!struct { ClassId, tir.MethodId } {
         const c = mc.c;
         const id = try mc.syntheticClass(try mc.closureName(.lambda, ""), types.object_id, &.{});
+        var root = mc;
+        while (root.lambda) root = root.parent orelse break;
+        c.classes.items[id].lambda = .{
+            .outer = root.class,
+            .method = if (std.mem.eql(u8, root.method_name, "<init>")) "new" else if (std.mem.eql(u8, root.method_name, "<clinit>")) "static" else root.method_name,
+            .offset = span.start,
+            .reference = !capturing,
+        };
         try c.classes.items[id].interfaces.append(c.arena, functional.interface_type.class.id);
         try c.classes.items[id].interface_types.append(c.arena, functional.interface_type);
         try mc.bindSupertypeVariables(id, functional.interface_type);

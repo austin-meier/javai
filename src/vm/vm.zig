@@ -74,6 +74,8 @@ pub const Vm = struct {
     forbidden: []const u8 = "",
     instantiated: [cache_size]Instantiated = @splat(.{}),
     tested: [cache_size]Tested = @splat(.{}),
+    local_zone: ?std.tz.Tz = null,
+    zone_loaded: bool = false,
 
     pub fn init(gpa: Allocator, io: std.Io, program: *const bytecode.Program, out: *std.Io.Writer, err: *std.Io.Writer) Allocator.Error!Vm {
         var heap = try Heap.init(gpa, 1 << 16);
@@ -246,6 +248,12 @@ pub const Vm = struct {
     pub fn writeUncaught(vm: *Vm, w: *std.Io.Writer) Error!void {
         const thrown = vm.thrown;
         try w.writeAll("Exception in thread \"main\" ");
+        if (vm.callJava(vm.program.well_known.trace_function, &.{thrown})) |trace| {
+            return natives.writeUtf16(w, vm.heap.stringUnits(@truncate(trace)));
+        } else |err| switch (err) {
+            error.JavaThrow => vm.thrown = thrown,
+            else => return err,
+        }
         try vm.describeThrown(w);
         try w.writeByte('\n');
         try vm.writeBacktrace(w, thrown);
@@ -276,7 +284,9 @@ pub const Vm = struct {
         for (0..vm.heap.arrayLength(backtrace) / 2) |index| {
             const frame = vm.traceFrame(backtrace, index);
             const class = vm.classes.items[frame.function.class];
-            try w.print("\tat {s}.{s}({s}", .{ class.name, frame.function.name, if (class.source_path) |path| std.fs.path.basename(path) else "Unknown Source" });
+            const shown = frameName(class, frame.function) orelse continue;
+            const file = sourceFile(class) orelse SourceFile{ .name = "Unknown Source", .extension = "" };
+            try w.print("\tat {s}.{s}({s}{s}", .{ shown.class, shown.method, file.name, file.extension });
             if (frame.line) |line| try w.print(":{d}", .{line});
             try w.writeAll(")\n");
         }
@@ -441,6 +451,7 @@ pub const Vm = struct {
         const message: Ref = if (text.len == 0) 0 else try vm.heap.newStringFromAscii(types.string_id, text);
         const exception = try vm.heap.allocate(class, vm.classes.items[class].instance_size - 8);
         vm.writeU32(exception, vm.program.well_known.throwable_message_offset, message);
+        try vm.fillBacktrace(exception);
         return vm.raise(exception);
     }
 
@@ -449,21 +460,74 @@ pub const Vm = struct {
     }
 
     fn raise(vm: *Vm, exception: Ref) Error {
-        const offset = vm.program.well_known.throwable_backtrace_offset;
-        if (vm.readU32(exception, offset) == 0) {
-            const count: u32 = @intCast(vm.frames.items.len);
-            const backtrace = try vm.heap.allocateArray(vm.program.well_known.int_array_class, count * 2, 4);
-            const elements = vm.heap.arrayElements(backtrace);
-            for (0..count) |index| {
-                const frame = vm.frames.items[count - 1 - index];
-                std.mem.writeInt(u32, elements[index * 8 ..][0..4], frame.function, .little);
-                std.mem.writeInt(u32, elements[index * 8 + 4 ..][0..4], frame.pc -| 1, .little);
-            }
-            vm.writeU32(exception, offset, backtrace);
-        }
         vm.thrown = exception;
         return error.JavaThrow;
     }
+
+    pub fn fillBacktrace(vm: *Vm, exception: Ref) Allocator.Error!void {
+        const class = vm.heap.classOf(exception);
+        var count: u32 = @intCast(vm.frames.items.len);
+        while (count > 0) : (count -= 1) {
+            const function = vm.program.functions[vm.frames.items[count - 1].function];
+            const filling = std.mem.eql(u8, function.name, "<init>") or std.mem.eql(u8, function.name, "fillInStackTrace");
+            if (!filling or !vm.isInstance(class, function.class)) break;
+        }
+        const backtrace = try vm.heap.allocateArray(vm.program.well_known.int_array_class, count * 2, 4);
+        const elements = vm.heap.arrayElements(backtrace);
+        for (0..count) |index| {
+            const frame = vm.frames.items[count - 1 - index];
+            std.mem.writeInt(u32, elements[index * 8 ..][0..4], frame.function, .little);
+            std.mem.writeInt(u32, elements[index * 8 + 4 ..][0..4], frame.pc -| 1, .little);
+        }
+        vm.writeU32(exception, vm.program.well_known.throwable_backtrace_offset, backtrace);
+    }
+
+    pub fn offsetSeconds(vm: *Vm, millis: i64) i32 {
+        if (!vm.zone_loaded) {
+            vm.zone_loaded = true;
+            vm.local_zone = vm.loadZone() catch null;
+        }
+        const zone = vm.local_zone orelse return 0;
+        const seconds = @divFloor(millis, std.time.ms_per_s);
+        var offset: i32 = if (zone.timetypes.len > 0) zone.timetypes[0].offset else 0;
+        for (zone.transitions) |transition| {
+            if (transition.ts > seconds) break;
+            offset = transition.timetype.offset;
+        }
+        return offset;
+    }
+
+    fn loadZone(vm: *Vm) !std.tz.Tz {
+        const arena = vm.class_arena.allocator();
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(vm.io, "/etc/localtime", arena, .limited(1 << 20));
+        var reader: std.Io.Reader = .fixed(bytes);
+        return std.tz.Tz.parse(arena, &reader);
+    }
+
+    pub fn sourceFile(class: bytecode.Class) ?SourceFile {
+        const path = class.source_path orelse return null;
+        const name = std.fs.path.basename(path);
+        const named = std.mem.endsWith(u8, name, ".java") or std.mem.endsWith(u8, name, ".javai");
+        return .{ .name = name, .extension = if (named) "" else ".java" };
+    }
+
+    pub const FrameName = struct {
+        class: []const u8,
+        method: []const u8,
+    };
+
+    pub fn frameName(class: bytecode.Class, function: bytecode.Function) ?FrameName {
+        return switch (class.frame) {
+            .own => .{ .class = class.name, .method = function.name },
+            .hidden => null,
+            .lambda => |lambda| if (std.mem.eql(u8, function.name, "<init>")) null else .{ .class = lambda.class, .method = lambda.method },
+        };
+    }
+
+    pub const SourceFile = struct {
+        name: []const u8,
+        extension: []const u8,
+    };
 
     pub fn isInstance(vm: *Vm, from: u32, to: u32) bool {
         if (from == to or to == types.object_id) return true;
