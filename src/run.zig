@@ -1,30 +1,63 @@
 const std = @import("std");
+const ast = @import("syntax/ast.zig");
 const syntax = @import("syntax.zig");
 const checker = @import("check/checker.zig");
 const lower = @import("vm/lower.zig");
-const library = @import("library.zig");
+const sources = @import("sources.zig");
 const Vm = @import("vm/vm.zig").Vm;
 
+const Allocator = std.mem.Allocator;
+const Writer = std.Io.Writer;
+
 pub const Output = struct {
-    out: *std.Io.Writer,
-    err: *std.Io.Writer,
+    out: *Writer,
+    err: *Writer,
 };
 
-pub fn runSource(gpa: std.mem.Allocator, io: std.Io, path: []const u8, source: []const u8, output: Output) !u8 {
+pub fn runSource(gpa: Allocator, io: std.Io, path: []const u8, source: []const u8, output: Output) !u8 {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    return runEntry(gpa, arena_state.allocator(), io, path, source, null, &.{}, output);
+}
+
+pub fn runFile(gpa: Allocator, io: std.Io, given_path: []const u8, arguments: []const []const u8, output: Output) !u8 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const source = try readSource(arena, io, given_path, output.err) orelse return 1;
+    const entry = try entryFor(arena, io, given_path, source, output.err) orelse return 1;
+    var roots: sources.Roots = .{ .arena = arena, .io = io, .directories = try arena.dupe([]const u8, &.{entry.root}) };
+    return runEntry(gpa, arena, io, entry.path, source, &roots, arguments, output);
+}
 
-    const parsed = try syntax.parse(arena, source);
-    for (parsed.diagnostics) |diagnostic| try writeDiagnostic(output.err, path, source, diagnostic.span, diagnostic.message);
-    if (parsed.diagnostics.len > 0) return 1;
-
-    const sources = [_]checker.Source{.{ .path = path, .unit = parsed.unit, .text = source }};
-    const checked = try checker.check(arena, io, &sources, .reachable_library);
-    for (checked.diagnostics) |diagnostic| {
-        const diagnostic_source = if (std.mem.eql(u8, diagnostic.path, path)) source else library.sourceOf(diagnostic.path);
-        try writeDiagnostic(output.err, diagnostic.path, diagnostic_source, diagnostic.span, diagnostic.message);
+pub fn checkPath(gpa: Allocator, io: std.Io, given_path: []const u8, output: Output) !u8 {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const single = sources.isSource(given_path);
+    const source: ?[]const u8 = if (single) try readSource(arena, io, given_path, output.err) orelse return 1 else null;
+    const place: Entry = if (source) |text|
+        try entryFor(arena, io, given_path, text, output.err) orelse return 1
+    else
+        .{ .path = given_path, .root = try projectRoot(arena, io, given_path) };
+    const root = place.root;
+    var roots: sources.Roots = .{ .arena = arena, .io = io, .directories = try arena.dupe([]const u8, &.{root}) };
+    const entry: []const checker.Source = if (source) |text| try arena.dupe(checker.Source, &.{try parsedSource(arena, place.path, text, output.err) orelse return 1}) else &.{};
+    const checked = try checker.check(arena, io, entry, if (single) .reachable_library else .whole_program, &roots);
+    try writeDiagnostics(output.err, checked);
+    if (checked.diagnostics.len > 0) return 1;
+    if (checked.sources.len == 0) {
+        try output.err.print("javai: no .java or .javai files in {s}\n", .{root});
+        return 1;
     }
+    try output.out.print("{d} file{s}, no errors\n", .{ checked.sources.len, if (checked.sources.len == 1) "" else "s" });
+    return 0;
+}
+
+fn runEntry(gpa: Allocator, arena: Allocator, io: std.Io, path: []const u8, text: []const u8, roots: ?*sources.Roots, arguments: []const []const u8, output: Output) !u8 {
+    const entry = [_]checker.Source{try parsedSource(arena, path, text, output.err) orelse return 1};
+    const checked = try checker.check(arena, io, &entry, .reachable_library, roots);
+    try writeDiagnostics(output.err, checked);
     if (checked.diagnostics.len > 0) return 1;
 
     const main = checked.main orelse {
@@ -35,7 +68,7 @@ pub fn runSource(gpa: std.mem.Allocator, io: std.Io, path: []const u8, source: [
     var vm = try Vm.init(gpa, io, &program, output.out, output.err);
     defer vm.deinit();
     try vm.prepare();
-    vm.runMain() catch |err| switch (err) {
+    vm.runMain(arguments) catch |err| switch (err) {
         error.JavaThrow => {
             try output.out.flush();
             try vm.writeUncaught(output.err);
@@ -46,7 +79,51 @@ pub fn runSource(gpa: std.mem.Allocator, io: std.Io, path: []const u8, source: [
     return 0;
 }
 
-fn writeDiagnostic(w: *std.Io.Writer, path: []const u8, source: []const u8, span: syntax.ast.Span, message: []const u8) !void {
+fn readSource(arena: Allocator, io: std.Io, path: []const u8, err: *Writer) !?[]const u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch |read_error| {
+        try err.print("javai: cannot read {s}: {t}\n", .{ path, read_error });
+        return null;
+    };
+}
+
+fn parsedSource(arena: Allocator, path: []const u8, text: []const u8, err: *Writer) !?checker.Source {
+    const parsed = try syntax.parse(arena, text);
+    for (parsed.diagnostics) |diagnostic| try writeDiagnostic(err, path, text, diagnostic.span, diagnostic.message);
+    return if (parsed.diagnostics.len > 0) null else .{ .path = path, .unit = parsed.unit, .text = text };
+}
+
+const Entry = struct {
+    path: []const u8,
+    root: []const u8,
+};
+
+fn entryFor(arena: Allocator, io: std.Io, given_path: []const u8, text: []const u8, err: *Writer) !?Entry {
+    const path = try std.fs.path.resolve(arena, &.{given_path});
+    const declared = (try syntax.parse(arena, text)).unit.package orelse return .{ .path = path, .root = sources.rootOf(path, "").? };
+    const parts = declared.name.parts;
+    const names = try arena.alloc([]const u8, parts.len);
+    for (parts, names) |part, *name| name.* = part.text;
+    const package = try std.mem.join(arena, ".", names);
+    if (sources.rootOf(path, package)) |root| return .{ .path = path, .root = root };
+    const absolute = std.Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch path;
+    if (sources.rootOf(absolute, package)) |root| return .{ .path = absolute, .root = root };
+    const folder = try std.mem.join(arena, "/", names);
+    const span: ast.Span = .{ .start = parts[0].span.start, .end = parts[parts.len - 1].span.end };
+    try writeDiagnostic(err, path, text, span, try std.fmt.allocPrint(arena, "a file in package {s} has to be in a folder called {s}", .{ package, folder }));
+    return null;
+}
+
+fn projectRoot(arena: Allocator, io: std.Io, path: []const u8) ![]const u8 {
+    const nested = if (std.mem.eql(u8, path, ".")) "src" else try std.fs.path.join(arena, &.{ path, "src" });
+    std.Io.Dir.cwd().access(io, nested, .{}) catch return path;
+    return nested;
+}
+
+fn writeDiagnostics(w: *Writer, checked: checker.Result) !void {
+    for (checked.diagnostics) |diagnostic| try writeDiagnostic(w, diagnostic.path, checked.textOf(diagnostic.path), diagnostic.span, diagnostic.message);
+}
+
+fn writeDiagnostic(w: *Writer, path: []const u8, source: []const u8, span: ast.Span, message: []const u8) !void {
     const at = syntax.location.locate(source, span.start);
     try w.print("{s}:{d}:{d}: error: {s}\n", .{ path, at.line, at.column, message });
 }

@@ -1,4 +1,4 @@
-public class Objects {
+public class ObjectBasics {
     interface Shape {
         double area();
 

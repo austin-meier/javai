@@ -212,11 +212,20 @@ pub const Vm = struct {
         vm.frames.deinit(vm.gpa);
     }
 
-    pub fn runMain(vm: *Vm) Error!void {
+    pub fn runMain(vm: *Vm, arguments: []const []const u8) Error!void {
         const main = vm.program.functions[vm.program.main];
         try vm.pushFrame(vm.program.main, null, null);
         if (vm.program.main_takes_args) {
-            const args = try vm.heap.allocateArray(vm.program.well_known.string_array_class, 0, 4);
+            const args = try vm.heap.allocateArray(vm.program.well_known.string_array_class, @intCast(arguments.len), 4);
+            for (arguments, 0..) |argument, index| {
+                const units = std.unicode.wtf8ToWtf16LeAlloc(vm.gpa, argument) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidWtf8 => try vm.gpa.dupe(u16, &.{0xFFFD}),
+                };
+                defer vm.gpa.free(units);
+                const text = try vm.heap.newString(types.string_id, units);
+                std.mem.writeInt(u32, (vm.heap.arrayElements(args) + index * 4)[0..4], text, .little);
+            }
             vm.registers.items[vm.frames.items[0].base] = args;
         }
         try vm.initClass(main.class);

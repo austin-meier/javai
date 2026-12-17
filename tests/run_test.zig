@@ -1,7 +1,7 @@
 const std = @import("std");
 const javai = @import("javai");
 
-const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "Objects", "Arrays", "Exceptions", "Switches", "EnumsRecords", "Garbage", "Generics", "Closures", "NestedClasses", "Reified", "Varargs", "CollectionsDemo", "HashOrder", "Boxing", "StaticImports", "NumberText", "FormatFuzz", "Patterns", "JsonParser", "JsonRoundTrip" };
+const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "ObjectBasics", "ArrayBasics", "Exceptions", "Switches", "EnumsRecords", "Garbage", "Generics", "Closures", "NestedClasses", "Reified", "Varargs", "CollectionsDemo", "HashOrder", "Boxing", "StaticImports", "NumberText", "FormatFuzz", "Patterns", "JsonParser", "JsonRoundTrip" };
 
 const superset_programs = [_][]const u8{ "Superset", "PrimitiveGenerics", "SpecializedClasses", "SpecializedMethods", "JsonEncode", "ComptimeTypes", "ComptimeValues", "ComptimeParameters", "JsonMarked" };
 
@@ -743,6 +743,66 @@ test "creating records at comptime explains what it needs" {
         \\BadCreate.javai:5:42: error: create() takes a lambda that gives each field its value, like field -> read(field.name()) (with T = Pair, called from BadCreate.javai:8:93)
         \\BadCreate.javai:6:44: error: create() takes a lambda with one parameter and a single expression, like field -> read(field.name()) (with T = Pair, called from BadCreate.javai:8:116)
         \\BadCreate.javai:7:54: error: at comptime a type has name(), simpleName(), fields(), permits() and create(), and String has no static method nope() (with T = String, called from BadCreate.javai:8:141)
+        \\
+    , result.err);
+}
+
+fn onFile(arena: std.mem.Allocator, comptime action: enum { run, check }, path: []const u8, arguments: []const []const u8) !Run {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var err: std.Io.Writer.Allocating = .init(arena);
+    const output: javai.run.Output = .{ .out = &out.writer, .err = &err.writer };
+    const exit_code = switch (action) {
+        .run => try javai.run.runFile(std.testing.allocator, std.testing.io, path, arguments, output),
+        .check => try javai.run.checkPath(std.testing.allocator, std.testing.io, path, output),
+    };
+    return .{ .exit_code = exit_code, .out = out.written(), .err = err.written() };
+}
+
+test "a program spread over packages runs like it does when javac builds it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try onFile(arena.allocator(), .run, "tests/projects/shop/src/com/acme/shop/App.java", &.{ "one", "two three", "é" });
+    try std.testing.expectEqualStrings("", result.err);
+    try std.testing.expectEqualStrings(@embedFile("projects/shop/expected.out"), result.out);
+    const checked = try onFile(arena.allocator(), .check, "tests/projects/shop", &.{});
+    try std.testing.expectEqualStrings("9 files, no errors\n", checked.out);
+}
+
+test "java and javai files mix in one program" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try onFile(arena.allocator(), .run, "tests/projects/mixed/src/app/Main.java", &.{});
+    try std.testing.expectEqualStrings("", result.err);
+    try std.testing.expectEqualStrings(
+        \\name age nick -> Ada 36 null
+        \\9 10
+        \\no nickname
+        \\
+    , result.out);
+}
+
+test "check reports errors from every file in a folder" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try onFile(arena.allocator(), .check, "tests/projects/broken", &.{});
+    try std.testing.expectEqual(@as(u8, 1), result.exit_code);
+    try std.testing.expectEqualStrings(
+        \\tests/projects/broken/App.java:6:51: error: secret() is not public in Circle; cannot be accessed from outside package
+        \\tests/projects/broken/shapes/Circle.java:9:16: error: no suitable method found for twice(String)
+        \\tests/projects/broken/shapes/Circle.javai:3:7: error: Circle is already declared in tests/projects/broken/shapes/Circle.java
+        \\tests/projects/broken/shapes/Lost.java:1:9: error: this file is in the folder for package shapes, but says it's in other
+        \\tests/projects/broken/shapes/Wrong.java:3:14: error: Right is public, so it belongs in a file called Right.java
+        \\tests/projects/broken/shapes/Wrong.java:4:27: error: expected an expression, found ';'
+        \\
+    , result.err);
+}
+
+test "a package has to match its folder" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try onFile(arena.allocator(), .run, "tests/projects/broken/shapes/Lost.java", &.{});
+    try std.testing.expectEqualStrings(
+        \\tests/projects/broken/shapes/Lost.java:1:9: error: a file in package other has to be in a folder called other
         \\
     , result.err);
 }

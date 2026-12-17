@@ -4,16 +4,17 @@ const javai = @import("javai");
 const syntax = javai.syntax;
 
 const usage =
-    \\usage: javai <command> <file>
+    \\usage: javai <command>
     \\
     \\commands:
-    \\  run <file>      run a .java or .javai file
-    \\  tokens <file>   print the tokens in a .java or .javai file
-    \\  parse <file>    print the syntax tree of a .java or .javai file
+    \\  run <file> [arguments]   run a program, along with the files it uses
+    \\  check [file or folder]   look for errors in everything, without running it
+    \\  tokens <file>            print the tokens in a file
+    \\  parse <file>             print the syntax tree of a file
     \\
 ;
 
-const Command = enum { run, tokens, parse };
+const Command = enum { run, check, tokens, parse };
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -26,25 +27,35 @@ pub fn main(init: std.process.Init) !void {
     var stderr_writer: std.Io.File.Writer = .initStreaming(.stderr(), init.io, &stderr_buffer);
     const err = &stderr_writer.interface;
 
-    const command = if (args.len == 3) std.meta.stringToEnum(Command, args[1]) else null;
-    const exit_code: u8 = if (command) |chosen| blk: {
-        const path = args[2];
-        const source = std.Io.Dir.cwd().readFileAlloc(init.io, path, arena, .unlimited) catch |read_error| {
-            try err.print("javai: cannot read {s}: {t}\n", .{ path, read_error });
-            break :blk 1;
-        };
-        break :blk switch (chosen) {
-            .run => try javai.run.runSource(init.gpa, init.io, path, source, .{ .out = out, .err = err }),
-            .tokens => try printTokens(out, source),
-            .parse => try printTree(out, err, arena, path, source),
-        };
-    } else blk: {
-        try err.writeAll(usage);
-        break :blk 2;
-    };
+    const exit_code = try dispatch(init, arena, args[1..], out, err);
     try out.flush();
     try err.flush();
     if (exit_code != 0) std.process.exit(exit_code);
+}
+
+fn dispatch(init: std.process.Init, arena: std.mem.Allocator, args: []const [:0]const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    const output: javai.run.Output = .{ .out = out, .err = err };
+    const command = if (args.len > 0) std.meta.stringToEnum(Command, args[0]) else null;
+    const path: ?[]const u8 = if (args.len > 1) args[1] else null;
+    if (command == .check and args.len <= 2) return javai.run.checkPath(init.gpa, init.io, path orelse ".", output);
+    if (command == .run and path != null) {
+        const arguments = try arena.alloc([]const u8, args.len - 2);
+        for (args[2..], arguments) |argument, *slot| slot.* = argument;
+        return javai.run.runFile(init.gpa, init.io, path.?, arguments, output);
+    }
+    if (command == null or args.len != 2) {
+        try err.writeAll(usage);
+        return 2;
+    }
+    const source = std.Io.Dir.cwd().readFileAlloc(init.io, path.?, arena, .unlimited) catch |read_error| {
+        try err.print("javai: cannot read {s}: {t}\n", .{ path.?, read_error });
+        return 1;
+    };
+    return switch (command.?) {
+        .tokens => printTokens(out, source),
+        .parse => printTree(out, err, arena, path.?, source),
+        .run, .check => unreachable,
+    };
 }
 
 fn printTokens(out: *std.Io.Writer, source: []const u8) !u8 {

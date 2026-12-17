@@ -1,0 +1,11 @@
+package app.util;
+
+import java.util.*;
+
+class Widths {
+    static List<int> upTo(int count) {
+        List<int> widths = new ArrayList<>();
+        for (int i = 0; i < count; i++) widths.add(i * 10);
+        return widths;
+    }
+}

@@ -8,6 +8,7 @@ const literals = @import("literals.zig");
 const nullness = @import("nullness.zig");
 const parser = @import("../syntax/parser.zig");
 const sexpr = @import("../syntax/sexpr.zig");
+const sources_module = @import("../sources.zig");
 const tir = @import("tir.zig");
 const types = @import("types.zig");
 
@@ -34,18 +35,26 @@ pub const Result = struct {
     program: tir.Program,
     main: ?tir.MethodId,
     diagnostics: []const Diagnostic,
+    sources: []const Source = &.{},
+
+    pub fn textOf(result: Result, path: []const u8) []const u8 {
+        for (result.sources) |source| if (std.mem.eql(u8, source.path, path)) return source.text;
+        return library.sourceOf(path);
+    }
 };
 
-pub const Scope = enum { reachable_library, whole_library };
+pub const Scope = enum { reachable_library, whole_library, whole_program };
 
-pub fn check(arena: Allocator, io: std.Io, sources: []const Source, scope: Scope) Allocator.Error!Result {
-    var checker: Checker = .{ .arena = arena, .io = io };
+pub fn check(arena: Allocator, io: std.Io, sources: []const Source, scope: Scope, roots: ?*sources_module.Roots) Allocator.Error!Result {
+    var checker: Checker = .{ .arena = arena, .io = io, .roots = roots };
     checker.settling = true;
     for (library.runtime_classes) |name| _ = try checker.loadLibrary(library.find(name).?);
     for (sources) |source| {
         try checker.declareSource(source);
         try checker.loadMentionedPackages(source.text);
+        try checker.sources.append(arena, source);
     }
+    if (scope == .whole_program) if (roots) |known| for (try known.packageNames()) |package| try checker.loadPackage(package);
     if (scope == .whole_library) for (0..library.classes.len) |position| {
         _ = try checker.loadLibrary(position);
     };
@@ -66,8 +75,9 @@ pub fn check(arena: Allocator, io: std.Io, sources: []const Source, scope: Scope
     std.mem.sort(Diagnostic, checker.diagnostics.items, {}, diagnosticBefore);
     return .{
         .program = .{ .classes = classes, .methods = checker.methods.items, .fields = checker.fields.items },
-        .main = checker.findMain(),
+        .main = if (sources.len > 0) checker.findMain(sources[0].path) else null,
         .diagnostics = checker.diagnostics.items,
+        .sources = checker.sources.items,
     };
 }
 
@@ -194,6 +204,10 @@ const ImportedName = struct {
 pub const Checker = struct {
     arena: Allocator,
     io: std.Io,
+    roots: ?*sources_module.Roots = null,
+    sources: std.ArrayList(Source) = .empty,
+    marked_packages: std.StringHashMapUnmanaged(bool) = .empty,
+    checked_classes: std.AutoHashMapUnmanaged(ClassId, void) = .empty,
     diagnostics: std.ArrayList(Diagnostic) = .empty,
     classes: std.ArrayList(ClassBuilder) = .empty,
     methods: std.ArrayList(tir.Method) = .empty,
@@ -248,6 +262,63 @@ pub const Checker = struct {
         };
         try c.settle();
         return id;
+    }
+
+    fn loadFile(c: *Checker, package: []const u8, file: *sources_module.File) Allocator.Error!void {
+        if (file.loaded) return;
+        file.loaded = true;
+        for (c.sources.items) |known| if (std.mem.eql(u8, known.path, file.path)) return;
+        const text = try c.roots.?.text(file) orelse return c.note(file.path, .{ .start = 0, .end = 0 }, "can't read this file", .{});
+        const parsed = try parser.parse(c.arena, text);
+        const source: Source = .{ .path = file.path, .unit = parsed.unit, .text = text };
+        try c.sources.append(c.arena, source);
+        for (parsed.diagnostics) |diagnostic| try c.note(file.path, diagnostic.span, "{s}", .{diagnostic.message});
+        const declared = if (parsed.unit.package) |given| try joinNames(c.arena, given.name.parts) else "";
+        if (!std.mem.eql(u8, declared, package)) {
+            const at: ast.Span = if (parsed.unit.package) |given| given.name.parts[0].span else .{ .start = 0, .end = 0 };
+            return c.note(file.path, at, "this file is in the folder for package {s}, but says it's in {s}", .{ packageLabel(package), packageLabel(declared) });
+        }
+        const first: ClassId = @intCast(c.classes.items.len);
+        try c.declareSource(source);
+        for (first..c.classes.items.len) |id| try c.pending_specialized.append(c.arena, @intCast(id));
+        for (parsed.unit.members) |member| if (member == .type and member.type.modifiers.flags.public and !std.mem.eql(u8, member.type.name.text, file.name)) {
+            try c.note(file.path, member.type.name.span, "{s} is public, so it belongs in a file called {s}.java", .{ member.type.name.text, member.type.name.text });
+        };
+        try c.loadMentionedPackages(text);
+        try c.settle();
+    }
+
+    fn loadPackage(c: *Checker, package: []const u8) Allocator.Error!void {
+        const known = try c.roots.?.package(package);
+        if (known.complete) return;
+        known.complete = true;
+        for (known.files) |*file| if (file != known.info) try c.loadFile(package, file);
+    }
+
+    fn loadFromRoots(c: *Checker, package: []const u8, name: []const u8) Allocator.Error!bool {
+        const roots = c.roots orelse return false;
+        if (std.mem.startsWith(u8, package, "java.")) return false;
+        const known = try roots.package(package);
+        var found = false;
+        for (known.files) |*file| {
+            if (!std.mem.eql(u8, file.name, name) or file.loaded) continue;
+            try c.loadFile(package, file);
+            found = true;
+        }
+        return found;
+    }
+
+    fn packageMarked(c: *Checker, package: []const u8) Allocator.Error!bool {
+        const roots = c.roots orelse return false;
+        if (c.marked_packages.get(package)) |known| return known;
+        const info = (try roots.package(package)).info;
+        const text = if (info) |file| try roots.text(file) else null;
+        const marked = if (text) |source| blk: {
+            const unit = (try parser.parse(c.arena, source)).unit;
+            break :blk if (unit.package) |declared| nullMarking(declared.annotations) orelse false else false;
+        } else false;
+        try c.marked_packages.put(c.arena, package, marked);
+        return marked;
     }
 
     fn loadMentionedPackages(c: *Checker, text: []const u8) Allocator.Error!void {
@@ -992,6 +1063,9 @@ pub const Checker = struct {
             try std.fmt.allocPrint(c.arena, "{s}.{s}", .{ package, decl.name.text })
         else
             decl.name.text;
+        if (enclosing == null and !source.library) if (c.declaredTopLevel(package, decl.name.text)) |existing| {
+            return c.note(source.path, decl.name.span, "{s} is already declared in {s}", .{ decl.name.text, c.pathOf(existing) });
+        };
         const id: ClassId = @intCast(c.classes.items.len);
         const members = switch (special) {
             .none => decl.members,
@@ -1016,7 +1090,7 @@ pub const Checker = struct {
         });
         c.classes.items[id].local = local_name != null;
         c.classes.items[id].access = if (local_name != null) .private else memberAccess(decl.modifiers.flags, enclosing != null and c.classes.items[enclosing.?].kind == .interface);
-        const inherited_marking = if (enclosing) |outer| c.classes.items[outer].null_marked else false;
+        const inherited_marking = if (enclosing) |outer| c.classes.items[outer].null_marked else !source.library and try c.packageMarked(package);
         c.classes.items[id].null_marked = nullMarking(decl.modifiers.annotations) orelse inherited_marking;
         const inner = local_name == null and enclosing != null and decl.kind == .class and !decl.modifiers.flags.static and
             c.classes.items[enclosing.?].kind != .interface;
@@ -1570,7 +1644,13 @@ pub const Checker = struct {
             if (import.name != null) continue;
             if (try c.findImported(import.package, name)) |found| return found;
         };
-        return c.findTopLevel("java.lang", name);
+        return try c.findTopLevel("java.lang", name) orelse c.findUnlisted(if (context) |id| c.classes.items[id].package else "", name);
+    }
+
+    fn findUnlisted(c: *Checker, package: []const u8, name: []const u8) Allocator.Error!?ClassId {
+        if (c.roots == null or !std.ascii.isUpper(name[0])) return null;
+        try c.loadPackage(package);
+        return c.declaredTopLevel(package, name);
     }
 
     fn findImported(c: *Checker, container: []const u8, name: []const u8) Allocator.Error!?ClassId {
@@ -1608,10 +1688,16 @@ pub const Checker = struct {
         return null;
     }
 
-    fn findTopLevel(c: *Checker, package: []const u8, name: []const u8) Allocator.Error!?ClassId {
+    fn declaredTopLevel(c: *const Checker, package: []const u8, name: []const u8) ?ClassId {
         for (c.classes.items, 0..) |class, id| {
             if (class.enclosing == null and !class.library and std.mem.eql(u8, class.package, package) and std.mem.eql(u8, class.name, name)) return @intCast(id);
         }
+        return null;
+    }
+
+    fn findTopLevel(c: *Checker, package: []const u8, name: []const u8) Allocator.Error!?ClassId {
+        if (c.declaredTopLevel(package, name)) |id| return id;
+        if (try c.loadFromRoots(package, name)) if (c.declaredTopLevel(package, name)) |id| return id;
         var buffer: [256]u8 = undefined;
         const qualified = std.fmt.bufPrint(&buffer, "{s}.{s}", .{ package, name }) catch return null;
         const position = library.find(qualified) orelse return null;
@@ -1974,6 +2060,7 @@ pub const Checker = struct {
 
     fn checkClassWithin(c: *Checker, id: ClassId, parent: ?*MethodChecker) Allocator.Error!void {
         const path = c.classes.items[id].source_path orelse return;
+        if (parent == null and (try c.checked_classes.getOrPut(c.arena, id)).found_existing) return;
         try c.checkSealing(id);
         const method_count = c.classes.items[id].methods.items.len;
         for (0..method_count) |index| try c.checkMethodWithin(c.classes.items[id].methods.items[index], parent);
@@ -2238,9 +2325,9 @@ pub const Checker = struct {
         c.classes.items[id].static_init = method_id;
     }
 
-    fn findMain(c: *const Checker) ?tir.MethodId {
+    fn findMain(c: *const Checker, path: []const u8) ?tir.MethodId {
         for (c.classes.items) |class| {
-            if (class.source_path == null or class.library) continue;
+            if (class.library or !std.mem.eql(u8, class.source_path orelse continue, path)) continue;
             for (class.methods.items) |method_id| {
                 const method = c.methods.items[method_id];
                 if (!std.mem.eql(u8, method.name, "main") or method.return_type != .void or method.kind != .static) continue;
@@ -2419,6 +2506,10 @@ const Inference = struct {
         return solved;
     }
 };
+
+fn packageLabel(package: []const u8) []const u8 {
+    return if (package.len == 0) "the unnamed package" else package;
+}
 
 fn joinNames(arena: Allocator, parts: []const ast.Name) Allocator.Error![]const u8 {
     var text: std.ArrayList(u8) = .empty;
@@ -5621,7 +5712,7 @@ pub fn sameTypes(a: []const Type, b: []const Type) bool {
 fn checkWithLibrary(arena: Allocator, user_source: ?[]const u8, scope: Scope) !Result {
     var sources: std.ArrayList(Source) = .empty;
     if (user_source) |text| try sources.append(arena, .{ .path = "Main.javai", .unit = (try parser.parse(arena, text)).unit, .text = text });
-    return check(arena, std.testing.io, sources.items, scope);
+    return check(arena, std.testing.io, sources.items, scope, null);
 }
 
 fn hasClass(program: tir.Program, binary_name: []const u8) bool {

@@ -2,6 +2,7 @@ pub const syntax = @import("syntax.zig");
 pub const check = @import("check.zig");
 pub const vm = @import("vm.zig");
 pub const run = @import("run.zig");
+pub const sources = @import("sources.zig");
 
 test {
     const testing = @import("std").testing;
@@ -9,4 +10,5 @@ test {
     testing.refAllDecls(check);
     testing.refAllDecls(vm);
     testing.refAllDecls(run);
+    testing.refAllDecls(sources);
 }

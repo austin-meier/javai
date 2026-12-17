@@ -1,0 +1,21 @@
+package app.util;
+
+import java.util.*;
+import javai.Comptime;
+
+public class Columns {
+    public static final comptime String SQL = Comptime.embed("columns.sql");
+    public static final comptime List<int> WIDTHS = Widths.upTo(3);
+
+    public static <T> String header(T row) {
+        StringBuilder out = new StringBuilder();
+        comptime for (var field : T.fields()) out.append(field.name()).append(' ');
+        return out.toString().trim();
+    }
+
+    public static <T> String row(T row) {
+        StringBuilder out = new StringBuilder();
+        comptime for (var field : T.fields()) out.append(field.get(row)).append(' ');
+        return out.toString().trim();
+    }
+}

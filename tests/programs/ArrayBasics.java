@@ -1,4 +1,4 @@
-public class Arrays {
+public class ArrayBasics {
     static int[] squares(int n) {
         int[] result = new int[n];
         for (int i = 0; i < n; i++) result[i] = i * i;

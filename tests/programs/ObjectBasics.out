@@ -8,7 +8,7 @@ counter: clicks=12/123
 sum 6
 sum 29
 true false 3 Square(3.0)
-true Square(3.0) Objects$Square
+true Square(3.0) ObjectBasics$Square
 circle of area 3.0 | a square | string hi | null | something else
 true false
 true

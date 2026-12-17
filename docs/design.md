@@ -654,6 +654,18 @@ void release(Build b) {
 | `javai do <task>` | Run a function from `build.java`. |
 | `javai port pom.xml` | Translate a Maven or Gradle build into `build.java` (AI assisted or best effort). |
 
+**Programs with more than one file** work today, with or without a `build.java`:
+
+- `javai run src/com/acme/App.java one two` runs `main` and passes the arguments along. The package
+  at the top of the file says where the source folder starts.
+- **Only the files it needs are read.** When the checker meets a class it doesn't know, it looks for
+  `com/acme/Order.java` or `Order.javai`, the same lazy loading the class library uses. A broken file
+  nobody touches doesn't stop you.
+- **`javai check` looks at everything**: the folder you give it, or `src` if there is one.
+- A class can share a file with another one, like javac allows. If a name isn't found, the rest of
+  its package gets read before giving up.
+- `@NullMarked` in a `package-info.java` covers that package.
+
 **Dependencies:**
 
 - **Maven Central coordinates resolve to `-sources.jar` files.** We run source, so that's what we
@@ -841,7 +853,7 @@ programs (a JSON parser first) directly in javai.
 
 ## Where we are
 
-Milestones 1 to 4 are done. Next up is milestone 5, build and test. Update this section whenever a step lands, so
+Milestones 1 to 4 are done, and milestone 5, build and test, is underway. Update this section whenever a step lands, so
 whoever picks the work up next (or me, on another machine) knows where to start.
 
 | Step | What | Status |
@@ -855,7 +867,10 @@ whoever picks the work up next (or me, on another machine) knows where to start.
 | 7 | `comptime switch`, `if` and `for`, `T.fields()`, a version of the method per type, see [Comptime](#what-works-today) | Done |
 | 8 | Running code while checking: comptime constants, parameters and loops, `Comptime.embed` | Done |
 | 9 | `T.create`, `T.permits`, and `javai.json.Json` with `encode` and `decode`, which closes milestone 4 | Done |
-| 10 | **Milestone 5: build and test.** Programs with more than one source file come first, since today `javai run` takes exactly one | **Next** |
+| 10 | Programs with more than one file, program arguments, `javai check` | Done |
+| 11 | **`build.java`**: `javai.build.Project`, plain `javai run` inside a project, `javai do <task>`, `javai new` | **Next** |
+| 12 | `javai test`: the JUnit subset, table tests, structural diffs | After that |
+| 13 | Dependencies: git first, then Maven Central sources, `javai.lock` | Closes milestone 5 |
 
 **The JSON parser** is `tests/programs/JsonParser.java`. A sealed `JsonValue` made of records, with
 rendering, lookups and transforms each written as one pattern switch. The library
@@ -865,8 +880,9 @@ rendering, lookups and transforms each written as one pattern switch. The librar
 
 1. `zig build test`, which runs the unit tests and every program in `tests/programs`.
 2. Golden outputs come from JDK 25. Generate them from an isolated copy of the file, since
-   `java Foo.java` also compiles sibling files in the same folder (`Arrays.java` and `Objects.java`
-   in `tests/programs` shadow the real ones).
+   `java Foo.java` also compiles sibling files in the same folder. Projects in `tests/projects` get
+   built with `javac` first, because the JDK's source launcher can't find a class that lives in
+   another class's file.
 3. `zig fmt --check src tests build.zig`.
 4. For `.javai` programs that use primitive type arguments, swap them for their boxes and run that on
    the JDK. The output should match, except where the two types are compared with each other.
@@ -920,7 +936,8 @@ Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 | Nullness inside type arguments and arrays (`List<@Nullable String>`, `String @Nullable []`) | Ignored, so elements are unspecified | Not scheduled |
 | Nullness of type variables (`<T extends @Nullable Object>`) | Type variable positions are unspecified even in `@NullMarked` code | Not scheduled |
 | Non-null fields aren't checked for initialization in constructors | A `@NullMarked` field can still be read as null before it's assigned | Not scheduled |
-| `@NullMarked` on a package (`package-info.java`) or module | Not recognized, so mark classes instead | Not scheduled |
+| `@NullMarked` on a module | Not recognized, so mark packages or classes instead | Not scheduled |
+| Imports of classes that don't exist | Only an error when something uses the name | With dependencies, which decide what annotations exist |
 | Field narrowing survives method calls | `if (this.f != null) { reset(); f.use(); }` isn't flagged, same tradeoff NullAway makes | Deliberate for now |
 
 ## Open questions
