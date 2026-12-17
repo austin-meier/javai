@@ -276,7 +276,7 @@ public final class Json {
 
     static <T> void write(StringBuilder out, T value) {
         comptime switch (T) {
-            case String s -> writeString(out, value);
+            case String -> writeString(out, value);
             case int, long, double, boolean -> out.append(value);
             case List<var E> -> {
                 out.append('[');
@@ -286,7 +286,7 @@ public final class Json {
                 }
                 out.append(']');
             }
-            default -> {
+            case Record -> {
                 out.append('{');
                 comptime for (var f : T.fields()) {
                     comptime if (f.index() > 0) out.append(',');
@@ -296,12 +296,13 @@ public final class Json {
                 }
                 out.append('}');
             }
+            default -> Comptime.error("can't encode " + T.name());
         }
     }
 }
 ```
 
-For `Json.encode(order)`, the `default` branch unrolls into one direct field read per record
+For `Json.encode(order)`, the `Record` branch unrolls into one direct field read per record
 component. The `String` branch doesn't even exist in that instantiation. `List<var E>` binds the
 element type so the recursive `write` call specializes on it.
 
@@ -310,7 +311,46 @@ That's also why comptime-dependent code is **checked per instantiation**: inside
 is `String`. The trade-off, same as Zig's, is that some errors show up where a generic is used
 instead of where it's defined. Worth it.
 
+The full version of that encoder is `tests/programs/JsonEncode.javai`, and its output matches a
+reflection version running on the JDK.
+
+### What works today
+
+| You write | What it does |
+| --- | --- |
+| `comptime switch (T) { case int, String -> ... }` | Keeps only the first case that fits. Works as a statement or an expression |
+| `case List<var E>`, `case Map<String, var V>`, `case var E[]` | Matches and names the part you need, as a type you can use inside that case |
+| `comptime for (var f : T.fields())` | Repeats the body once per field. `break` and `continue` work |
+| `comptime if (f.name().equals("id"))` | Keeps one branch. The other one is never checked |
+| `T.name()`, `T.fields()` | The type's name, and its fields |
+| `f.name()`, `f.index()`, `f.type()`, `f.get(object)` | One field. `get` has the field's real type, so an `int` stays an `int` |
+| `comptime var fields = T.fields();` | A name for something known at comptime |
+| `Comptime.error("...")` | Your own checker error, like Zig's `@compileError` |
+
+How it behaves, so nothing here is a surprise:
+
+- **You never mark a method as special.** If a generic method uses comptime on its own type
+  parameters, or passes them to a method that does, javai makes a version of it per type. That's why
+  `encode` in the example is a plain generic method.
+- **A case matches when a `T` would fit there**, the same as a pattern. `case Record` takes every
+  record, and `ArrayList<int>` fits `case List<var E>` with `E = int`. There's no cast and no extra
+  variable, because in that version `value` already has the real type.
+- **No match is an error**, so leaving out `default` is a fine way to say "only these types".
+- **Arguments keep their real type.** `encode(5)` runs with `T = int`, not `Integer`. Regular
+  generic methods still box, like javac.
+- **`fields()` is for records and classes.** Interfaces, enums and `Object` are errors, so you don't
+  ship `{}` by accident. Records read through an accessor if you wrote one. Private fields of
+  someone else's class stay private.
+- **These methods can't be overridden.** The caller has to know exactly which version it's getting.
+- **Errors say where they came from**:
+  `can't encode Thread (with T = Thread, called from Main.javai:57:9)`.
+- **`comptime` is still a normal name.** It only means something in front of `if`, `for`, `switch`,
+  a declaration or a value, and only in `.javai` files.
+
 ### Other shapes
+
+Not built yet, apart from constants simple enough to fold (`static final comptime int MAX = 4 * 8;`).
+The rest needs the checker to run code.
 
 ```java
 // comptime parameters: values known at check time
@@ -753,7 +793,7 @@ programs (a JSON parser first) directly in javai.
 
 ## Where we are
 
-Milestone 3 is done. Next up is milestone 4, comptime. Update this section whenever a step lands, so
+Milestone 4, comptime, is about half done: `Json.encode` works. Update this section whenever a step lands, so
 whoever picks the work up next (or me, on another machine) knows where to start.
 
 | Step | What | Status |
@@ -764,15 +804,17 @@ whoever picks the work up next (or me, on another machine) knows where to start.
 | 4 | Lazy library loading and the hand-written core library (`String`, `StringBuilder`, collections, `Objects`, `Arrays`, `Formatter`), varargs, access control, static imports | Done |
 | 5 | `List<int>` primitive specialization, see [Reified generics](#reified-generics) | Done |
 | 6 | JSON parser written in javai, the milestone deliverable, plus the record patterns and sealed exhaustiveness it needed | Done |
-| 7 | **Milestone 4: comptime** | **Next** |
+| 7 | `comptime switch`, `if` and `for`, `T.fields()`, a version of the method per type, see [Comptime](#what-works-today) | Done |
+| 8 | **Running code while checking**: comptime constants and parameters, `Comptime.embed` | **Next** |
+| 9 | Building a record from its fields, then `Json.decode`, which closes milestone 4 | After that |
 
 **The JSON parser** is `tests/programs/JsonParser.java`. A sealed `JsonValue` made of records, with
 rendering, lookups and transforms each written as one pattern switch. Keep it handy: milestone 4's
 comptime `Json.encode` / `Json.decode` gets compared against it.
 
-**Comptime gets a head start from `List<int>`.** Specialization already re-checks a class or a method
-with a type variable fixed, caches the result, and only checks the branch that's taken when a
-condition is known. `comptime switch (T)` is that same machinery with reference types allowed.
+**Running code while checking** means the checker lowers a method, runs it in the VM and turns the
+result back into a constant. `src/check/comptime.zig` is where it plugs in: `requireConstant` is the
+one place that says "this isn't known at comptime".
 
 **How we verify a step**, the same every time:
 
@@ -822,6 +864,10 @@ Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 | Primitive class literals (`int.class`, and `T.class` when `T = int`), multi-dimensional `new T[a][b]`, array initializers of `T` | Checker error | Not scheduled |
 | Methods that take `Object` box a primitive argument | `map.get(5)` on a `Map<int, V>` allocates an `Integer` for the call. Storage and `T`-typed parameters never box | Not scheduled |
 | Diamond without a target type in specialized code | `var copy = new Box<>(value)` infers `Box<Integer>` when `T = int`, so write `new Box<T>(value)` | When real code trips on it |
+| Comptime on a class's own type parameter (`class Codec<T>` calling `T.fields()`) | Checker error, since only generic methods get a version per type | When real code asks |
+| Comptime on sealed interfaces | `T.fields()` is an error and there's no way to list the permitted types, so `Json.encode` can't take a sealed type yet | With `Json.decode`, which needs it too |
+| Annotations on fields at comptime | No way to read them, so no renaming a JSON key | When real code asks |
+| A comptime method nobody calls | Only its syntax is checked, like Zig | Deliberate |
 | Primitive type arguments on a local class | Checker error | Not scheduled |
 | Nullness inside type arguments and arrays (`List<@Nullable String>`, `String @Nullable []`) | Ignored, so elements are unspecified | Not scheduled |
 | Nullness of type variables (`<T extends @Nullable Object>`) | Type variable positions are unspecified even in `@NullMarked` code | Not scheduled |
@@ -831,9 +877,6 @@ Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 
 ## Open questions
 
-- **Comptime type patterns.** `case List<var E>` binding a type variable is the most ambitious bit
-  of syntax here. Is it the right shape, or should type inspection go through methods
-  (`T.isSubtypeOf(List.class)`, `T.typeArgs()`)?
 - **Can comptime build new types?** Zig's big trick is functions that return types. Reified generics
   cover most of that already. Leave it out until something needs it?
 - **Lombok shim scope.** `@Data`, `@Value`, `@Getter`, `@Setter`, `@Builder`, `@RequiredArgsConstructor`,

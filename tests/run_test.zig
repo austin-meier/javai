@@ -3,7 +3,7 @@ const javai = @import("javai");
 
 const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "Objects", "Arrays", "Exceptions", "Switches", "EnumsRecords", "Garbage", "Generics", "Closures", "NestedClasses", "Reified", "Varargs", "CollectionsDemo", "HashOrder", "Boxing", "StaticImports", "NumberText", "FormatFuzz", "Patterns", "JsonParser" };
 
-const superset_programs = [_][]const u8{ "Superset", "PrimitiveGenerics", "SpecializedClasses", "SpecializedMethods" };
+const superset_programs = [_][]const u8{ "Superset", "PrimitiveGenerics", "SpecializedClasses", "SpecializedMethods", "JsonEncode", "ComptimeTypes" };
 
 const Run = struct {
     exit_code: u8,
@@ -443,6 +443,168 @@ test "errors inside a primitive specialization name the type arguments" {
         \\Bad2.javai:19:23: error: incompatible types: List<int> cannot be converted to List<?>
         \\Bad2.javai:20:31: error: incompatible types: List<int> cannot be converted to List<Integer>
         \\Bad2.javai:22:9: error: no suitable method found for add(String)
+        \\
+    , result.err);
+}
+
+test "comptime errors name the type and the call that asked for it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\import java.util.*;
+        \\import javai.Comptime;
+        \\
+        \\public class Bad {
+        \\    record Job(String name, Thread worker) {}
+        \\    static class Thread {}
+        \\    static class Vault { private int secret = 1; }
+        \\    static class Outer { static <T> String read(T v) { String s = ""; comptime for (var f : T.fields()) s += f.get(v); return s; } }
+        \\
+        \\    static <T> void encode(T value) {
+        \\        comptime switch (T) {
+        \\            case String, int -> System.out.println(value);
+        \\            case Job -> {
+        \\                comptime for (var f : T.fields()) encode(f.get(value));
+        \\            }
+        \\            default -> Comptime.error("can't encode " + T.name());
+        \\        }
+        \\    }
+        \\
+        \\    static <T> int strict() {
+        \\        return comptime switch (T) {
+        \\            case int -> 1;
+        \\        };
+        \\    }
+        \\
+        \\    static <T> void runtime(T value, int n) {
+        \\        comptime if (n > 1) System.out.println(value);
+        \\    }
+        \\
+        \\    static <T> Object leak() {
+        \\        return T;
+        \\    }
+        \\
+        \\    static <T> void wrong() {
+        \\        System.out.println(T.size());
+        \\    }
+        \\
+        \\    static <T> int deep(T value, int n) {
+        \\        comptime if (T.name().equals("")) return 0;
+        \\        return n == 0 ? 0 : deep(List.of(value), n - 1);
+        \\    }
+        \\
+        \\    static <T> void plain(T value) {
+        \\        comptime for (T each : T.fields()) System.out.println(each);
+        \\    }
+        \\
+        \\    static class Holder<T> {
+        \\        T value;
+        \\        String show() { return T.name(); }
+        \\        void send() { encode(value); }
+        \\    }
+        \\
+        \\    static class Base { <T> String tag(T v) { return T.name(); } }
+        \\    static class Sub extends Base { <T> String tag(T v) { return "sub"; } }
+        \\
+        \\    public static void main(String[] args) {
+        \\        encode(new Job("a", new Thread()));
+        \\        Bad.<String>strict();
+        \\        runtime(1, 2);
+        \\        Bad.<String>leak();
+        \\        Bad.<String>wrong();
+        \\        deep(1, 2);
+        \\        plain(new Job("a", null));
+        \\        System.out.println(new Base().tag(1));
+        \\        System.out.println(Outer.read(new Vault()));
+        \\        System.out.println(Outer.read(List.of(1)));
+        \\        comptime int count = args.length;
+        \\    }
+        \\}
+    ;
+    const result = try runProgram(arena.allocator(), "Bad.javai", source);
+    try std.testing.expectEqual(@as(u8, 1), result.exit_code);
+    try std.testing.expectEqualStrings(
+        \\Bad.javai:8:93: error: List<Integer> has no fields to list, since it's an interface; give it its own case (with T = List<Integer>, called from Bad.javai:66:28)
+        \\Bad.javai:16:24: error: can't encode Thread (with T = Thread, called from Bad.javai:57:9)
+        \\Bad.javai:21:16: error: no case matches String; add one, or a default (with T = String, called from Bad.javai:58:9)
+        \\Bad.javai:27:22: error: this isn't known at comptime; only constants, types and their fields are so far (with T = int, called from Bad.javai:59:9)
+        \\Bad.javai:31:16: error: T is a type, not a value; use comptime switch (T), T.name() or T.fields()
+        \\Bad.javai:35:28: error: at comptime a type has name() and fields(), and size() isn't one of them (with T = String, called from Bad.javai:61:9)
+        \\Bad.javai:40:29: error: deep keeps calling itself with a bigger type, so there would be no end to the versions of it (with T = List<List<List<List<List<List<List<List<List<Integer>>>>>>>>>, called from Bad.javai:62:9)
+        \\Bad.javai:44:23: error: declare each with var; every field is its own type (with T = Job, called from Bad.javai:63:9)
+        \\Bad.javai:49:32: error: T isn't known at comptime here; only a method's own type parameters are
+        \\Bad.javai:50:23: error: encode needs to know its type at comptime, and T isn't known here
+        \\Bad.javai:64:28: error: tag uses comptime, so it can't override or be overridden: every call has to know exactly which version it gets
+        \\Bad.javai:67:30: error: this isn't known at comptime; only constants, types and their fields are so far
+        \\
+    , result.err);
+}
+
+test "comptime needs a .javai file" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\public class Plain {
+        \\    static <T> void a(T t) { comptime if (true) System.out.println(1); }
+        \\    static comptime int X = 1;
+        \\    void b() { comptime int y = 2; }
+        \\    static int c(comptime int size) { return size; }
+        \\    public static void main(String[] args) { }
+        \\}
+    ;
+    const result = try runProgram(arena.allocator(), "Plain.java", source);
+    try std.testing.expectEqual(@as(u8, 1), result.exit_code);
+    try std.testing.expectEqualStrings(
+        \\Plain.java:2:39: error: comptime needs a .javai file
+        \\Plain.java:3:29: error: comptime needs a .javai file
+        \\Plain.java:4:29: error: comptime needs a .javai file
+        \\Plain.java:5:31: error: comptime parameters aren't supported yet
+        \\
+    , result.err);
+}
+
+test "comptime field reads respect private" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\import org.jspecify.annotations.*;
+        \\class Vault { private int secret = 1; }
+        \\@NullMarked
+        \\class Tools {
+        \\    static <T> String read(T v) { String s = ""; comptime for (var f : T.fields()) s += f.get(v); return s; }
+        \\    record Maybe(@Nullable String text, String sure) {}
+        \\    static int length(String s) { return s.length(); }
+        \\    static <T> int sizes(T v) { int n = 0; comptime for (var f : T.fields()) n += length(f.get(v)); return n; }
+        \\}
+        \\public class Priv { public static void main(String[] args) { System.out.println(Tools.read(new Vault())); } }
+    ;
+    const result = try runProgram(arena.allocator(), "Priv.javai", source);
+    try std.testing.expectEqual(@as(u8, 1), result.exit_code);
+    try std.testing.expectEqualStrings(
+        \\Priv.javai:5:89: error: secret has private access in Vault (with T = Vault, called from Priv.javai:10:81)
+        \\
+    , result.err);
+}
+
+test "comptime field reads keep their nullness" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\import org.jspecify.annotations.*;
+        \\class Vault { private int secret = 1; }
+        \\@NullMarked
+        \\class Tools {
+        \\    static <T> String read(T v) { String s = ""; comptime for (var f : T.fields()) s += f.get(v); return s; }
+        \\    record Maybe(@Nullable String text, String sure) {}
+        \\    static int length(String s) { return s.length(); }
+        \\    static <T> int sizes(T v) { int n = 0; comptime for (var f : T.fields()) n += length(f.get(v)); return n; }
+        \\}
+        \\public class Priv { public static void main(String[] args) { System.out.println(Tools.sizes(new Tools.Maybe(null, "x"))); } }
+    ;
+    const result = try runProgram(arena.allocator(), "Nulls.javai", source);
+    try std.testing.expectEqual(@as(u8, 1), result.exit_code);
+    try std.testing.expectEqualStrings(
+        \\Nulls.javai:8:90: error: passing 'text', which may be null, as non-null parameter 1 of length()
         \\
     , result.err);
 }

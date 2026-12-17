@@ -52,6 +52,7 @@ pub const Modifiers = struct {
         default: bool = false,
         sealed: bool = false,
         non_sealed: bool = false,
+        @"comptime": bool = false,
     };
 
     pub fn isEmpty(modifiers: Modifiers) bool {
@@ -176,6 +177,7 @@ pub const Type = struct {
         named: []const Segment,
         array: *const Type,
         wildcard: ?Bound,
+        capture: Name,
         annotated: Annotated,
     };
 
@@ -223,6 +225,7 @@ pub const Stmt = struct {
         yield: *const Expr,
         labeled: Labeled,
         @"switch": Switch,
+        @"comptime": *const Stmt,
         @"try": Try,
         synchronized: Synchronized,
         assert: Assert,
@@ -285,6 +288,7 @@ pub const Label = union(enum) {
     default,
     expr: *const Expr,
     pattern: Pattern,
+    type: Type,
 };
 
 pub const Pattern = struct {
@@ -368,6 +372,7 @@ pub const Expr = struct {
         lambda: Lambda,
         method_ref: MethodRef,
         @"switch": Switch,
+        @"comptime": *const Expr,
         this: ?*const Expr,
         super: ?*const Expr,
         class_literal: Type,

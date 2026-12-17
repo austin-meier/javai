@@ -1,5 +1,6 @@
 const std = @import("std");
 const ast = @import("../syntax/ast.zig");
+const comptime_eval = @import("comptime.zig");
 const library = @import("../library.zig");
 const generics = @import("generics.zig");
 const lexer = @import("../syntax/lexer.zig");
@@ -86,7 +87,7 @@ pub fn check(arena: Allocator, sources: []const Source, scope: Scope) Allocator.
     };
 }
 
-const Error = error{ CheckError, OutOfMemory };
+pub const Error = error{ CheckError, OutOfMemory };
 
 const box_names = [_]struct { []const u8, []const u8 }{
     .{ "boolean", "java.lang.Boolean" },
@@ -206,7 +207,7 @@ const ImportedName = struct {
     name: ?[]const u8,
 };
 
-const Checker = struct {
+pub const Checker = struct {
     arena: Allocator,
     diagnostics: std.ArrayList(Diagnostic) = .empty,
     classes: std.ArrayList(ClassBuilder) = .empty,
@@ -231,6 +232,13 @@ const Checker = struct {
     specialized_methods: std.ArrayList(MethodSpecialization) = .empty,
     method_fixed_vars: std.AutoHashMapUnmanaged(tir.MethodId, []const *const TypeVar) = .empty,
     specialization: ?[]const u8 = null,
+    uses_comptime: bool = false,
+    dependence: std.AutoHashMapUnmanaged(tir.MethodId, comptime_eval.Dependence) = .empty,
+    dependence_revisits: usize = 0,
+    resolving_dependence: bool = false,
+    probe: ?*comptime_eval.Probe = null,
+    called_from: ?[]const u8 = null,
+    call_sites: std.AutoHashMapUnmanaged(tir.MethodId, []const u8) = .empty,
 
     fn loadLibrary(c: *Checker, position: usize) Allocator.Error!ClassId {
         if (c.loaded[position]) |id| return id;
@@ -295,15 +303,13 @@ const Checker = struct {
     fn note(c: *Checker, path: []const u8, span: ast.Span, comptime format: []const u8, args: anytype) Allocator.Error!void {
         const plain = try std.fmt.allocPrint(c.arena, format, args);
         const message = if (c.specialization) |context| blk: {
-            for (c.diagnostics.items) |existing| {
-                if (existing.span.start == span.start and std.mem.eql(u8, existing.path, path)) return;
-            }
+            if (c.alreadyNoted(path, span)) return;
             break :blk try std.fmt.allocPrint(c.arena, "{s} (with {s})", .{ plain, context });
         } else plain;
         try c.diagnostics.append(c.arena, .{ .path = path, .message = message, .span = span });
     }
 
-    fn typeName(c: *Checker, t: Type) Allocator.Error![]const u8 {
+    pub fn typeName(c: *Checker, t: Type) Allocator.Error![]const u8 {
         return switch (t) {
             .class => |class_type| {
                 const name = c.classes.items[c.originOf(class_type.id)].name;
@@ -355,11 +361,11 @@ const Checker = struct {
         }
     }
 
-    fn originOf(c: *const Checker, id: ClassId) ClassId {
+    pub fn originOf(c: *const Checker, id: ClassId) ClassId {
         return c.classes.items[id].origin orelse id;
     }
 
-    fn expandArgs(c: *Checker, class: types.ClassType) Allocator.Error![]const Type {
+    pub fn expandArgs(c: *Checker, class: types.ClassType) Allocator.Error![]const Type {
         const pattern = c.classes.items[class.id].pattern;
         if (pattern.len == 0) return class.args;
         const expanded = try c.arena.alloc(Type, pattern.len);
@@ -466,7 +472,7 @@ const Checker = struct {
     fn patternText(c: *Checker, pattern: []const ?Type) Allocator.Error![]const u8 {
         var text: std.ArrayList(u8) = .empty;
         for (pattern, 0..) |primitive, index| {
-            try text.print(c.arena, "{s}{s}", .{ if (index == 0) "<" else ",", if (primitive) |t| @tagName(t) else "?" });
+            try text.print(c.arena, "{s}{s}", .{ if (index == 0) "<" else ",", if (primitive) |t| try c.typeName(t) else "?" });
         }
         try text.append(c.arena, '>');
         return text.items;
@@ -536,8 +542,9 @@ const Checker = struct {
         const of_method = if (method_id) |id| c.method_fixed_vars.get(id) orelse &.{} else &.{};
         var text: std.ArrayList(u8) = .empty;
         for ([_][]const *const TypeVar{ of_method, c.classes.items[class_id].fixed_vars }) |vars| for (vars) |variable| {
-            try text.print(c.arena, "{s}{s} = {s}", .{ if (text.items.len > 0) ", " else "", variable.name, @tagName(variable.fixed.?) });
+            try text.print(c.arena, "{s}{s} = {s}", .{ if (text.items.len > 0) ", " else "", variable.name, try c.typeName(variable.fixed.?) });
         };
+        if (method_id) |id| if (c.call_sites.get(id)) |site| try text.print(c.arena, ", called from {s}", .{site});
         return if (text.items.len > 0) text.items else null;
     }
 
@@ -560,7 +567,7 @@ const Checker = struct {
         };
     }
 
-    fn substitute(c: *Checker, t: Type, s: Substitution) Allocator.Error!Type {
+    pub fn substitute(c: *Checker, t: Type, s: Substitution) Allocator.Error!Type {
         const replaced = try generics.substitute(c.arena, t, s);
         return if (generics.hasPrimitiveArgument(replaced)) c.normalize(replaced) else replaced;
     }
@@ -572,7 +579,7 @@ const Checker = struct {
         return result;
     }
 
-    fn asGeneric(c: *Checker, t: Type, origin: ClassId) Allocator.Error!?types.ClassType {
+    pub fn asGeneric(c: *Checker, t: Type, origin: ClassId) Allocator.Error!?types.ClassType {
         switch (t) {
             .class => |class| {
                 if (c.originOf(class.id) == origin) return class;
@@ -725,7 +732,7 @@ const Checker = struct {
         return expanded;
     }
 
-    fn findMethod(c: *const Checker, class: ClassId, name: []const u8, params: []const Type) ?tir.MethodId {
+    pub fn findMethod(c: *const Checker, class: ClassId, name: []const u8, params: []const Type) ?tir.MethodId {
         for (c.classes.items[class].methods.items) |method_id| {
             const method = c.methods.items[method_id];
             if (std.mem.eql(u8, method.name, name) and sameTypes(method.params, params)) return method_id;
@@ -754,9 +761,9 @@ const Checker = struct {
 
     fn checkNullness(c: *Checker, classes: []const tir.Class) Allocator.Error!void {
         const program: tir.Program = .{ .classes = classes, .methods = c.methods.items, .fields = c.fields.items };
-        for (c.methods.items, c.method_decls.items) |method, decl| {
+        for (c.methods.items, c.method_decls.items, 0..) |method, decl, index| {
             const owner = c.classes.items[method.owner];
-            if (owner.library or owner.origin != null or method.name[method.name.len - 1] == '>' and method.kind != .constructor and !std.mem.eql(u8, method.name, "<clinit>")) continue;
+            if (owner.library or owner.origin != null or c.isPrimitiveVersion(@intCast(index))) continue;
             const code = switch (method.body) {
                 .code => |code| code,
                 else => continue,
@@ -767,9 +774,23 @@ const Checker = struct {
                 else => owner.null_marked,
             };
             for (try nullness.analyze(c.arena, program, method, code, marked)) |finding| {
+                if (c.alreadyNoted(owner.source_path orelse "", finding.span)) continue;
                 try c.diagnostics.append(c.arena, .{ .path = owner.source_path orelse "", .message = finding.message, .span = finding.span });
             }
         }
+    }
+
+    fn isPrimitiveVersion(c: *const Checker, method_id: tir.MethodId) bool {
+        const fixed = c.method_fixed_vars.get(method_id) orelse return false;
+        for (fixed) |variable| if (!variable.fixed.?.isPrimitive()) return false;
+        return true;
+    }
+
+    fn alreadyNoted(c: *const Checker, path: []const u8, span: ast.Span) bool {
+        for (c.diagnostics.items) |existing| {
+            if (existing.span.start == span.start and std.mem.eql(u8, existing.path, path)) return true;
+        }
+        return false;
     }
 
     fn ancestorsOf(c: *Checker, id: ClassId) Allocator.Error![]const ClassId {
@@ -859,7 +880,7 @@ const Checker = struct {
         return true;
     }
 
-    fn memberSubstitution(c: *Checker, receiver: Type, owner: ClassId) Allocator.Error!Substitution {
+    pub fn memberSubstitution(c: *Checker, receiver: Type, owner: ClassId) Allocator.Error!Substitution {
         const vars = c.classes.items[owner].type_params;
         if (vars.len == 0) return .empty;
         const view = try c.asSuper(receiver, owner) orelse return .empty;
@@ -897,6 +918,7 @@ const Checker = struct {
     }
 
     fn declareSource(c: *Checker, source: Source) Allocator.Error!void {
+        if (!source.library and std.mem.endsWith(u8, source.path, ".javai")) c.uses_comptime = true;
         const package = if (source.unit.package) |declared| try joinNames(c.arena, declared.name.parts) else "";
         const first_class = c.classes.items.len;
         defer for (c.classes.items[first_class..], first_class..) |*builder, id| {
@@ -1138,6 +1160,7 @@ const Checker = struct {
             .enumeration => {
                 const super = try c.findClassByQualifiedName("java.lang.Enum");
                 c.classes.items[id].superclass = super;
+                c.classes.items[id].super_type = .{ .class = .{ .id = super.?, .args = try c.arena.dupe(Type, &.{Type.of(id)}) } };
             },
             .record => {
                 const super = try c.findClassByQualifiedName("java.lang.Record");
@@ -1246,6 +1269,10 @@ const Checker = struct {
     fn resolveParams(c: *Checker, id: ClassId, method_vars: []const *const TypeVar, params: []const ast.Param) Error![]const Type {
         const resolved = try c.arena.alloc(Type, params.len);
         for (params, resolved, 1..) |param, *param_type, position| {
+            if (param.modifiers.flags.@"comptime") {
+                try c.note(c.pathOf(id), param.name.span, "comptime parameters aren't supported yet", .{});
+                return error.CheckError;
+            }
             if (param.variadic and position != params.len) {
                 try c.note(c.pathOf(id), param.name.span, "a varargs parameter must be the last parameter", .{});
                 return error.CheckError;
@@ -1346,7 +1373,7 @@ const Checker = struct {
 
     const RawPolicy = enum { reject, wildcards, bare };
 
-    fn resolveTypeWith(c: *Checker, context: ClassId, method_vars: []const *const TypeVar, syntax: ast.Type, raw: RawPolicy) Error!Type {
+    pub fn resolveTypeWith(c: *Checker, context: ClassId, method_vars: []const *const TypeVar, syntax: ast.Type, raw: RawPolicy) Error!Type {
         const path = c.pathOf(context);
         switch (syntax.kind) {
             .primitive => |primitive| return switch (primitive) {
@@ -1354,6 +1381,7 @@ const Checker = struct {
             },
             .array => |element| return c.arrayOf(try c.resolveTypeIn(context, method_vars, element.*), 1),
             .annotated => |annotated| return c.boxedWhenNullable(annotated.annotations, annotated.type.*, try c.resolveTypeWith(context, method_vars, annotated.type.*, raw)),
+            .capture => return object_type,
             .wildcard => {
                 try c.note(path, syntax.span, "wildcards are only allowed as type arguments", .{});
                 return error.CheckError;
@@ -1429,6 +1457,7 @@ const Checker = struct {
                 try c.note(c.pathOf(context), syntax.span, "primitive type arguments need a .javai file (or use a box like Integer)", .{});
                 return error.CheckError;
             },
+            .capture => return (try c.unboundedArgs(1))[0],
             .annotated => |annotated| return c.boxedWhenNullable(annotated.annotations, annotated.type.*, try c.resolveTypeArgument(context, method_vars, annotated.type.*)),
             else => return c.resolveTypeIn(context, method_vars, syntax),
         }
@@ -1442,7 +1471,7 @@ const Checker = struct {
         return args;
     }
 
-    fn findTypeVar(c: *const Checker, context: ClassId, method_vars: []const *const TypeVar, name: []const u8) ?*const TypeVar {
+    pub fn findTypeVar(c: *const Checker, context: ClassId, method_vars: []const *const TypeVar, name: []const u8) ?*const TypeVar {
         if (variableNamed(method_vars, name) orelse c.classVariableNamed(context, name)) |found| return found;
         var scope = c.type_scope;
         while (scope) |checker| : (scope = checker.parent) {
@@ -1585,7 +1614,7 @@ const Checker = struct {
         return false;
     }
 
-    fn isSubtype(c: *Checker, from: Type, to: Type) Allocator.Error!bool {
+    pub fn isSubtype(c: *Checker, from: Type, to: Type) Allocator.Error!bool {
         if (from.eql(to)) return true;
         switch (from) {
             .null => return to.isReference(),
@@ -1606,7 +1635,7 @@ const Checker = struct {
         return true;
     }
 
-    fn contains(c: *Checker, actual: Type, wanted: Type) Allocator.Error!bool {
+    pub fn contains(c: *Checker, actual: Type, wanted: Type) Allocator.Error!bool {
         if (wanted != .wildcard) return actual.eql(wanted);
         const bound = wanted.wildcard.bound;
         return switch (wanted.wildcard.kind) {
@@ -1923,17 +1952,31 @@ const Checker = struct {
         try c.checkStaticInit(id, path, parent);
     }
 
-    fn checkMethod(c: *Checker, method_id: tir.MethodId) Allocator.Error!void {
+    pub fn checkMethod(c: *Checker, method_id: tir.MethodId) Allocator.Error!void {
         return c.checkMethodWithin(method_id, null);
+    }
+
+    fn isComptimeField(c: *const Checker, field_id: tir.FieldId) bool {
+        const index = c.field_members.items[field_id] orelse return false;
+        const member = c.classes.items[c.fields.items[field_id].owner].members[index];
+        return member == .field and member.field.modifiers.flags.@"comptime";
     }
 
     fn checkMethodWithin(c: *Checker, method_id: tir.MethodId, parent: ?*MethodChecker) Allocator.Error!void {
         const method = c.methods.items[method_id];
         const id = method.owner;
         const path = c.classes.items[id].source_path orelse return;
+        if (parent == null and try comptime_eval.dependsOnType(c, method_id)) return;
         const saved_specialization = c.specialization;
-        if (parent == null) c.specialization = try c.describeFixed(method_id, id);
-        defer c.specialization = saved_specialization;
+        const saved_call_site = c.called_from;
+        if (parent == null) {
+            c.specialization = try c.describeFixed(method_id, id);
+            c.called_from = c.call_sites.get(method_id);
+        }
+        defer {
+            c.specialization = saved_specialization;
+            c.called_from = saved_call_site;
+        }
         const code: ?tir.Code = switch (c.method_decls.items[method_id]) {
             .none => null,
             .method => |decl| if (decl.body) |body| blk: {
@@ -2138,6 +2181,7 @@ const Inference = struct {
     c: *Checker,
     vars: []const *const TypeVar,
     bounds: []Bounds,
+    exact: bool = false,
 
     const Bounds = struct {
         equal: ?Type = null,
@@ -2162,7 +2206,7 @@ const Inference = struct {
         const c = inference.c;
         if (actual == .null or actual == .void or !generics.mentions(formal, inference.vars)) return;
         if (inference.indexOf(formal)) |index| {
-            const reference = if (actual.isPrimitive() and relation != .equal) (try c.boxedType(actual)) orelse return else actual;
+            const reference = if (actual.isPrimitive() and relation != .equal and !(inference.exact and relation == .argument)) (try c.boxedType(actual)) orelse return else actual;
             const bounds = &inference.bounds[index];
             switch (relation) {
                 .argument => try bounds.lower.append(c.arena, generics.upperBound(reference)),
@@ -2233,16 +2277,24 @@ const Inference = struct {
         }
     }
 
+    fn lowerBound(inference: *Inference, lower: []const Type) Allocator.Error!Type {
+        const c = inference.c;
+        for (lower[1..]) |other| {
+            if (!other.eql(lower[0])) break;
+        } else return lower[0];
+        var lub = (try c.boxedType(lower[0])) orelse lower[0];
+        for (lower[1..]) |other| lub = try c.commonSupertype(lub, (try c.boxedType(other)) orelse other);
+        return lub;
+    }
+
     fn partial(inference: *Inference) Allocator.Error!Substitution {
         const c = inference.c;
         var vars: std.ArrayList(*const TypeVar) = .empty;
         var args: std.ArrayList(Type) = .empty;
         for (inference.vars, inference.bounds) |variable, bounds| {
-            const known: ?Type = if (bounds.equal) |equal| equal else if (bounds.lower.items.len > 0) blk: {
-                var lub = bounds.lower.items[0];
-                for (bounds.lower.items[1..]) |other| lub = try c.commonSupertype(lub, other);
-                break :blk lub;
-            } else if (bounds.upper.items.len > 0) bounds.upper.items[0] else null;
+            const known: ?Type = if (bounds.equal) |equal| equal else if (bounds.lower.items.len > 0)
+                try inference.lowerBound(bounds.lower.items)
+            else if (bounds.upper.items.len > 0) bounds.upper.items[0] else null;
             if (known) |value| {
                 try vars.append(c.arena, variable);
                 try args.append(c.arena, value);
@@ -2260,9 +2312,7 @@ const Inference = struct {
             if (bounds.equal) |equal| {
                 slot.* = equal;
             } else if (bounds.lower.items.len > 0) {
-                var lub = bounds.lower.items[0];
-                for (bounds.lower.items[1..]) |other| lub = try c.commonSupertype(lub, other);
-                slot.* = lub;
+                slot.* = try inference.lowerBound(bounds.lower.items);
             } else if (bounds.upper.items.len > 0) {
                 slot.* = bounds.upper.items[0];
                 for (bounds.upper.items[1..]) |other| {
@@ -2312,16 +2362,18 @@ fn segmentsText(arena: Allocator, segments: []const ast.Type.Segment) Allocator.
     return text.items;
 }
 
-const Operand = union(enum) {
+pub const Operand = union(enum) {
     value: *const tir.Expr,
     class: ClassId,
     package: []const u8,
+    known: comptime_eval.Known,
 };
 
 const Binding = struct {
     name: []const u8,
     local: tir.LocalId,
     class: ?ClassId = null,
+    known: ?comptime_eval.Known = null,
 };
 
 const JumpKind = enum { loop, switch_statement, switch_expression, label };
@@ -2332,6 +2384,7 @@ const Jump = struct {
     kind: JumpKind,
     yields: ?*std.ArrayList(*tir.Yield) = null,
     expected: ?Type = null,
+    unrolled_next: ?tir.TargetId = null,
 };
 
 const VariableTarget = struct {
@@ -2339,7 +2392,7 @@ const VariableTarget = struct {
     type: Type,
 };
 
-const MethodChecker = struct {
+pub const MethodChecker = struct {
     c: *Checker,
     class: ClassId,
     path: []const u8,
@@ -2387,7 +2440,7 @@ const MethodChecker = struct {
         mc.param_count = @intCast(mc.locals.items.len);
     }
 
-    fn hasTypeVars(t: Type) bool {
+    pub fn hasTypeVars(t: Type) bool {
         return switch (t) {
             .type_var => true,
             .class => |class| for (class.args) |arg| {
@@ -2439,7 +2492,7 @@ const MethodChecker = struct {
         return mc.fail(span, "type variable {s} isn't available at runtime here", .{variable.name});
     }
 
-    fn superset(mc: *const MethodChecker) bool {
+    pub fn superset(mc: *const MethodChecker) bool {
         return mc.c.classes.items[mc.lexicalClass()].superset;
     }
 
@@ -2509,23 +2562,23 @@ const MethodChecker = struct {
         };
     }
 
-    fn fail(mc: *MethodChecker, span: ast.Span, comptime format: []const u8, args: anytype) Error {
+    pub fn fail(mc: *MethodChecker, span: ast.Span, comptime format: []const u8, args: anytype) Error {
         try mc.c.note(mc.path, span, format, args);
         return error.CheckError;
     }
 
-    fn create(mc: *MethodChecker, value: anytype) Allocator.Error!*@TypeOf(value) {
+    pub fn create(mc: *MethodChecker, value: anytype) Allocator.Error!*@TypeOf(value) {
         const pointer = try mc.c.arena.create(@TypeOf(value));
         pointer.* = value;
         return pointer;
     }
 
-    fn makeExpr(mc: *MethodChecker, span: ast.Span, t: Type, kind: tir.Expr.Kind) Allocator.Error!*const tir.Expr {
+    pub fn makeExpr(mc: *MethodChecker, span: ast.Span, t: Type, kind: tir.Expr.Kind) Allocator.Error!*const tir.Expr {
         try mc.c.reachExpr(kind);
         return mc.create(tir.Expr{ .type = t, .span = span, .kind = kind });
     }
 
-    fn makeConstant(mc: *MethodChecker, span: ast.Span, constant: tir.Constant) Allocator.Error!*const tir.Expr {
+    pub fn makeConstant(mc: *MethodChecker, span: ast.Span, constant: tir.Constant) Allocator.Error!*const tir.Expr {
         const t: Type = switch (constant) {
             .boolean => .boolean,
             .char => .char,
@@ -2539,7 +2592,7 @@ const MethodChecker = struct {
         return mc.makeExpr(span, t, .{ .constant = constant });
     }
 
-    fn typeName(mc: *MethodChecker, t: Type) Allocator.Error![]const u8 {
+    pub fn typeName(mc: *MethodChecker, t: Type) Allocator.Error![]const u8 {
         return mc.c.typeName(t);
     }
 
@@ -2547,15 +2600,17 @@ const MethodChecker = struct {
         local: struct { owner: *MethodChecker, local: tir.LocalId },
         field: struct { class: ClassId, field: tir.FieldId },
         class: ClassId,
+        known: comptime_eval.Known,
     };
 
-    fn lookupName(mc: *MethodChecker, name: []const u8) ?Found {
+    pub fn lookupName(mc: *MethodChecker, name: []const u8) ?Found {
         var index = mc.scope.items.len;
         while (index > 0) {
             index -= 1;
             const binding = mc.scope.items[index];
             if (!std.mem.eql(u8, binding.name, name)) continue;
             if (binding.class) |id| return .{ .class = id };
+            if (binding.known) |known| return .{ .known = known };
             return .{ .local = .{ .owner = mc, .local = binding.local } };
         }
         if (!mc.lambda) {
@@ -2569,7 +2624,7 @@ const MethodChecker = struct {
         return null;
     }
 
-    fn lexicalClass(mc: *const MethodChecker) ClassId {
+    pub fn lexicalClass(mc: *const MethodChecker) ClassId {
         return if (mc.lambda) mc.c.classes.items[mc.class].enclosing.? else mc.class;
     }
 
@@ -3041,6 +3096,7 @@ const MethodChecker = struct {
                 else => switch (try mc.checkOperand(expr)) {
                     .class => |id| target_type = try c.resolveTypeWith(id, &.{}, .{ .span = expr.span, .kind = .{ .named = try c.arena.dupe(ast.Type.Segment, &.{.{ .name = .{ .text = c.classes.items[id].name, .span = expr.span }, .arguments = null }}) } }, .wildcards),
                     .package => |name| return mc.fail(expr.span, "cannot find symbol: {s}", .{name}),
+                    .known => return mc.fail(expr.span, "method references to comptime values aren't supported", .{}),
                     .value => |value| bound = value,
                 },
             },
@@ -3180,12 +3236,12 @@ const MethodChecker = struct {
         return id;
     }
 
-    fn newTarget(mc: *MethodChecker) tir.TargetId {
+    pub fn newTarget(mc: *MethodChecker) tir.TargetId {
         defer mc.target_count += 1;
         return mc.target_count;
     }
 
-    fn checkStatements(mc: *MethodChecker, statements: []const ast.Stmt) Allocator.Error![]const tir.Stmt {
+    pub fn checkStatements(mc: *MethodChecker, statements: []const ast.Stmt) Allocator.Error![]const tir.Stmt {
         const scope_mark = mc.scope.items.len;
         defer mc.scope.shrinkRetainingCapacity(scope_mark);
         return mc.checkStatementsInScope(statements);
@@ -3204,7 +3260,7 @@ const MethodChecker = struct {
         return checked.items;
     }
 
-    fn checkNestedStatement(mc: *MethodChecker, statement: *const ast.Stmt) Error!*const tir.Stmt {
+    pub fn checkNestedStatement(mc: *MethodChecker, statement: *const ast.Stmt) Error!*const tir.Stmt {
         const scope_mark = mc.scope.items.len;
         defer mc.scope.shrinkRetainingCapacity(scope_mark);
         return mc.create(try mc.checkStatement(statement));
@@ -3213,7 +3269,8 @@ const MethodChecker = struct {
     fn checkStatement(mc: *MethodChecker, statement: *const ast.Stmt) Error!tir.Stmt {
         switch (statement.kind) {
             .block => |block| return .{ .block = try mc.checkStatements(block.statements) },
-            .local => |local| return .{ .block = try mc.checkLocal(local) },
+            .local => |local| return .{ .block = if (local.modifiers.flags.@"comptime") try mc.declareConstants(local) else try mc.checkLocal(local) },
+            .@"comptime" => |inner| return comptime_eval.checkStatement(mc, inner),
             .expr => |value| {
                 if (value.kind == .constructor_call) return mc.fail(value.span, "call to {s}() must be the first statement in a constructor", .{@tagName(value.kind.constructor_call.kind)});
                 return .{ .expr = try mc.checkExpression(value) };
@@ -3234,7 +3291,11 @@ const MethodChecker = struct {
             .@"while", .do_while, .@"for", .for_each => return mc.checkLoop(statement, null),
             .labeled => |labeled| return mc.checkLabeled(labeled),
             .@"break" => |label| return .{ .@"break" = try mc.findJump(statement.span, label, .@"break") },
-            .@"continue" => |label| return .{ .@"continue" = try mc.findJump(statement.span, label, .@"continue") },
+            .@"continue" => |label| {
+                const target = try mc.findJump(statement.span, label, .@"continue");
+                for (mc.jumps.items) |jump| if (jump.target == target) if (jump.unrolled_next) |next| return .{ .@"break" = next };
+                return .{ .@"continue" = target };
+            },
             .@"return" => |value| return .{ .@"return" = try mc.checkReturn(statement.span, value) },
             .throw => |value| {
                 const thrown = try mc.checkExpression(value);
@@ -3287,6 +3348,24 @@ const MethodChecker = struct {
         return inits.items;
     }
 
+    fn declareConstants(mc: *MethodChecker, local: ast.Local) Error![]const tir.Stmt {
+        const inferred = try isVar(mc.c, mc.class, local.type);
+        const base: ?Type = if (inferred) null else try mc.resolveDeclared(local.modifiers, local.type);
+        for (local.declarators) |declarator| {
+            try comptime_eval.requireSuperset(mc, declarator.name.span);
+            const init = declarator.init orelse return mc.fail(declarator.name.span, "a comptime variable needs a value", .{});
+            const known: comptime_eval.Known = if (inferred) if (try comptime_eval.evaluate(mc, init)) |operand| switch (operand) {
+                .known => |known| known,
+                else => .{ .constant = try comptime_eval.requireConstant(mc, operand.value) },
+            } else .{ .constant = try comptime_eval.requireConstant(mc, try mc.checkExpression(init)) } else blk: {
+                const value = try mc.coerce(try mc.checkInitializer(init, base), base.?);
+                break :blk .{ .constant = try comptime_eval.requireConstant(mc, value) };
+            };
+            try mc.scope.append(mc.c.arena, .{ .name = declarator.name.text, .local = 0, .known = known });
+        }
+        return &.{};
+    }
+
     fn checkInitializer(mc: *MethodChecker, init: *const ast.Expr, expected: ?Type) Error!*const tir.Expr {
         if (init.kind == .array_initializer) {
             const target = expected orelse return mc.fail(init.span, "array initializer needs an explicit target type", .{});
@@ -3305,7 +3384,7 @@ const MethodChecker = struct {
         return mc.makeExpr(span, target, .{ .array_literal = checked });
     }
 
-    fn checkCondition(mc: *MethodChecker, condition: *const ast.Expr) Error!*const tir.Expr {
+    pub fn checkCondition(mc: *MethodChecker, condition: *const ast.Expr) Error!*const tir.Expr {
         const value = try mc.unboxed(try mc.checkExpression(condition));
         if (value.type != .boolean) {
             return mc.fail(condition.span, "incompatible types: {s} cannot be converted to boolean", .{try mc.typeName(value.type)});
@@ -3601,6 +3680,7 @@ const MethodChecker = struct {
     fn checkCaseLabel(mc: *MethodChecker, kind: tir.SwitchKind, selector_type: Type, subject: ?tir.LocalId, label: ast.Label, covers: *std.ArrayList([]const Cover)) Error!tir.CaseLabel {
         switch (label) {
             .default => return .default,
+            .type => unreachable,
             .pattern => |pattern| {
                 const local = subject orelse return mc.fail(pattern.span, "patterns on {s} switches aren't supported yet", .{try mc.typeName(selector_type)});
                 const checked = try mc.checkPattern(try mc.makeExpr(pattern.span, selector_type, .{ .local = local }), pattern);
@@ -3636,7 +3716,7 @@ const MethodChecker = struct {
         }
     }
 
-    fn constantValue(mc: *MethodChecker, value: *const tir.Expr) ?tir.Constant {
+    pub fn constantValue(mc: *MethodChecker, value: *const tir.Expr) ?tir.Constant {
         switch (value.kind) {
             .constant => |constant| return constant,
             .static_field => |field_id| {
@@ -3712,7 +3792,11 @@ const MethodChecker = struct {
 
     fn checkFieldInit(mc: *MethodChecker, field_id: tir.FieldId, init: *const ast.Expr) Error!*const tir.Expr {
         const field = mc.c.fields.items[field_id];
-        const value = try mc.coerce(try mc.checkInitializer(init, field.type), field.type);
+        const checked = try mc.coerce(try mc.checkInitializer(init, field.type), field.type);
+        const value = if (mc.c.isComptimeField(field_id)) blk: {
+            try comptime_eval.requireSuperset(mc, init.span);
+            break :blk try comptime_eval.requireConstant(mc, checked);
+        } else checked;
         const target: tir.Target = if (field.static)
             .{ .static_field = field_id }
         else
@@ -3798,9 +3882,14 @@ const MethodChecker = struct {
         } });
     }
 
-    fn checkExpression(mc: *MethodChecker, value: *const ast.Expr) Error!*const tir.Expr {
+    pub fn checkExpression(mc: *MethodChecker, value: *const ast.Expr) Error!*const tir.Expr {
         return switch (try mc.checkOperand(value)) {
             .value => |checked| checked,
+            .known => |known| mc.fail(value.span, "{s} only exists at comptime", .{switch (known) {
+                .type => "a type",
+                .field => "a field",
+                else => "a list of fields",
+            }}),
             .class => |id| mc.fail(value.span, "expected a value, found class {s}", .{mc.c.classes.items[id].name}),
             .package => |name| mc.fail(value.span, "cannot find symbol: {s}", .{name}),
         };
@@ -3810,6 +3899,7 @@ const MethodChecker = struct {
         switch (value.kind) {
             .name => |name| return mc.resolveSimpleName(value.span, name.text),
             .field => |access| return mc.resolveMember(value.span, try mc.checkOperand(access.target), access.name.text),
+            .call => return try comptime_eval.evaluate(mc, value) orelse .{ .value = try mc.checkValue(value) },
             else => return .{ .value = try mc.checkValue(value) },
         }
     }
@@ -3827,7 +3917,9 @@ const MethodChecker = struct {
                 return .{ .value = try mc.makeExpr(span, field.type, .{ .field = .{ .object = object, .field = member.field } }) };
             },
             .class => |id| return .{ .class = id },
+            .known => |known| return if (known == .constant) .{ .value = known.constant } else .{ .known = known },
         };
+        if (try comptime_eval.typeNamed(mc, span, name)) |known| return .{ .known = known };
         for (try mc.c.staticImportOwners(mc.lexicalClass(), name)) |owner| {
             const field_id = mc.c.findField(owner, name) orelse continue;
             const field = mc.c.fields.items[field_id];
@@ -3845,7 +3937,7 @@ const MethodChecker = struct {
         return .{ .class = id };
     }
 
-    fn requireFieldAccess(mc: *MethodChecker, span: ast.Span, field_id: tir.FieldId) Error!void {
+    pub fn requireFieldAccess(mc: *MethodChecker, span: ast.Span, field_id: tir.FieldId) Error!void {
         const field = mc.c.fields.items[field_id];
         if (mc.c.canAccess(mc.class, field.owner, field.access)) return;
         return mc.fail(span, "{s}", .{try mc.c.accessProblem(field.name, field.owner, field.access)});
@@ -3853,6 +3945,7 @@ const MethodChecker = struct {
 
     fn resolveMember(mc: *MethodChecker, span: ast.Span, target: Operand, name: []const u8) Error!Operand {
         switch (target) {
+            .known => return mc.fail(span, "{s} isn't something a type or field has at comptime; call name(), fields(), type() or get(object)", .{name}),
             .class => |id| {
                 if (mc.c.findNested(id, name)) |nested| return mc.classOperand(span, nested);
                 const field_id = mc.c.findField(id, name) orelse
@@ -3890,6 +3983,7 @@ const MethodChecker = struct {
         switch (value.kind) {
             .literal => |literal| return mc.checkLiteral(span, literal),
             .call => |invocation| return mc.checkCall(span, invocation, null),
+            .@"comptime" => |inner| return comptime_eval.checkValue(mc, span, inner, null),
             .unary => |unary| return mc.checkUnary(span, unary),
             .binary => |binary| {
                 const lhs = try mc.checkExpression(binary.lhs);
@@ -3930,7 +4024,7 @@ const MethodChecker = struct {
         }
     }
 
-    fn checkSwitchValue(mc: *MethodChecker, span: ast.Span, syntax: ast.Switch, expected: ?Type) Error!*const tir.Expr {
+    pub fn checkSwitchValue(mc: *MethodChecker, span: ast.Span, syntax: ast.Switch, expected: ?Type) Error!*const tir.Expr {
         const checked = try mc.checkSwitch(span, syntax, true, expected);
         return mc.makeExpr(span, mc.locals.items[checked.result.?].type, .{ .switch_value = checked });
     }
@@ -4582,6 +4676,7 @@ const MethodChecker = struct {
             } else switch (try mc.checkOperand(target)) {
                 .class => |id| class = id,
                 .package => |name| return mc.fail(target.span, "cannot find symbol: {s}", .{name}),
+                .known => unreachable,
                 .value => |found| {
                     const boxes = mc.c.specialization != null and found.type.isPrimitive();
                     if (boxes) if (try mc.callOnPrimitive(span, found, invocation)) |direct| return direct;
@@ -4617,6 +4712,10 @@ const MethodChecker = struct {
         const scope_receiver = receiver_type orelse if (search_enclosing) try mc.c.thisType(class) else null;
         const checked = try mc.checkArgumentsFor(candidates, invocation.arguments, scope_receiver, &.{}, expected);
         const arguments = checked.arguments;
+        if (arguments.len == 1 and std.mem.eql(u8, mc.c.classes.items[class].binary_name, "javai.Comptime")) {
+            const message = (try comptime_eval.requireConstant(mc, arguments[0])).kind.constant;
+            if (message == .string) return mc.fail(span, "{f}", .{std.unicode.fmtUtf16Le(message.string)});
+        }
         if (try mc.equalValues(span, class, invocation.name.text, arguments)) |compared| return compared;
         const chosen = try mc.selectMethod(span, candidates, arguments, .{ .receiver = scope_receiver, .explicit = explicit, .expected = expected, .pending = checked.pending }) orelse
             return mc.fail(span, "no suitable method found for {s}({s})", .{ invocation.name.text, try mc.argumentTypes(arguments) });
@@ -4711,10 +4810,11 @@ const MethodChecker = struct {
         return if (mc.c.classes.items[t.class.id].origin != null) t else null;
     }
 
-    fn checkExpecting(mc: *MethodChecker, value: *const ast.Expr, expected: ?Type) Error!*const tir.Expr {
+    pub fn checkExpecting(mc: *MethodChecker, value: *const ast.Expr, expected: ?Type) Error!*const tir.Expr {
         return switch (value.kind) {
             .new => |new| mc.checkNew(value.span, new, expected),
-            .call => |invocation| mc.checkCall(value.span, invocation, expected),
+            .call => |invocation| if (try comptime_eval.evaluate(mc, value) != null) mc.checkExpression(value) else mc.checkCall(value.span, invocation, expected),
+            .@"comptime" => |inner| comptime_eval.checkValue(mc, value.span, inner, expected),
             .lambda, .method_ref => if (expected) |target| mc.checkFunctional(value, target, null) else mc.checkExpression(value),
             .conditional => |conditional| mc.checkConditional(value.span, conditional, expected),
             .@"switch" => |syntax| mc.checkSwitchValue(value.span, syntax, expected),
@@ -4804,11 +4904,13 @@ const MethodChecker = struct {
     }
 
     fn selectSpecialized(mc: *MethodChecker, span: ast.Span, candidates: []const tir.MethodId, arguments: []*const tir.Expr, context: CallContext) Error!?Invocation {
-        if (anyPrimitive(context.explicit)) return mc.selectExplicit(span, candidates, arguments, context);
+        if (anyPrimitive(context.explicit) or (context.explicit.len > 0 and try mc.anyPerType(candidates))) return mc.selectExplicit(span, candidates, arguments, context);
         const chosen = try mc.selectAmong(span, candidates, arguments, context) orelse return null;
-        if (!anyPrimitive(chosen.type_args)) return chosen;
+        const per_type = try comptime_eval.dependsOnType(mc.c, chosen.method);
+        if (per_type and mc.deferredToCaller(chosen.type_args)) return chosen;
+        if (!per_type and !anyPrimitive(chosen.type_args)) return chosen;
         const method_id = try mc.specializedMethod(span, chosen.method, chosen.type_args);
-        const type_args = try referenceArgs(mc.c.arena, chosen.type_args);
+        const type_args: []const Type = if (per_type) &.{} else try referenceArgs(mc.c.arena, chosen.type_args);
         var retyped = context;
         retyped.explicit = type_args;
         retyped.expected = null;
@@ -4830,6 +4932,7 @@ const MethodChecker = struct {
             const method = c.methods.items[method_id];
             if (method.type_params.len != context.explicit.len) continue;
             if (method.params.len != arguments.len and !method.variadic) continue;
+            if (try comptime_eval.dependsOnType(c, method_id) and mc.deferredToCaller(context.explicit)) return mc.selectAmong(span, &.{method_id}, arguments, context);
             try specialized.append(c.arena, try mc.specializedMethod(span, method_id, context.explicit));
         }
         var retyped = context;
@@ -4843,7 +4946,29 @@ const MethodChecker = struct {
         if (c.classes.items[method.owner].local) {
             return mc.fail(span, "primitive type arguments for {s} aren't supported yet; its class is local", .{method.name});
         }
-        return c.specializeMethod(method_id, try primitivePattern(c.arena, type_args));
+        if (!try comptime_eval.dependsOnType(c, method_id)) return c.specializeMethod(method_id, try primitivePattern(c.arena, type_args));
+        if (comptime_eval.isOpen(type_args)) {
+            return mc.fail(span, "{s} needs to know its type at comptime, and {s} isn't known here", .{ method.name, try mc.typeName(type_args[0]) });
+        }
+        try comptime_eval.requireSpecializable(mc, span, method_id, type_args);
+        const pattern = try c.arena.alloc(?Type, type_args.len);
+        for (type_args, pattern) |arg, *slot| slot.* = arg;
+        const count = c.methods.items.len;
+        const specialized = try c.specializeMethod(method_id, pattern);
+        if (specialized >= count) try c.call_sites.put(c.arena, specialized, try comptime_eval.callSite(mc, span));
+        return specialized;
+    }
+
+    fn anyPerType(mc: *MethodChecker, candidates: []const tir.MethodId) Allocator.Error!bool {
+        for (candidates) |method_id| if (try comptime_eval.dependsOnType(mc.c, method_id)) return true;
+        return false;
+    }
+
+    fn deferredToCaller(mc: *MethodChecker, type_args: []const Type) bool {
+        const probe = mc.c.probe orelse return false;
+        if (!comptime_eval.isOpen(type_args)) return false;
+        probe.found = true;
+        return true;
     }
 
     fn selectAmong(mc: *MethodChecker, span: ast.Span, candidates: []const tir.MethodId, arguments: []*const tir.Expr, context: CallContext) Error!?Invocation {
@@ -4886,6 +5011,7 @@ const MethodChecker = struct {
             break :blk .{ .vars = vars, .args = context.explicit };
         } else blk: {
             var inference = try Inference.init(c, vars);
+            inference.exact = try comptime_eval.dependsOnType(c, method_id);
             for (params, arguments, 0..) |param, argument, index| {
                 if (mc.pendingAt(context, index) == null) try inference.constrain(param, argument.type, .argument);
             }
@@ -5025,7 +5151,7 @@ const MethodChecker = struct {
         return mc.makeExpr(value.span, primitive, .{ .call = .{ .method = method_id, .dispatch = .special, .receiver = value, .arguments = &.{} } });
     }
 
-    fn coerce(mc: *MethodChecker, value: *const tir.Expr, target: Type) Error!*const tir.Expr {
+    pub fn coerce(mc: *MethodChecker, value: *const tir.Expr, target: Type) Error!*const tir.Expr {
         if (value.type.eql(target)) return value;
         if (value.type.isPrimitive() and target.isPrimitive()) {
             if (Type.widensTo(value.type, target)) return mc.convert(value, target);
@@ -5066,7 +5192,7 @@ fn diagnosticBefore(_: void, a: Diagnostic, b: Diagnostic) bool {
     return a.span.start < b.span.start;
 }
 
-fn variableNamed(vars: []const *const TypeVar, name: []const u8) ?*const TypeVar {
+pub fn variableNamed(vars: []const *const TypeVar, name: []const u8) ?*const TypeVar {
     for (vars) |variable| if (std.mem.eql(u8, variable.name, name)) return variable;
     return null;
 }
@@ -5213,14 +5339,14 @@ fn isDiamond(syntax: ast.Type) bool {
     return arguments.len == 0;
 }
 
-fn declaresMethod(decl: *const ast.TypeDecl, name: []const u8, param_count: usize) bool {
+pub fn declaresMethod(decl: *const ast.TypeDecl, name: []const u8, param_count: usize) bool {
     for (decl.members) |member| {
         if (member == .method and std.mem.eql(u8, member.method.name.text, name) and member.method.params.len == param_count) return true;
     }
     return false;
 }
 
-fn isVar(c: *Checker, context: ClassId, syntax: ast.Type) Allocator.Error!bool {
+pub fn isVar(c: *Checker, context: ClassId, syntax: ast.Type) Allocator.Error!bool {
     return syntax.kind == .named and syntax.kind.named.len == 1 and
         std.mem.eql(u8, syntax.kind.named[0].name.text, "var") and try c.findClass(context, "var") == null;
 }

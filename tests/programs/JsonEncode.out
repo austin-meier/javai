@@ -1,0 +1,6 @@
+{"id":1042,"status":"SHIPPED","ship":{"street":"1 \"Main\" St\tRear","unit":"2b","region":"Q"},"lines":[{"sku":"ENV-10","quantity":250,"price":0.125,"discount":null},{"sku":"FLD\\7","quantity":4,"price":12.5,"discount":5}],"bins":{"a":[1,2],"b":[]},"tags":["x",null],"rush":true,"history":["PENDING"]}
+{"value":1,"left":{"value":2,"left":null,"right":null},"right":null}
+{"value":1,"left":{"value":2,"left":null,"right":null},"right":null}
+5 "c" 1.5 "text" [[1],[2,3],[]]
+{"name":"ADA"} {} null ["PENDING","SHIPPED"]
+3 ["z"]

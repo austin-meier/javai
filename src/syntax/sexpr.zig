@@ -289,6 +289,10 @@ pub fn writeType(w: *Writer, value: ast.Type) Error!void {
                 try writeType(w, b.type.*);
             }
         },
+        .capture => |name| {
+            try w.writeAll("var ");
+            try w.writeAll(name.text);
+        },
         .annotated => |annotated| {
             for (annotated.annotations) |annotation| {
                 try writeAnnotation(w, annotation);
@@ -325,6 +329,11 @@ fn writeStmt(w: *Writer, statement: ast.Stmt) Error!void {
     switch (statement.kind) {
         .block => |block| try writeBlock(w, block),
         .local => |local| try writeLocal(w, local),
+        .@"comptime" => |inner| {
+            try w.writeAll("(comptime ");
+            try writeStmt(w, inner.*);
+            try w.writeByte(')');
+        },
         .local_type => |decl| try writeTypeDecl(w, decl.*),
         .expr => |expr| try writeExpr(w, expr),
         .@"if" => |branch| {
@@ -456,6 +465,7 @@ fn writeSwitch(w: *Writer, switch_: ast.Switch) Error!void {
                 .default => try w.writeAll("default"),
                 .expr => |expr| try writeExpr(w, expr),
                 .pattern => |pattern| try writePattern(w, pattern),
+                .type => |label_type| try writeType(w, label_type),
             }
         }
         if (case.guard) |guard| {
@@ -661,6 +671,11 @@ pub fn writeExpr(w: *Writer, expr: *const ast.Expr) Error!void {
                 .type => |target_type| try writeType(w, target_type),
                 .pattern => |pattern| try writePattern(w, pattern),
             }
+            try w.writeByte(')');
+        },
+        .@"comptime" => |inner| {
+            try w.writeAll("(comptime ");
+            try writeExpr(w, inner);
             try w.writeByte(')');
         },
         .lambda => |lambda| {

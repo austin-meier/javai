@@ -1,6 +1,6 @@
 package java.lang;
 
-public abstract class Enum {
+public abstract class Enum<E extends Enum<E>> implements Comparable<E> {
     private final String name;
     private final int ordinal;
 
@@ -21,8 +21,8 @@ public abstract class Enum {
         return name;
     }
 
-    public final int compareTo(Enum other) {
-        return ordinal - other.ordinal;
+    public final int compareTo(E other) {
+        return ordinal - other.ordinal();
     }
 
     public final boolean equals(Object other) {

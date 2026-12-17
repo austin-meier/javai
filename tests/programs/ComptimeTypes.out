@@ -1,0 +1,12 @@
+whole number, decimal, text, text
+list of int, nested list of Point, lookup of long
+int to String, String to int[], array of int[], ordered Integer, a Point
+{name=Ada, age=36, tags=[math], home=Point[x=3, y=4]}
+{owner=bob, balance=50, rate=0.5} 1
+true false
+43 Person(4): 0=String 2=List<String> | Point(2): 0=int 1=int.
+name=Ada; age=36; tags=[math]; home=Point[x=3, y=4]; 
+high hi ungraded 2.5 ungraded Point[x=1, y=2]
+2 102 low|high blank|z
+Person! 4 13
+4

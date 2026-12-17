@@ -1,0 +1,110 @@
+import java.util.*;
+import javai.Comptime;
+
+public class JsonEncode {
+    static <T> String encode(T value) {
+        StringBuilder out = new StringBuilder();
+        write(out, value);
+        return out.toString();
+    }
+
+    static <T> void write(StringBuilder out, T value) {
+        if (value == null) {
+            out.append("null");
+            return;
+        }
+        comptime switch (T) {
+            case String, char, Character -> writeText(out, String.valueOf(value));
+            case boolean, byte, short, int, long, float, double, Boolean, Number -> out.append(value);
+            case Enum<?> -> writeText(out, value.name());
+            case Optional<var E> -> write(out, value.orElse(null));
+            case Map<String, var V> -> {
+                String separator = "{";
+                for (Map.Entry<String, V> entry : value.entrySet()) {
+                    out.append(separator);
+                    writeText(out, entry.getKey());
+                    out.append(':');
+                    write(out, entry.getValue());
+                    separator = ",";
+                }
+                out.append(value.isEmpty() ? "{}" : "}");
+            }
+            case Iterable<var E> -> {
+                out.append('[');
+                boolean first = true;
+                for (E element : value) {
+                    if (!first) out.append(',');
+                    write(out, element);
+                    first = false;
+                }
+                out.append(']');
+            }
+            case var E[] -> {
+                out.append('[');
+                for (int i = 0; i < value.length; i++) {
+                    if (i > 0) out.append(',');
+                    write(out, value[i]);
+                }
+                out.append(']');
+            }
+            case Record -> {
+                out.append('{');
+                comptime for (var field : T.fields()) {
+                    comptime if (field.index() > 0) out.append(',');
+                    writeText(out, field.name());
+                    out.append(':');
+                    write(out, field.get(value));
+                }
+                out.append('}');
+            }
+            default -> Comptime.error("can't encode " + T.name() + " as JSON");
+        }
+    }
+
+    private static void writeText(StringBuilder out, String text) {
+        out.append('"');
+        for (char c : text.toCharArray()) {
+            switch (c) {
+                case '"' -> out.append("\\\"");
+                case '\\' -> out.append("\\\\");
+                case '\n' -> out.append("\\n");
+                case '\t' -> out.append("\\t");
+                default -> out.append(c);
+            }
+        }
+        out.append('"');
+    }
+
+    enum Status { PENDING, SHIPPED }
+
+    record Address(String street, Optional<String> unit, char region) {}
+
+    record Line(String sku, int quantity, double price, Integer discount) {}
+
+    record Order(long id, Status status, Address ship, List<Line> lines, Map<String, List<int>> bins, String[] tags, boolean rush, Set<Status> history) {}
+
+    record Tree<T>(T value, Tree<T> left, Tree<T> right) {}
+
+    record Loud(String name) {
+        public String name() {
+            return name.toUpperCase();
+        }
+    }
+
+    record Nothing() {}
+
+    public static void main(String[] args) {
+        Address address = new Address("1 \"Main\" St\tRear", Optional.of("2b"), 'Q');
+        Map<String, List<int>> bins = new LinkedHashMap<>();
+        bins.put("a", List.of(1, 2));
+        bins.put("b", List.of());
+        List<Line> lines = List.of(new Line("ENV-10", 250, 0.125, null), new Line("FLD\\7", 4, 12.5, 5));
+        Order order = new Order(1042L, Status.SHIPPED, address, lines, bins, new String[] { "x", null }, true, Set.of(Status.PENDING));
+        System.out.println(encode(order));
+        System.out.println(encode(new Tree<>(1, new Tree<>(2, null, null), null)));
+        System.out.println(encode(new Tree<int>(1, new Tree<int>(2, null, null), null)));
+        System.out.println(encode(5) + " " + encode('c') + " " + encode(1.5f) + " " + encode("text") + " " + encode(new int[][] { { 1 }, { 2, 3 }, {} }));
+        System.out.println(encode(new Loud("ada")) + " " + encode(new Nothing()) + " " + encode(Optional.<String>empty()) + " " + encode(new ArrayList<>(List.of(Status.values()))));
+        System.out.println(JsonEncode.<Number>encode(3) + " " + JsonEncode.<List<String>>encode(new ArrayList<>(List.of("z"))));
+    }
+}

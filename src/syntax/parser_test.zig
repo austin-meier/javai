@@ -298,3 +298,21 @@ test "syntax errors are reported and recovered from" {
         "(unit (class A (method void m (params) (block (invalid)))))",
     );
 }
+
+test "comptime goes in front of ordinary control flow" {
+    try expectStatements("comptime if (a) b(); else if (c) d();", "(comptime (if a (call b) (if c (call d))))");
+    try expectStatements("comptime for (var f : T.fields()) g(f);", "(comptime (for-each var f (call T.fields) (call g f)))");
+    try expectStatements(
+        "comptime switch (T) { case int, String -> a(); case Map<String, var V> -> b(); case var E[] -> c(); default -> d(); }",
+        "(comptime (switch T (case int String -> (call a)) (case Map<String,var V> -> (call b)) (case var E[] -> (call c)) (case default -> (call d))))",
+    );
+    try expectStatements("comptime int n = 3;", "(local comptime int (n = 3))");
+    try expectExpression("comptime switch (T) { case int -> 1; default -> 2; }", "(comptime (switch T (case int -> 1) (case default -> 2)))");
+}
+
+test "comptime is still an ordinary name" {
+    try expectStatements("comptime = 1;", "(= comptime 1)");
+    try expectStatements("comptime(x);", "(call comptime x)");
+    try expectStatements("comptime.go();", "(call comptime.go)");
+    try expectStatements("comptime x = y;", "(local comptime (x = y))");
+}

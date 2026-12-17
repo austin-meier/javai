@@ -1,0 +1,167 @@
+import java.util.*;
+import java.util.function.*;
+
+public class ComptimeTypes {
+    record Point(int x, int y) {}
+
+    record Person(String name, int age, List<String> tags, Point home) {}
+
+    static class Account {
+        final String owner;
+        protected long balance;
+        static int opened;
+
+        Account(String owner, long balance) {
+            this.owner = owner;
+            this.balance = balance;
+            opened++;
+        }
+    }
+
+    static class Savings extends Account {
+        double rate = 0.5;
+
+        Savings(String owner, long balance) {
+            super(owner, balance);
+        }
+    }
+
+    static final comptime int LIMIT = 3 * 4 + 1;
+
+    static <T> String kind() {
+        return comptime switch (T) {
+            case int, long, short, byte -> "whole number";
+            case float, double -> "decimal";
+            case CharSequence -> "text";
+            case List<List<var E>> -> "nested list of " + E.name();
+            case List<var E> when Kinds.DETAILED -> {
+                yield "list of " + E.name();
+            }
+            case Map<String, var V> -> "lookup of " + V.name();
+            case Map<var K, var V>, Function<var K, var V> -> K.name() + " to " + V.name();
+            case var E[] -> "array of " + E.name();
+            case Comparable<? super T> -> "ordered " + T.name();
+            default -> "a " + T.name();
+        };
+    }
+
+    static class Kinds {
+        static final boolean DETAILED = true;
+    }
+
+    static <T> Map<String, Object> toMap(T value) {
+        Map<String, Object> map = new LinkedHashMap<>();
+        comptime for (var f : T.fields()) map.put(f.name(), f.get(value));
+        return map;
+    }
+
+    static <T> boolean same(T a, T b) {
+        comptime for (var f : T.fields()) {
+            if (!Objects.equals(f.get(a), f.get(b))) return false;
+        }
+        return true;
+    }
+
+    static <T> int total(T value) {
+        int sum = 0;
+        comptime for (var f : T.fields()) {
+            comptime switch (f.type()) {
+                case int -> sum += f.get(value);
+                case Record -> sum += total(f.get(value));
+                default -> {}
+            }
+        }
+        return sum;
+    }
+
+    static <T> String shape() {
+        StringBuilder out = new StringBuilder(T.name());
+        comptime var fields = T.fields();
+        out.append('(').append(fields.size()).append("): ");
+        comptime for (var f : fields) {
+            comptime if (f.name().equals("age")) continue;
+            comptime if (f.name().startsWith("home")) break;
+            comptime boolean last = f.index() == fields.size() - 1;
+            out.append(f.index()).append('=').append(f.type().name()).append(last ? "." : " ");
+        }
+        return out.toString();
+    }
+
+    static <T> List<Function<T, String>> getters() {
+        List<Function<T, String>> all = new ArrayList<>();
+        comptime for (var f : T.fields()) all.add(object -> f.name() + "=" + f.get(object));
+        return all;
+    }
+
+    static <T> String grade(T value) {
+        comptime if (T.name().equals("int")) {
+            return value > 5 ? "high" : "low";
+        } else if (T.name().equals("String")) {
+            return value.isBlank() ? "blank" : value.trim();
+        } else {
+            return "ungraded " + value;
+        }
+    }
+
+    static <T> int evens(T value, int depth) {
+        return depth == 0 ? 0 : 1 + odds(value, depth - 1);
+    }
+
+    static <T> int odds(T value, int depth) {
+        comptime if (T.name().isEmpty()) return -1;
+        return depth == 0 ? 100 : evens(value, depth - 1);
+    }
+
+    static <T> String through(List<T> items) {
+        return Other.describeAll(items);
+    }
+
+    static class Other {
+        static <E> String describeAll(Collection<? extends E> items) {
+            StringJoinerish joined = new StringJoinerish();
+            for (E item : items) joined.add(grade(item));
+            return joined.text;
+        }
+    }
+
+    static class StringJoinerish {
+        String text = "";
+
+        void add(String part) {
+            text += text.isEmpty() ? part : "|" + part;
+        }
+
+        final <T> String tagged(T value) {
+            return T.name() + text;
+        }
+    }
+
+    static int describe(String word) {
+        return comptime switch (LIMIT) {
+            case 12 -> 0;
+            case 13 -> word.length();
+            default -> -1;
+        };
+    }
+
+    public static void main(String[] args) {
+        System.out.println(ComptimeTypes.<int>kind() + ", " + ComptimeTypes.<double>kind() + ", " + ComptimeTypes.<StringBuilder>kind() + ", " + ComptimeTypes.<String>kind());
+        System.out.println(ComptimeTypes.<ArrayList<int>>kind() + ", " + ComptimeTypes.<List<List<Point>>>kind() + ", " + ComptimeTypes.<HashMap<String, long>>kind());
+        System.out.println(ComptimeTypes.<Map<int, String>>kind() + ", " + ComptimeTypes.<Function<String, int[]>>kind() + ", " + ComptimeTypes.<int[][]>kind() + ", " + ComptimeTypes.<Integer>kind() + ", " + ComptimeTypes.<Point>kind());
+        Person ada = new Person("Ada", 36, List.of("math"), new Point(3, 4));
+        System.out.println(toMap(ada));
+        System.out.println(toMap(new Savings("bob", 50)) + " " + Account.opened);
+        System.out.println(same(ada, new Person("Ada", 36, List.of("math"), new Point(3, 4))) + " " + same(ada, new Person("Ada", 37, List.of(), null)));
+        System.out.println(total(ada) + " " + ComptimeTypes.<Person>shape() + "| " + ComptimeTypes.<Point>shape());
+        for (Function<Person, String> getter : ComptimeTypes.<Person>getters()) System.out.print(getter.apply(ada) + "; ");
+        System.out.println();
+        System.out.println(grade(7) + " " + grade("  hi ") + " " + grade(2.5) + " " + grade(new Point(1, 2)));
+        System.out.println(evens("x", 4) + " " + evens(1, 3) + " " + through(List.<int>of(1, 9)) + " " + through(List.of("", "z")));
+        StringJoinerish joiner = new StringJoinerish();
+        joiner.add("!");
+        System.out.println(joiner.tagged(ada) + " " + describe("four") + " " + LIMIT);
+        int comptime = 3;
+        comptime += 1;
+        System.out.println(comptime);
+    }
+}

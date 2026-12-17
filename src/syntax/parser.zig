@@ -67,6 +67,8 @@ const Parser = struct {
     index: u32,
     diagnostics: std.ArrayList(Diagnostic),
     case_arrow: ?u32 = null,
+    type_labels: bool = false,
+    in_type_label: bool = false,
 
     fn peekToken(p: *const Parser, offset: u32) Token {
         const last: u32 = @intCast(p.tokens.len - 1);
@@ -303,6 +305,8 @@ const Parser = struct {
                     } else if (p.isNonSealed()) {
                         flags.non_sealed = true;
                         p.index += 2;
+                    } else if (p.startsComptimeModifier()) {
+                        flags.@"comptime" = true;
                     } else break;
                 },
                 else => break,
@@ -310,6 +314,18 @@ const Parser = struct {
             _ = p.advance();
         }
         return .{ .flags = flags, .annotations = annotations.items };
+    }
+
+    fn startsComptimeModifier(p: *const Parser) bool {
+        if (!p.isIdentifier(0, "comptime")) return false;
+        return switch (p.peek(1)) {
+            .keyword_final, .keyword_static => true,
+            .identifier => switch (p.peek(2)) {
+                .identifier, .less, .period, .l_bracket => true,
+                else => false,
+            },
+            else => primitiveOf(p.peek(1)) != null,
+        };
     }
 
     fn isNonSealed(p: *const Parser) bool {
@@ -647,6 +663,10 @@ const Parser = struct {
             return .{ .span = p.spanFrom(start), .kind = .{ .wildcard = bound } };
         }
         if (p.peek(0) != .identifier) return p.failExpected("a type");
+        if (p.isIdentifier(0, "var") and p.peek(1) == .identifier and p.in_type_label) {
+            _ = p.advance();
+            return .{ .span = p.spanFrom(start), .kind = .{ .capture = try p.parseName() } };
+        }
         return p.parseClassType();
     }
 
@@ -764,6 +784,7 @@ const Parser = struct {
     fn parseIdentifierStatement(p: *Parser, start: u32) Error!ast.Stmt.Kind {
         if (p.isIdentifier(0, "yield") and startsYieldValue(p.peek(1))) return .{ .yield = try p.parseKeywordAndExpression() };
         if (p.startsRecord()) return p.parseLocalDeclaration(start);
+        if (p.startsComptimeStatement()) return .{ .@"comptime" = try p.create(try p.parseComptimeStatement()) };
         if (p.peek(1) == .colon) {
             const label = try p.parseName();
             _ = p.advance();
@@ -771,6 +792,50 @@ const Parser = struct {
         }
         if (try p.looksLikeLocalVariable()) return p.parseLocalDeclaration(start);
         return p.parseExpressionStatement();
+    }
+
+    fn startsComptimeStatement(p: *const Parser) bool {
+        if (!p.isIdentifier(0, "comptime")) return false;
+        return switch (p.peek(1)) {
+            .keyword_if, .keyword_for, .keyword_switch => true,
+            else => false,
+        };
+    }
+
+    fn parseComptimeStatement(p: *Parser) Error!ast.Stmt {
+        _ = p.advance();
+        const start = p.index;
+        const kind: ast.Stmt.Kind = switch (p.peek(0)) {
+            .keyword_if => try p.parseIf(),
+            .keyword_for => try p.parseFor(),
+            else => .{ .@"switch" = try p.parseComptimeSwitch() },
+        };
+        return .{ .span = p.spanFrom(start), .kind = kind };
+    }
+
+    fn startsComptimeValue(p: *const Parser) bool {
+        if (!p.isIdentifier(0, "comptime")) return false;
+        return switch (p.peek(1)) {
+            .keyword_switch, .identifier, .keyword_new, .keyword_this, .integer_literal, .floating_literal, .char_literal, .string_literal, .text_block, .keyword_true, .keyword_false => !p.isIdentifier(1, "when"),
+            else => false,
+        };
+    }
+
+    fn parseComptimeValue(p: *Parser, start: u32) Error!*const ast.Expr {
+        _ = p.advance();
+        const value_start = p.index;
+        const value = if (p.peek(0) == .keyword_switch)
+            try p.makeExpr(value_start, .{ .@"switch" = try p.parseComptimeSwitch() })
+        else
+            try p.parsePostfix(value_start, try p.parsePrimary());
+        return p.makeExpr(start, .{ .@"comptime" = value });
+    }
+
+    fn parseComptimeSwitch(p: *Parser) Error!ast.Switch {
+        const enclosing = p.type_labels;
+        defer p.type_labels = enclosing;
+        p.type_labels = true;
+        return p.parseSwitch();
     }
 
     fn looksLikeLocalVariable(p: *Parser) Allocator.Error!bool {
@@ -978,16 +1043,18 @@ const Parser = struct {
     }
 
     fn parseSwitch(p: *Parser) Error!ast.Switch {
+        const type_labels = p.type_labels;
+        p.type_labels = false;
         _ = try p.expect(.keyword_switch);
         const selector = try p.parseParenthesized();
         _ = try p.expect(.l_brace);
         var cases: std.ArrayList(ast.Case) = .empty;
-        while (p.peek(0) != .r_brace and p.peek(0) != .eof) try cases.append(p.arena, try p.parseCase());
+        while (p.peek(0) != .r_brace and p.peek(0) != .eof) try cases.append(p.arena, try p.parseCase(type_labels));
         _ = try p.expect(.r_brace);
         return .{ .selector = selector, .cases = cases.items };
     }
 
-    fn parseCase(p: *Parser) Error!ast.Case {
+    fn parseCase(p: *Parser, type_labels: bool) Error!ast.Case {
         const start = p.index;
         var labels: std.ArrayList(ast.Label) = .empty;
         if (p.accept(.keyword_default) != null) {
@@ -995,7 +1062,7 @@ const Parser = struct {
         } else {
             _ = try p.expect(.keyword_case);
             while (true) {
-                try labels.append(p.arena, try p.parseCaseLabel());
+                try labels.append(p.arena, if (type_labels) try p.parseComptimeLabel() else try p.parseCaseLabel());
                 if (p.accept(.comma) == null) break;
             }
         }
@@ -1025,6 +1092,15 @@ const Parser = struct {
         if (p.accept(.keyword_default) != null) return .default;
         if (try p.attempt(ast.Pattern, parseTopLevelPattern)) |pattern| return .{ .pattern = pattern };
         return .{ .expr = try p.parseConditional() };
+    }
+
+    fn parseComptimeLabel(p: *Parser) Error!ast.Label {
+        if (p.accept(.keyword_default) != null) return .default;
+        const named = p.peek(0) == .identifier or primitiveOf(p.peek(0)) != null;
+        const enclosing = p.in_type_label;
+        defer p.in_type_label = enclosing;
+        p.in_type_label = named;
+        return if (named) .{ .type = try p.parseType() } else .{ .expr = try p.parseConditional() };
     }
 
     fn parseTopLevelPattern(p: *Parser) Error!ast.Pattern {
@@ -1243,6 +1319,7 @@ const Parser = struct {
                 return p.makeExpr(start, .{ .cast = .{ .types = types, .operand = operand } });
             }
         }
+        if (p.startsComptimeValue()) return p.parseComptimeValue(start);
         return p.parsePostfix(start, try p.parsePrimary());
     }
 

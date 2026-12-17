@@ -89,6 +89,7 @@ pub const classes = index(&.{
     "java.util.function.Supplier",
     "java.util.function.ToIntFunction",
     "java.util.function.UnaryOperator",
+    "javai.Comptime",
 });
 
 pub const runtime_classes = [_][]const u8{
