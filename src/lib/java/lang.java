@@ -41,6 +41,18 @@ public final class String implements Comparable<String> {
         return length() - other.length();
     }
 
+    public String toUpperCase() {
+        String result = "";
+        for (int i = 0; i < length(); i++) result = result + Character.toUpperCase(charAt(i));
+        return result;
+    }
+
+    public String toLowerCase() {
+        String result = "";
+        for (int i = 0; i < length(); i++) result = result + Character.toLowerCase(charAt(i));
+        return result;
+    }
+
     public boolean equalsIgnoreCase(String other) {
         if (other == null || other.length() != length()) return false;
         for (int i = 0; i < length(); i++) {
@@ -141,6 +153,10 @@ public final class Math {
 
 public interface Comparable<T> {
     int compareTo(T other);
+}
+
+public interface Runnable {
+    void run();
 }
 
 public interface Iterable<T> {

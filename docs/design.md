@@ -729,7 +729,12 @@ won't touch. Anything step 3 does cover (inner and anonymous classes, lambdas, `
 | `\uXXXX` escapes outside string and char literals | Lexer doesn't translate them | Not scheduled |
 | Stack traces have no line numbers | `at Foo.bar(Foo.java)` only | Not scheduled |
 | GC scans registers and statics conservatively | A dead object can survive if a stale value looks like a pointer to it | Not scheduled, harmless so far |
-| The whole class library is parsed on every run | Hello takes about 1.5 ms and grows with the library | The startup image, milestone 8 |
+| `super::method` references and qualified `Outer.super.method()` calls | Checker error | Not scheduled |
+| Member classes declared inside a local class | Checker error | Not scheduled |
+| Diamond on an anonymous class (`new Foo<>() { ... }`), and type arguments in a qualified `outer.new Inner<X>()` | Checker error | Not scheduled |
+| A lambda whose parameter types only come from later arguments | Error asking for explicit parameter types, where javac sometimes manages | Deliberate, per local inference |
+| Lambdas in an instance context always hold the enclosing `this` | Keeps the outer object alive even when the lambda never uses it | When it shows up in a heap profile |
+| The whole class library is parsed on every run | Hello takes about 1.8 ms and grows with the library | The startup image, milestone 8 |
 
 ## Open questions
 

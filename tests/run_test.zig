@@ -1,7 +1,7 @@
 const std = @import("std");
 const javai = @import("javai");
 
-const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "Objects", "Arrays", "Exceptions", "Switches", "EnumsRecords", "Garbage", "Generics" };
+const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "Objects", "Arrays", "Exceptions", "Switches", "EnumsRecords", "Garbage", "Generics", "Closures", "NestedClasses" };
 
 const Run = struct {
     exit_code: u8,
@@ -101,6 +101,38 @@ test "generic type errors are reported with locations" {
         \\BadGenerics.java:9:28: error: unchecked cast from Object to Box<String> isn't allowed; the type arguments can't be verified at runtime
         \\BadGenerics.java:12:24: error: '==' on boxed Integer values compares identity; use equals() or unbox first
         \\BadGenerics.java:13:23: error: incompatible types: Integer cannot be converted to String
+        \\
+    , result.err);
+}
+
+test "closure errors are reported with locations" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try runProgram(arena.allocator(), "BadClosures.java",
+        \\import java.util.function.Supplier;
+        \\class BadClosures {
+        \\    class Inner { }
+        \\    public static void main(String[] args) {
+        \\        int changed = 1;
+        \\        changed = 2;
+        \\        Supplier<Integer> late = () -> changed;
+        \\        int counter = 0;
+        \\        Runnable bump = () -> counter++;
+        \\        var loose = () -> 1;
+        \\        String notFunctional = () -> "x";
+        \\        Inner inner = new Inner();
+        \\        Supplier<Integer> wrongArity = x -> 1;
+        \\    }
+        \\}
+    );
+    try std.testing.expectEqual(@as(u8, 1), result.exit_code);
+    try std.testing.expectEqualStrings(
+        \\BadClosures.java:7:40: error: local variables referenced from a lambda expression must be final or effectively final
+        \\BadClosures.java:9:31: error: local variables referenced from a lambda expression must be final or effectively final
+        \\BadClosures.java:10:21: error: a lambda expression needs a target type; assign it to a functional interface
+        \\BadClosures.java:11:32: error: incompatible types: String is not a functional interface
+        \\BadClosures.java:12:23: error: non-static variable this cannot be referenced from a static context
+        \\BadClosures.java:13:40: error: incompatible parameter count in lambda expression: expected 0, found 1
         \\
     , result.err);
 }

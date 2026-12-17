@@ -23,9 +23,9 @@ pub fn runSource(gpa: std.mem.Allocator, io: std.Io, path: []const u8, source: [
     for (library.files) |file| {
         const library_unit = try syntax.parse(arena, file.source);
         for (library_unit.diagnostics) |diagnostic| try writeDiagnostic(output.err, file.path, file.source, diagnostic.span, diagnostic.message);
-        try sources.append(arena, .{ .path = file.path, .unit = library_unit.unit, .library = true });
+        try sources.append(arena, .{ .path = file.path, .unit = library_unit.unit, .library = true, .text = file.source });
     }
-    try sources.append(arena, .{ .path = path, .unit = parsed.unit });
+    try sources.append(arena, .{ .path = path, .unit = parsed.unit, .text = source });
     const checked = try checker.check(arena, sources.items, .reachable_library);
     for (checked.diagnostics) |diagnostic| {
         const diagnostic_source = if (std.mem.eql(u8, diagnostic.path, path)) source else libraryText(diagnostic.path);
