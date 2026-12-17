@@ -4,6 +4,7 @@ const library = @import("../library.zig");
 const generics = @import("generics.zig");
 const lexer = @import("../syntax/lexer.zig");
 const literals = @import("literals.zig");
+const nullness = @import("nullness.zig");
 const parser = @import("../syntax/parser.zig");
 const sexpr = @import("../syntax/sexpr.zig");
 const tir = @import("tir.zig");
@@ -68,6 +69,7 @@ pub fn check(arena: Allocator, sources: []const Source, scope: Scope) Allocator.
         .implementations = builder.implementations.items,
         .var_types = builder.var_types,
     };
+    if (checker.diagnostics.items.len == 0) try checker.checkNullness(classes);
     std.mem.sort(Diagnostic, checker.diagnostics.items, {}, diagnosticBefore);
     return .{
         .program = .{ .classes = classes, .methods = checker.methods.items, .fields = checker.fields.items },
@@ -131,6 +133,7 @@ const ClassBuilder = struct {
     outer_param_count: usize = 0,
     var_types: []const tir.VarType = &.{},
     superset: bool = false,
+    null_marked: bool = false,
     type_params: []const *const TypeVar = &.{},
     super_type: ?Type = null,
     interface_types: std.ArrayList(Type) = .empty,
@@ -330,6 +333,21 @@ const Checker = struct {
         c.classes.items[id].var_types = entries.items;
     }
 
+    fn checkNullness(c: *Checker, classes: []const tir.Class) Allocator.Error!void {
+        const program: tir.Program = .{ .classes = classes, .methods = c.methods.items, .fields = c.fields.items };
+        for (c.methods.items) |method| {
+            const owner = c.classes.items[method.owner];
+            if (owner.library) continue;
+            const code = switch (method.body) {
+                .code => |code| code,
+                else => continue,
+            };
+            for (try nullness.analyze(c.arena, program, method, code, owner.null_marked)) |finding| {
+                try c.diagnostics.append(c.arena, .{ .path = owner.source_path orelse "", .message = finding.message, .span = finding.span });
+            }
+        }
+    }
+
     fn ancestorsOf(c: *Checker, id: ClassId) Allocator.Error![]const ClassId {
         var found: std.ArrayList(ClassId) = .empty;
         var index: usize = 0;
@@ -509,6 +527,8 @@ const Checker = struct {
             .library = source.library,
             .type_params = try c.declareTypeParams(decl.type_params),
         });
+        const inherited_marking = if (enclosing) |outer| c.classes.items[outer].null_marked else false;
+        c.classes.items[id].null_marked = nullMarking(decl.modifiers.annotations) orelse inherited_marking;
         const inner = local_name == null and enclosing != null and decl.kind == .class and !decl.modifiers.flags.static and
             c.classes.items[enclosing.?].kind != .interface;
         if (inner) {
@@ -581,17 +601,20 @@ const Checker = struct {
     fn recordMembers(c: *Checker, decl: *const ast.TypeDecl) Allocator.Error![]const ast.Member {
         const arena = c.arena;
         const name = decl.name.text;
+        const plain_texts = try arena.alloc([]const u8, decl.components.len);
         const type_texts = try arena.alloc([]const u8, decl.components.len);
-        for (decl.components, type_texts) |component, *text| {
+        for (decl.components, plain_texts, type_texts) |component, *plain, *text| {
             var out: std.Io.Writer.Allocating = .init(arena);
             sexpr.writeType(&out.writer, component.type) catch return error.OutOfMemory;
-            text.* = out.written();
+            plain.* = out.written();
+            const nullable = annotationNamed(component.modifiers.annotations, "Nullable");
+            text.* = if (nullable) try std.fmt.allocPrint(arena, "@Nullable {s}", .{plain.*}) else plain.*;
         }
         var text: std.ArrayList(u8) = .empty;
         for (decl.components, type_texts) |component, type_text| {
             try text.print(arena, "private final {s} {s};\n", .{ type_text, component.name.text });
         }
-        if (!c.hasCanonicalConstructor(decl, type_texts)) {
+        if (!c.hasCanonicalConstructor(decl, plain_texts)) {
             try text.print(arena, "public {s}(", .{name});
             for (decl.components, type_texts, 0..) |component, type_text, i| {
                 try text.print(arena, "{s}{s} {s}", .{ if (i > 0) ", " else "", type_text, component.name.text });
@@ -731,6 +754,7 @@ const Checker = struct {
                         .type = try c.arrayOf(base, declarator.dims),
                         .static = static,
                         .span = declarator.name.span,
+                        .nullness = declaredNullness(field.modifiers, field.type, try c.arrayOf(base, declarator.dims), builder.null_marked),
                     }, declarator.init, member_index, final);
                 }
             },
@@ -760,6 +784,12 @@ const Checker = struct {
         }
     }
 
+    fn paramNullness(c: *Checker, syntax: []const ast.Param, resolved: []const Type, marked: bool) Allocator.Error![]const tir.Nullness {
+        const result = try c.arena.alloc(tir.Nullness, resolved.len);
+        for (syntax, resolved, result) |param, t, *slot| slot.* = declaredNullness(param.modifiers, param.type, t, marked);
+        return result;
+    }
+
     fn resolveParams(c: *Checker, id: ClassId, method_vars: []const *const TypeVar, params: []const ast.Param) Error![]const Type {
         const resolved = try c.arena.alloc(Type, params.len);
         for (params, resolved) |param, *param_type| {
@@ -774,6 +804,7 @@ const Checker = struct {
 
     fn declareMethod(c: *Checker, owner: ClassId, path: []const u8, method: *const ast.Method, builder: ClassBuilder) Allocator.Error!void {
         const flags = method.modifiers.flags;
+        const marked = nullMarking(method.modifiers.annotations) orelse builder.null_marked;
         const type_params = try c.declareTypeParams(method.type_params);
         try c.resolveBounds(owner, type_params, method.type_params, type_params);
         const static = flags.static or builder.implicit;
@@ -804,6 +835,8 @@ const Checker = struct {
             .body = if (flags.native) .native else .unchecked,
             .span = method.span,
             .type_params = type_params,
+            .return_nullness = declaredNullness(method.modifiers, method.return_type, return_type, marked),
+            .param_nullness = try c.paramNullness(method.params, params, marked),
         }, .{ .method = method });
     }
 
@@ -827,6 +860,10 @@ const Checker = struct {
             .return_type = .void,
             .body = .unchecked,
             .span = constructor.span,
+            .param_nullness = try std.mem.concat(c.arena, tir.Nullness, &.{
+                if (params.len > declared.len) &.{ .unspecified, .unspecified } else &.{},
+                try c.paramNullness(c.constructorParams(owner, constructor), declared, c.classes.items[owner].null_marked),
+            }),
         }, .{ .constructor = constructor });
     }
 
@@ -1991,6 +2028,7 @@ const MethodChecker = struct {
             .library = false,
             .imports = lexical.imports,
             .source_text = lexical.source_text,
+            .null_marked = lexical.null_marked,
         });
         return id;
     }
@@ -3799,6 +3837,31 @@ fn diagnosticBefore(_: void, a: Diagnostic, b: Diagnostic) bool {
     const order = std.mem.order(u8, a.path, b.path);
     if (order != .eq) return order == .lt;
     return a.span.start < b.span.start;
+}
+
+fn annotationNamed(annotations: []const ast.Annotation, name: []const u8) bool {
+    for (annotations) |annotation| {
+        const parts = annotation.name.parts;
+        if (std.mem.eql(u8, parts[parts.len - 1].text, name)) return true;
+    }
+    return false;
+}
+
+fn nullMarking(annotations: []const ast.Annotation) ?bool {
+    if (annotationNamed(annotations, "NullMarked")) return true;
+    if (annotationNamed(annotations, "NullUnmarked")) return false;
+    return null;
+}
+
+fn declaredNullness(modifiers: ast.Modifiers, syntax: ast.Type, resolved: Type, marked: bool) tir.Nullness {
+    if (resolved.isPrimitive() or resolved == .void) return .non_null;
+    const type_annotations: []const ast.Annotation = if (syntax.kind == .annotated) syntax.kind.annotated.annotations else &.{};
+    for ([_][]const ast.Annotation{ modifiers.annotations, type_annotations }) |annotations| {
+        if (annotationNamed(annotations, "Nullable")) return .nullable;
+        if (annotationNamed(annotations, "NonNull")) return .non_null;
+    }
+    if (!marked or resolved == .type_var) return .unspecified;
+    return .non_null;
 }
 
 fn hasBoundedWildcard(t: Type) bool {

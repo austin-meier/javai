@@ -179,6 +179,14 @@ We keep Java's `null` and check [JSpecify](https://jspecify.dev/) annotations, w
 Using JSpecify's own annotations means plain `.java` files stay valid Java and other tools
 (NullAway, IntelliJ) agree with us.
 
+How it's built: the checker records a nullness (nullable, non-null, unspecified) for every field,
+parameter and return, then a separate flow pass (`src/check/nullness.zig`) walks each method's
+typed IR. It narrows locals and `this.field` on `x != null`, early returns, `&&`/`||`, `instanceof`
+and assignments, and it reports dereferencing, passing, returning or storing a possibly-null value
+where non-null is required. Outside `@NullMarked` code a `null` literal counts as unspecified, so
+ported code only hears about values somebody explicitly marked `@Nullable`. `@NullMarked` and
+`@NullUnmarked` work on classes and methods, and nested and local classes inherit them.
+
 ## Reified generics
 
 Generic type arguments are real at runtime:
@@ -755,6 +763,12 @@ won't touch. Anything step 3 does cover (inner and anonymous classes, lambdas, `
 | Casts and `instanceof` against bounded wildcards (`List<? extends Number>`) | Checker error, since there's no runtime check for them yet | Not scheduled |
 | Primitive class literals (`int.class`), multi-dimensional `new T[a][b]`, array initializers of `T` | Checker error | Not scheduled |
 | Primitive specialization, `List<int>` | Not built yet | After step 4's collections |
+| Nullness inside type arguments and arrays (`List<@Nullable String>`, `String @Nullable []`) | Ignored, so elements are unspecified | Not scheduled |
+| Nullness of type variables (`<T extends @Nullable Object>`) | Type variable positions are unspecified even in `@NullMarked` code | Not scheduled |
+| Non-null fields aren't checked for initialization in constructors | A `@NullMarked` field can still be read as null before it's assigned | Not scheduled |
+| `@NullMarked` on a package (`package-info.java`) or module | Not recognized, so mark classes instead | Not scheduled |
+| Field narrowing survives method calls | `if (this.f != null) { reset(); f.use(); }` isn't flagged, same tradeoff NullAway makes | Deliberate for now |
+| The class library has no nullness annotations | `Map.get` and friends read as unspecified | Step 4, annotate as the collections land |
 | The whole class library is parsed on every run | Hello takes about 1.9 ms and grows with the library | The startup image, milestone 8 |
 
 ## Open questions

@@ -179,6 +179,120 @@ test "closure errors are reported with locations" {
     , result.err);
 }
 
+test "nullness errors follow JSpecify in null-marked code" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try runProgram(arena.allocator(), "Nulls.java",
+        \\import org.jspecify.annotations.NullMarked;
+        \\import org.jspecify.annotations.Nullable;
+        \\
+        \\@NullMarked
+        \\class Nulls {
+        \\    @Nullable String cached;
+        \\    String name = "n";
+        \\
+        \\    static @Nullable String find(String key) {
+        \\        return key.isEmpty() ? null : key;
+        \\    }
+        \\
+        \\    static int length(@Nullable String text) {
+        \\        if (text == null) return 0;
+        \\        return text.length();
+        \\    }
+        \\
+        \\    static int guarded(@Nullable String text) {
+        \\        return text != null && text.length() > 2 ? 1 : 0;
+        \\    }
+        \\
+        \\    static int unguarded(@Nullable String text) {
+        \\        return text.length();
+        \\    }
+        \\
+        \\    String bad() {
+        \\        return find("x");
+        \\    }
+        \\
+        \\    void store() {
+        \\        name = find("y");
+        \\        cached = find("z");
+        \\        if (cached != null) System.out.println(cached.length());
+        \\        System.out.println(cached.length());
+        \\    }
+        \\
+        \\    static void take(String value) {}
+        \\
+        \\    void calls() {
+        \\        take(null);
+        \\        String local = find("k");
+        \\        if (local instanceof String s) take(s);
+        \\        take(local);
+        \\        while (local != null) {
+        \\            take(local);
+        \\            local = find(local);
+        \\        }
+        \\        String other = null;
+        \\        for (int i = 0; i < 3; i++) other = "set";
+        \\        take(other);
+        \\        record Point(@Nullable String label, int x) {}
+        \\        Point point = new Point(null, 1);
+        \\        System.out.println(point.label().length());
+        \\    }
+        \\
+        \\    public static void main(String[] args) {}
+        \\}
+        \\
+        \\class Legacy {
+        \\    static void run() {
+        \\        String text = null;
+        \\        text.length();
+        \\        Nulls.take(null);
+        \\        Nulls.find("a").length();
+        \\    }
+        \\}
+    );
+    try std.testing.expectEqual(@as(u8, 1), result.exit_code);
+    try std.testing.expectEqualStrings(
+        \\Nulls.java:23:16: error: dereferencing 'text', which may be null
+        \\Nulls.java:27:16: error: returning the result of find(), which may be null, from bad(), which is declared non-null
+        \\Nulls.java:31:16: error: assigning the result of find(), which may be null, to non-null field 'name'
+        \\Nulls.java:34:28: error: dereferencing 'cached', which may be null
+        \\Nulls.java:40:14: error: passing null as non-null parameter 1 of take()
+        \\Nulls.java:43:14: error: passing 'local', which may be null, as non-null parameter 1 of take()
+        \\Nulls.java:50:14: error: passing 'other', which may be null, as non-null parameter 1 of take()
+        \\Nulls.java:53:28: error: dereferencing the result of label(), which may be null
+        \\Nulls.java:64:9: error: dereferencing the result of find(), which may be null
+        \\
+    , result.err);
+}
+
+test "null-marked code with its checks in place runs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try runProgram(arena.allocator(), "Safe.java",
+        \\import org.jspecify.annotations.NullMarked;
+        \\import org.jspecify.annotations.Nullable;
+        \\@NullMarked
+        \\class Safe {
+        \\    @Nullable String last;
+        \\    static @Nullable String lookup(int key) { return key > 0 ? "k" + key : null; }
+        \\    String describe(int key) {
+        \\        String found = lookup(key);
+        \\        if (found == null) return "missing";
+        \\        last = found;
+        \\        return found.toUpperCase();
+        \\    }
+        \\    public static void main(String[] args) {
+        \\        Safe safe = new Safe();
+        \\        System.out.println(safe.describe(3) + " " + safe.describe(0));
+        \\        String last = safe.last;
+        \\        System.out.println(last != null ? last.length() : -1);
+        \\    }
+        \\}
+    );
+    try std.testing.expectEqualStrings("", result.err);
+    try std.testing.expectEqualStrings("K3 missing\n2\n", result.out);
+}
+
 test "compact source files run without a class declaration" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

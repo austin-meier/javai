@@ -80,6 +80,8 @@ pub const Method = struct {
     span: Span,
     type_params: []const *const types.TypeVar = &.{},
     overrides: []const MethodId = &.{},
+    return_nullness: Nullness = .unspecified,
+    param_nullness: []const Nullness = &.{},
 
     pub fn isStatic(method: Method) bool {
         return method.kind == .static;
@@ -104,11 +106,14 @@ pub const Local = struct {
     type: Type,
 };
 
+pub const Nullness = enum { unspecified, nullable, non_null };
+
 pub const Field = struct {
     name: []const u8,
     owner: ClassId,
     type: Type,
     static: bool,
+    nullness: Nullness = .unspecified,
     span: Span,
 };
 
