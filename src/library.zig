@@ -4,5 +4,6 @@ pub const File = struct {
 };
 
 pub const files = [_]File{
-    .{ .path = "javai:java/lang", .source = @embedFile("lib/java_lang.java") },
+    .{ .path = "javai:java/lang", .source = @embedFile("lib/java/lang.java") },
+    .{ .path = "javai:java/io", .source = @embedFile("lib/java/io.java") },
 };

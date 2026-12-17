@@ -1,4 +1,4 @@
-const builtins = @import("../builtins.zig");
+const natives = @import("natives.zig");
 
 pub const Reg = u16;
 
@@ -187,7 +187,7 @@ pub const Function = struct {
     handlers: []const Handler,
     register_count: u16,
     param_count: u16,
-    native: ?builtins.Native,
+    native: ?natives.Native,
     abstract: bool,
     instance: bool,
 };
@@ -236,11 +236,6 @@ pub const Class = struct {
     element_class: ?u32,
 };
 
-pub const BuiltinStatic = struct {
-    field: u32,
-    value: builtins.StaticValue,
-};
-
 pub const WellKnown = struct {
     arithmetic_exception: u32,
     null_pointer_exception: u32,
@@ -256,6 +251,8 @@ pub const WellKnown = struct {
     int_array_class: u32,
     string_array_class: u32,
     describe_function: u32,
+    class_class: u32,
+    class_id_offset: u32,
 };
 
 pub const array_header_size = 16;
@@ -265,7 +262,6 @@ pub const Program = struct {
     classes: []const Class,
     strings: []const []const u16,
     static_count: u32,
-    builtin_statics: []const BuiltinStatic,
     main: u32,
     main_takes_args: bool,
     well_known: WellKnown,

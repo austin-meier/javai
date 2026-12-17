@@ -1,5 +1,5 @@
 const std = @import("std");
-const builtins = @import("../builtins.zig");
+const types = @import("../check/types.zig");
 const bytecode = @import("bytecode.zig");
 const format = @import("format.zig");
 const natives = @import("natives.zig");
@@ -23,7 +23,6 @@ const Frame = struct {
 
 const quantum = 10_000;
 const max_frames = 12_000;
-const object_payload_offset = 8;
 
 pub const Vm = struct {
     gpa: Allocator,
@@ -52,16 +51,7 @@ pub const Vm = struct {
         const class_objects = try gpa.alloc(Ref, program.classes.len);
         @memset(class_objects, 0);
         const string_refs = try gpa.alloc(Ref, program.strings.len);
-        for (program.strings, string_refs) |units, *ref| ref.* = try heap.newString(builtins.string_id, units);
-        for (program.builtin_statics) |builtin| {
-            const stream: u32 = switch (builtin.value) {
-                .system_out => 0,
-                .system_err => 1,
-            };
-            const print_stream = try heap.allocate(builtins.print_stream_id, program.classes[builtins.print_stream_id].instance_size - 8);
-            std.mem.writeInt(u32, heap.bytes(print_stream)[object_payload_offset..][0..4], stream, .little);
-            statics[builtin.field] = print_stream;
-        }
+        for (program.strings, string_refs) |units, *ref| ref.* = try heap.newString(types.string_id, units);
         return .{
             .gpa = gpa,
             .io = io,
@@ -167,18 +157,19 @@ pub const Vm = struct {
     }
 
     pub fn stringFromAscii(vm: *Vm, text: []const u8) Allocator.Error!u64 {
-        return try vm.heap.newStringFromAscii(builtins.string_id, text);
+        return try vm.heap.newStringFromAscii(types.string_id, text);
     }
 
     pub fn stringOrNull(vm: *Vm, ref: Ref) Allocator.Error!Ref {
-        if (ref == heap_module.null_ref) return vm.heap.newStringFromAscii(builtins.string_id, "null");
+        if (ref == heap_module.null_ref) return vm.heap.newStringFromAscii(types.string_id, "null");
         return ref;
     }
 
     pub fn classObject(vm: *Vm, class: u32) Allocator.Error!Ref {
         if (vm.class_objects[class] == 0) {
-            const object = try vm.heap.allocate(builtins.class_id, vm.program.classes[builtins.class_id].instance_size - 8);
-            std.mem.writeInt(u32, vm.heap.bytes(object)[object_payload_offset..][0..4], class, .little);
+            const class_class = vm.program.well_known.class_class;
+            const object = try vm.heap.allocate(class_class, vm.program.classes[class_class].instance_size - 8);
+            vm.writeU32(object, vm.program.well_known.class_id_offset, class);
             vm.class_objects[class] = object;
         }
         return vm.class_objects[class];
@@ -201,7 +192,7 @@ pub const Vm = struct {
     pub fn throwKind(vm: *Vm, class: u32, comptime message_format: []const u8, args: anytype) Error {
         var buffer: [256]u8 = undefined;
         const text = std.fmt.bufPrint(&buffer, message_format, args) catch buffer[0..];
-        const message: Ref = if (text.len == 0) 0 else try vm.heap.newStringFromAscii(builtins.string_id, text);
+        const message: Ref = if (text.len == 0) 0 else try vm.heap.newStringFromAscii(types.string_id, text);
         const exception = try vm.heap.allocate(class, vm.program.classes[class].instance_size - 8);
         vm.writeU32(exception, vm.program.well_known.throwable_message_offset, message);
         return vm.raise(exception);
@@ -228,7 +219,7 @@ pub const Vm = struct {
     }
 
     pub fn isInstance(vm: *const Vm, from: u32, to: u32) bool {
-        if (from == to or to == builtins.object_id) return true;
+        if (from == to or to == types.object_id) return true;
         const classes = vm.program.classes;
         const source = classes[from];
         const target = classes[to];
@@ -338,7 +329,7 @@ pub const Vm = struct {
         const class = vm.program.classes[class_id];
         const bytes: usize = if (class.kind == .array)
             bytecode.array_header_size + @as(usize, vm.heap.arrayLength(ref)) * class.element.?.size()
-        else if (class_id == builtins.string_id)
+        else if (class_id == types.string_id)
             bytecode.array_header_size + vm.heap.stringLength(ref) * 2
         else
             class.instance_size;
@@ -573,12 +564,12 @@ pub const Vm = struct {
                 .str_f32 => r[a] = try vm.formattedFloat(asF32(r[b])),
                 .str_f64 => r[a] = try vm.formattedFloat(asF64(r[b])),
                 .str_bool => r[a] = try vm.stringFromAscii(if (r[b] != 0) "true" else "false"),
-                .str_char => r[a] = try vm.heap.newString(builtins.string_id, &.{@truncate(r[b])}),
+                .str_char => r[a] = try vm.heap.newString(types.string_id, &.{@truncate(r[b])}),
                 .str_ref => r[a] = try vm.stringOrNull(@truncate(r[b])),
                 .concat => {
                     const left = try vm.stringOrNull(@truncate(r[b]));
                     const right = try vm.stringOrNull(@truncate(r[c]));
-                    r[a] = try vm.heap.concatStrings(builtins.string_id, left, right);
+                    r[a] = try vm.heap.concatStrings(types.string_id, left, right);
                 },
             }
         }

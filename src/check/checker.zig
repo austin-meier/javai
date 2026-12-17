@@ -1,6 +1,5 @@
 const std = @import("std");
 const ast = @import("../syntax/ast.zig");
-const builtins = @import("../builtins.zig");
 const literals = @import("literals.zig");
 const parser = @import("../syntax/parser.zig");
 const sexpr = @import("../syntax/sexpr.zig");
@@ -31,8 +30,8 @@ pub const Result = struct {
 
 pub fn check(arena: Allocator, sources: []const Source) Allocator.Error!Result {
     var checker: Checker = .{ .arena = arena };
-    try checker.registerBuiltins();
     for (sources) |source| try checker.declareSource(source);
+    checker.requireCoreClasses();
     for (0..checker.classes.items.len) |id| try checker.resolveSupertypes(@intCast(id));
     for (0..checker.classes.items.len) |id| try checker.declareMembers(@intCast(id));
     for (0..checker.classes.items.len) |id| try checker.checkClass(@intCast(id));
@@ -60,8 +59,8 @@ pub fn check(arena: Allocator, sources: []const Source) Allocator.Error!Result {
 
 const Error = error{ CheckError, OutOfMemory };
 
-const object_type: Type = .{ .class = builtins.object_id };
-const string_type: Type = .{ .class = builtins.string_id };
+const object_type: Type = .{ .class = types.object_id };
+const string_type: Type = .{ .class = types.string_id };
 
 const MemberDecl = union(enum) {
     none,
@@ -122,51 +121,11 @@ const Checker = struct {
         return c.classes.items[id].source_path orelse "<builtin>";
     }
 
-    fn registerBuiltins(c: *Checker) Allocator.Error!void {
-        for (builtins.classes, 0..) |class, index| {
-            const id: ClassId = @intCast(index);
-            try c.classes.append(c.arena, .{
-                .name = class.name,
-                .binary_name = try std.fmt.allocPrint(c.arena, "{s}.{s}", .{ class.package, class.name }),
-                .package = class.package,
-                .kind = .class,
-                .abstract = false,
-                .superclass = if (class.has_superclass) builtins.object_id else null,
-                .enclosing = null,
-                .source_path = null,
-                .decl = null,
-                .members = &.{},
-                .implicit = false,
-                .library = true,
-            });
-            for (class.methods) |method| {
-                const params = try c.arena.alloc(Type, method.params.len);
-                for (method.params, params) |kind, *param| param.* = kindType(kind);
-                try c.addMethod(id, .{
-                    .name = method.name,
-                    .owner = id,
-                    .kind = switch (method.kind) {
-                        .static => .static,
-                        .instance => .instance,
-                        .constructor => .constructor,
-                    },
-                    .abstract = false,
-                    .private = false,
-                    .params = params,
-                    .return_type = kindType(method.returns),
-                    .body = .{ .native = method.native },
-                    .span = .{ .start = 0, .end = 0 },
-                }, .none);
-            }
-            for (class.fields) |field| {
-                try c.addField(id, .{
-                    .name = field.name,
-                    .owner = id,
-                    .type = kindType(field.type),
-                    .static = true,
-                    .builtin_value = field.value,
-                    .span = .{ .start = 0, .end = 0 },
-                }, null, null, true);
+    fn requireCoreClasses(c: *const Checker) void {
+        for ([_]struct { ClassId, []const u8 }{ .{ types.object_id, "java.lang.Object" }, .{ types.string_id, "java.lang.String" } }) |core| {
+            const id, const name = core;
+            if (id >= c.classes.items.len or !std.mem.eql(u8, c.classes.items[id].binary_name, name)) {
+                std.debug.panic("the class library must declare {s} as class {d}", .{ name, id });
             }
         }
     }
@@ -202,7 +161,7 @@ const Checker = struct {
             .package = package,
             .kind = .class,
             .abstract = false,
-            .superclass = builtins.object_id,
+            .superclass = types.object_id,
             .enclosing = null,
             .source_path = source.path,
             .decl = null,
@@ -243,7 +202,7 @@ const Checker = struct {
             .package = package,
             .kind = kind,
             .abstract = kind == .interface or decl.modifiers.flags.abstract,
-            .superclass = builtins.object_id,
+            .superclass = if (id == types.object_id) null else types.object_id,
             .enclosing = enclosing,
             .source_path = source.path,
             .decl = decl,
@@ -454,7 +413,6 @@ const Checker = struct {
                         .owner = id,
                         .type = try c.arrayOf(base, declarator.dims),
                         .static = static,
-                        .builtin_value = null,
                         .span = declarator.name.span,
                     }, declarator.init, member_index, final);
                 }
@@ -498,6 +456,7 @@ const Checker = struct {
         const flags = method.modifiers.flags;
         const static = flags.static or builder.implicit;
         const abstract = flags.abstract or (builder.kind == .interface and !static and !flags.default and method.body == null);
+        if (flags.native and !builder.library) return c.note(path, method.name.span, "native methods aren't supported", .{});
         if (method.body == null and !abstract and !flags.native) {
             return c.note(path, method.name.span, "missing method body, or declare abstract", .{});
         }
@@ -520,7 +479,7 @@ const Checker = struct {
             .private = flags.private,
             .params = params,
             .return_type = return_type,
-            .body = .unchecked,
+            .body = if (flags.native) .native else .unchecked,
             .span = method.span,
         }, .{ .method = method });
     }
@@ -616,7 +575,8 @@ const Checker = struct {
         }
         for (c.classes.items, 0..) |class, id| {
             if (class.enclosing != null or !std.mem.eql(u8, class.name, name)) continue;
-            const visible = (class.source_path != null and !class.library) or std.mem.eql(u8, class.package, "java.lang");
+            const visible = !class.library or std.mem.eql(u8, class.package, "java.lang") or
+                (context != null and std.mem.eql(u8, class.package, c.classes.items[context.?].package));
             if (visible) return @intCast(id);
         }
         return null;
@@ -665,9 +625,9 @@ const Checker = struct {
         if (from.eql(to)) return true;
         return switch (from) {
             .null => to.isReference(),
-            .class => |id| to == .class and (to.class == builtins.object_id or c.implementsInterface(id, to.class)),
+            .class => |id| to == .class and (to.class == types.object_id or c.implementsInterface(id, to.class)),
             .array => |element| switch (to) {
-                .class => |target| target == builtins.object_id,
+                .class => |target| target == types.object_id,
                 .array => |target_element| element.isReference() and target_element.isReference() and c.isSubtype(element.*, target_element.*),
                 else => false,
             },
@@ -829,22 +789,6 @@ const Checker = struct {
         return null;
     }
 };
-
-fn kindType(kind: builtins.Kind) Type {
-    return switch (kind) {
-        .void => .void,
-        .boolean => .boolean,
-        .char => .char,
-        .int => .int,
-        .long => .long,
-        .float => .float,
-        .double => .double,
-        .string => string_type,
-        .object => object_type,
-        .print_stream => .{ .class = builtins.print_stream_id },
-        .class => .{ .class = builtins.class_id },
-    };
-}
 
 fn joinNames(arena: Allocator, parts: []const ast.Name) Allocator.Error![]const u8 {
     var text: std.ArrayList(u8) = .empty;
@@ -1467,7 +1411,7 @@ const MethodChecker = struct {
 
     fn implicitSuperCall(mc: *MethodChecker, span: ast.Span) Error!?*const tir.Expr {
         const super_id = mc.c.classes.items[mc.class].superclass orelse return null;
-        if (super_id == builtins.object_id) return null;
+        if (super_id == types.object_id) return null;
         if (mc.c.classes.items[mc.class].special == .enumeration) return mc.invokeConstructor(span, super_id, try mc.enumHiddenArguments(span));
         return mc.invokeConstructor(span, super_id, &.{});
     }
@@ -1500,7 +1444,7 @@ const MethodChecker = struct {
             .super => mc.c.classes.items[mc.class].superclass orelse return null,
         };
         var arguments = try mc.checkArguments(call.arguments);
-        if (target_class == builtins.object_id and arguments.len == 0) return null;
+        if (target_class == types.object_id and arguments.len == 0) return null;
         if (call.kind == .this and mc.c.classes.items[mc.class].special == .enumeration) {
             arguments = try std.mem.concat(mc.c.arena, *const tir.Expr, &.{ try mc.enumHiddenArguments(span), arguments });
         }
@@ -1649,7 +1593,7 @@ const MethodChecker = struct {
         if (created != .class) return mc.fail(span, "cannot instantiate {s}", .{try mc.typeName(created)});
         const class = mc.c.classes.items[created.class];
         if (class.abstract) return mc.fail(span, "{s} is abstract; cannot be instantiated", .{class.name});
-        if (class.source_path == null and created.class != builtins.object_id) return mc.fail(span, "cannot instantiate {s} yet", .{class.name});
+        if (created.class == types.string_id) return mc.fail(span, "cannot instantiate {s} yet", .{class.name});
         const arguments = try mc.checkArguments(new.arguments);
         const constructor = try mc.resolveConstructor(span, created.class, arguments);
         return mc.makeExpr(span, created, .{ .new_object = .{ .class = created.class, .constructor = constructor, .arguments = arguments } });
@@ -1774,7 +1718,7 @@ const MethodChecker = struct {
     }
 
     fn isString(t: Type) bool {
-        return t == .class and t.class == builtins.string_id;
+        return t == .class and t.class == types.string_id;
     }
 
     fn checkBinary(mc: *MethodChecker, span: ast.Span, op: ast.Expr.BinaryOp, lhs: *const tir.Expr, rhs: *const tir.Expr) Error!*const tir.Expr {
@@ -1919,7 +1863,7 @@ const MethodChecker = struct {
             if (target.kind == .super) {
                 if (target.kind.super != null) return mc.fail(span, "qualified super calls aren't supported yet", .{});
                 receiver = try mc.thisExpr(target.span);
-                class = mc.c.classes.items[mc.class].superclass orelse builtins.object_id;
+                class = mc.c.classes.items[mc.class].superclass orelse types.object_id;
                 super_call = true;
             } else switch (try mc.checkOperand(target)) {
                 .class => |id| class = id,
@@ -1927,7 +1871,7 @@ const MethodChecker = struct {
                 .value => |object| {
                     class = switch (object.type) {
                         .class => |id| id,
-                        .array => builtins.object_id,
+                        .array => types.object_id,
                         else => return mc.fail(target.span, "cannot call methods on {s}", .{try mc.typeName(object.type)}),
                     };
                     receiver = object;
@@ -1979,7 +1923,7 @@ const MethodChecker = struct {
     fn collectMethods(mc: *MethodChecker, class: ClassId, name: []const u8) Allocator.Error![]const tir.MethodId {
         var found: std.ArrayList(tir.MethodId) = .empty;
         try mc.collectMethodsInto(class, name, &found);
-        if (mc.c.classes.items[class].kind == .interface) try mc.collectMethodsInto(builtins.object_id, name, &found);
+        if (mc.c.classes.items[class].kind == .interface) try mc.collectMethodsInto(types.object_id, name, &found);
         return found.items;
     }
 

@@ -1,5 +1,6 @@
 const std = @import("std");
-const builtins = @import("../builtins.zig");
+const natives = @import("natives.zig");
+const types = @import("../check/types.zig");
 const tir = @import("../check/tir.zig");
 const bytecode = @import("bytecode.zig");
 
@@ -17,13 +18,9 @@ pub fn lower(arena: Allocator, program: tir.Program, main: tir.MethodId) Allocat
     for (program.methods, functions) |method, *function| {
         function.* = switch (method.body) {
             .code => |code| try lowering.lowerMethod(method, code),
-            .native => |native| placeholder(method, native),
+            .native => placeholder(method, try lowering.nativeBinding(method)),
             .unchecked => placeholder(method, null),
         };
-    }
-    var builtin_statics: std.ArrayList(bytecode.BuiltinStatic) = .empty;
-    for (program.fields, 0..) |field, id| {
-        if (field.builtin_value) |value| try builtin_statics.append(arena, .{ .field = @intCast(id), .value = value });
     }
     const well_known = try lowering.wellKnown();
     return .{
@@ -31,14 +28,13 @@ pub fn lower(arena: Allocator, program: tir.Program, main: tir.MethodId) Allocat
         .classes = lowering.classes.items,
         .strings = lowering.strings.list.items,
         .static_count = @intCast(program.fields.len),
-        .builtin_statics = builtin_statics.items,
         .main = main,
         .main_takes_args = program.methods[main].params.len == 1,
         .well_known = well_known,
     };
 }
 
-fn placeholder(method: tir.Method, native: ?builtins.Native) bytecode.Function {
+fn placeholder(method: tir.Method, native: ?natives.Native) bytecode.Function {
     return .{
         .name = method.name,
         .class = method.owner,
@@ -192,7 +188,7 @@ const Lowering = struct {
             .kind = if (class.kind == .interface) .interface else .class,
             .superclass = class.superclass,
             .interfaces = interfaces.items,
-            .instance_size = if (id == builtins.print_stream_id or id == builtins.class_id) 16 else std.mem.alignForward(u32, size, 8),
+            .instance_size = std.mem.alignForward(u32, size, 8),
             .ref_offsets = ref_offsets.items,
             .vtable = vtable.items,
             .itable = itable.items,
@@ -242,7 +238,7 @@ const Lowering = struct {
         const name = try std.fmt.allocPrint(l.arena, "[{s}", .{try l.descriptor(element)});
         if (l.array_classes.get(name)) |existing| return existing;
         const element_class: ?u32 = if (element.isReference()) try l.runtimeClass(element) else null;
-        const object = l.classes.items[builtins.object_id];
+        const object = l.classes.items[types.object_id];
         const id: u32 = @intCast(l.classes.items.len);
         try l.classes.append(l.arena, .{
             .name = name,
@@ -250,7 +246,7 @@ const Lowering = struct {
             .source_path = null,
             .static_init = null,
             .kind = .array,
-            .superclass = builtins.object_id,
+            .superclass = types.object_id,
             .interfaces = &.{},
             .instance_size = bytecode.array_header_size,
             .ref_offsets = &.{},
@@ -286,6 +282,7 @@ const Lowering = struct {
 
     fn wellKnown(l: *Lowering) Allocator.Error!bytecode.WellKnown {
         const throwable = l.classNamed("java.lang.Throwable");
+        const class_class = l.classNamed("java.lang.Class");
         return .{
             .arithmetic_exception = l.classNamed("java.lang.ArithmeticException"),
             .null_pointer_exception = l.classNamed("java.lang.NullPointerException"),
@@ -299,9 +296,35 @@ const Lowering = struct {
             .throwable_message_offset = l.fieldOffset(throwable, "message"),
             .throwable_backtrace_offset = l.fieldOffset(throwable, "backtrace"),
             .int_array_class = try l.arrayClass(.int),
-            .string_array_class = try l.arrayClass(.{ .class = builtins.string_id }),
+            .string_array_class = try l.arrayClass(.{ .class = types.string_id }),
             .describe_function = l.methodNamed(l.classNamed("java.lang.JavaiRuntime"), "describe"),
+            .class_class = class_class,
+            .class_id_offset = l.fieldOffset(class_class, "id"),
         };
+    }
+
+    fn nativeBinding(l: *Lowering, method: tir.Method) Allocator.Error!natives.Native {
+        var signature: std.Io.Writer.Allocating = .init(l.arena);
+        const w = &signature.writer;
+        w.print("{s}.{s}(", .{ l.program.classes[method.owner].binary_name, method.name }) catch return error.OutOfMemory;
+        for (method.params, 0..) |param, index| {
+            if (index > 0) w.writeByte(',') catch return error.OutOfMemory;
+            l.writeTypeName(w, param) catch return error.OutOfMemory;
+        }
+        w.writeByte(')') catch return error.OutOfMemory;
+        return std.meta.stringToEnum(natives.Native, signature.written()) orelse
+            std.debug.panic("native method {s} has no binding", .{signature.written()});
+    }
+
+    fn writeTypeName(l: *const Lowering, w: *std.Io.Writer, t: Type) std.Io.Writer.Error!void {
+        switch (t) {
+            .class => |id| try w.writeAll(l.program.classes[id].binary_name),
+            .array => |element| {
+                try l.writeTypeName(w, element.*);
+                try w.writeAll("[]");
+            },
+            else => try w.writeAll(@tagName(t)),
+        }
     }
 
     fn lowerMethod(l: *Lowering, method: tir.Method, code: tir.Code) Allocator.Error!bytecode.Function {
@@ -640,7 +663,7 @@ const Builder = struct {
                         const arguments = b.temps(2);
                         try b.emit(.{ .op = .mov, .a = arguments, .b = selector });
                         try b.emit(Instr.withWide(.load_string, arguments + 1, try b.l.strings.intern(units)));
-                        try b.emit(.{ .op = .call, .a = arguments, .b = @intCast(b.l.methodNamed(builtins.string_id, "equals")), .c = arguments });
+                        try b.emit(.{ .op = .call, .a = arguments, .b = @intCast(b.l.methodNamed(types.string_id, "equals")), .c = arguments });
                         try matched.append(b.arena(), try b.emitJump(.jump_if, arguments));
                     },
                     .constant => |value| {
@@ -992,7 +1015,7 @@ const Builder = struct {
             .long => .str_i64,
             .float => .str_f32,
             .double => .str_f64,
-            .class => |id| if (id == builtins.string_id) .str_ref else return b.emitObjectToString(source, dest),
+            .class => |id| if (id == types.string_id) .str_ref else return b.emitObjectToString(source, dest),
             .array => return b.emitObjectToString(source, dest),
             else => .str_ref,
         };
@@ -1005,7 +1028,7 @@ const Builder = struct {
         const receiver = b.temp();
         try b.emit(.{ .op = .mov, .a = receiver, .b = source });
         const is_null = try b.emitJump(.jump_if_null, receiver);
-        const to_string = b.l.methodNamed(builtins.object_id, "toString");
+        const to_string = b.l.methodNamed(types.object_id, "toString");
         try b.emit(.{ .op = .call_virtual, .a = dest, .b = @intCast(b.l.method_slots[to_string].?), .c = receiver });
         const done = try b.emitJump(.jump, 0);
         b.patch(is_null, b.pc());
@@ -1124,10 +1147,6 @@ const Builder = struct {
             _ = try b.lowerExpr(argument, @intCast(first + receiver_count + index));
         }
         const method = b.l.program.methods[invocation.method];
-        if (method.body == .native) switch (method.body.native) {
-            .print_object, .println_object => try b.emitToString(invocation.arguments[0].type, first + 1, first + 1),
-            else => {},
-        };
         switch (invocation.dispatch) {
             .static => {
                 try b.ensureInit(method.owner);

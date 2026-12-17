@@ -1,5 +1,4 @@
 const ast = @import("../syntax/ast.zig");
-const builtins = @import("../builtins.zig");
 const types = @import("types.zig");
 
 pub const Type = types.Type;
@@ -51,7 +50,7 @@ pub const Method = struct {
 };
 
 pub const Body = union(enum) {
-    native: builtins.Native,
+    native,
     code: Code,
     unchecked,
 };
@@ -73,7 +72,6 @@ pub const Field = struct {
     owner: ClassId,
     type: Type,
     static: bool,
-    builtin_value: ?builtins.StaticValue,
     span: Span,
 };
 

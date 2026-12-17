@@ -1,6 +1,8 @@
 const std = @import("std");
 
 pub const ClassId = u32;
+pub const object_id: ClassId = 0;
+pub const string_id: ClassId = 1;
 
 pub const Type = union(enum) {
     boolean,

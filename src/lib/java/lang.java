@@ -1,5 +1,140 @@
 package java.lang;
 
+public class Object {
+    public Object() {}
+
+    public final native Class getClass();
+
+    public native int hashCode();
+
+    public boolean equals(Object other) {
+        return this == other;
+    }
+
+    public String toString() {
+        return getClass().getName() + "@" + Integer.toHexString(hashCode());
+    }
+}
+
+public final class String {
+    private String() {}
+
+    public native int length();
+
+    public native char charAt(int index);
+
+    public native boolean equals(Object other);
+
+    public native int hashCode();
+
+    public boolean isEmpty() {
+        return length() == 0;
+    }
+
+    public String toString() {
+        return this;
+    }
+
+    public static String valueOf(Object value) {
+        return value == null ? "null" : value.toString();
+    }
+
+    public static String valueOf(boolean value) {
+        return value ? "true" : "false";
+    }
+
+    public static native String valueOf(char value);
+
+    public static native String valueOf(int value);
+
+    public static native String valueOf(long value);
+
+    public static native String valueOf(float value);
+
+    public static native String valueOf(double value);
+}
+
+public final class Class {
+    private int id;
+
+    private Class() {}
+
+    public native String getName();
+
+    public native String getSimpleName();
+
+    public String toString() {
+        return (isInterface() ? "interface " : "class ") + getName();
+    }
+
+    public native boolean isInterface();
+}
+
+public final class System {
+    public static final java.io.PrintStream out = new java.io.PrintStream(1);
+    public static final java.io.PrintStream err = new java.io.PrintStream(2);
+
+    private System() {}
+
+    public static native long nanoTime();
+
+    public static native long currentTimeMillis();
+}
+
+public final class Math {
+    private Math() {}
+
+    public static int abs(int a) {
+        return a < 0 ? -a : a;
+    }
+
+    public static long abs(long a) {
+        return a < 0 ? -a : a;
+    }
+
+    public static double abs(double a) {
+        return a <= 0.0 ? 0.0 - a : a;
+    }
+
+    public static int max(int a, int b) {
+        return a >= b ? a : b;
+    }
+
+    public static long max(long a, long b) {
+        return a >= b ? a : b;
+    }
+
+    public static native double max(double a, double b);
+
+    public static int min(int a, int b) {
+        return a <= b ? a : b;
+    }
+
+    public static long min(long a, long b) {
+        return a <= b ? a : b;
+    }
+
+    public static native double min(double a, double b);
+
+    public static native double sqrt(double a);
+
+    public static native double pow(double a, double b);
+}
+
+public final class Integer {
+    public static final int MIN_VALUE = 0x80000000;
+    public static final int MAX_VALUE = 0x7fffffff;
+
+    private Integer() {}
+
+    public static String toString(int value) {
+        return String.valueOf(value);
+    }
+
+    public static native String toHexString(int value);
+}
+
+
 public class Throwable {
     private String message;
     private Throwable cause;
