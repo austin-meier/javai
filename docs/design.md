@@ -363,6 +363,34 @@ So long-lived callbacks that should track reloads can be written as method refer
 Everything is statically typed, so values don't need tags. A slot is an untagged 64 bits, like JVM
 locals. The GC finds pointers through per-function slot maps (which registers hold references).
 
+### References are 32-bit offsets
+
+**Decided, and not up for casual revisiting.** A reference is never a raw pointer. It's a `u32`
+offset from the heap base, in 8-byte units, the same trick as the JVM's
+[compressed oops](https://wiki.openjdk.org/display/HotSpot/CompressedOops):
+
+| Property | Value |
+| --- | --- |
+| Representation | `u32`, object address = heap base + (ref << 3) |
+| `null` | `0`. The first 8 bytes of the heap are reserved so no object lives there. |
+| Max heap | 32 GB. Serverless apps live in the low hundreds of MB. |
+| Field size | 4 bytes per reference field, half of a raw pointer |
+| Object header | 8 bytes: a 32-bit class reference plus 32 bits of hash, lock, and GC bits |
+
+Why it's locked in from the start:
+
+- **Images load without patching.** A heap snapshot full of absolute pointers needs every pointer
+  relocated on load, so startup time scales with heap size. Offsets mean the image is mapped as-is
+  (`MAP_PRIVATE`, copy-on-write) and only the pages actually touched get faulted in.
+- **Half the memory for reference-heavy data.** Java object graphs are mostly references.
+- **WASM is 32-bit anyway.** The same representation works on wasm32 linear memory unchanged.
+- **Retrofitting it is miserable.** Every load, store, GC trace, and native touches references.
+
+The rule applies to everything that goes in an image, not just Java objects: class metadata,
+method tables, bytecode, interned strings. **Nothing in an image holds an absolute address.** The
+heap is one contiguous reserved virtual range (a reservation, committed as it grows), or wasm linear
+memory on WASM.
+
 ### Execution
 
 1. Parse into an AST (arena allocated per file, so reloading a file frees its arena).
@@ -549,6 +577,34 @@ It's the same pure/effectful tagging comptime uses to forbid I/O, so it comes ne
 - **Throughput:** an interpreter loses. Expect hot CPU loops to be 20 to 50 times slower than
   warmed-up HotSpot. Most serverless handlers wait on a database or HTTP call, so it usually won't
   matter. Primitive-specialized generics and comptime-unrolled code claw some back.
+
+Rough expectations for startup (estimates, not measurements yet):
+
+| Runtime | Hello world | Mid-size plain app, first response |
+| --- | --- | --- |
+| JVM (JDK 25, default CDS) | ~40ms | ~300ms to 1s+ |
+| JVM + Leyden AOT cache | ~25ms | roughly half of the above |
+| GraalVM native-image | ~5ms | ~10 to 50ms |
+| javai, everything working | ~1 to 3ms | ~5 to 30ms |
+
+The JVM's real cost isn't booting, it's loading, verifying, linking, and initializing thousands of
+classes the first time they're touched, all while still interpreting. javai maps an image and
+jumps to `main`. Honest take: that ties native-image (its image heap is the same trick as our
+snapshot) rather than beating it. Our edge over native-image is everything around startup: builds
+in seconds, no reflection config, hot reload, one runtime in dev and prod. On Lambda the platform's
+own environment setup adds a fixed cost no runtime escapes, so the realistic target is Rust/Go
+custom runtime territory.
+
+### Benchmark plan
+
+At milestone 8, three programs:
+
+1. Hello world.
+2. A JSON echo Lambda handler.
+3. Something that touches a few hundred classes (a real ported library).
+
+Each one runs on plain JDK 25, JDK 25 with an AOT cache, native-image, and javai. Measure process
+start to first output locally (`hyperfine`), and `Init Duration` from CloudWatch on Lambda.
 
 ## Porting notes
 
