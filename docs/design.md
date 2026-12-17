@@ -1056,7 +1056,7 @@ Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 | Library code isn't access checked | Only user code gets `private`/package/`protected` errors, so the library can share helpers across packages the way the JDK does with internal APIs | Deliberate |
 | Explicit type arguments aren't checked against bounds | `Box<Foo>` passes even if `Foo` breaks `T`'s bound | Before `javai check` ships |
 | Inference picks one common type, never an intersection | Two records that share two interfaces infer the first shared one, where javac keeps both | When real code trips on it |
-| Wildcard capture is approximated | A few javac-legal calls through wildcards get rejected | See the wildcard open question |
+| Wildcard capture is approximated | A few javac-legal calls through wildcards get rejected. Two ported TeaVM files carry an edit with a cast to get around it | See the wildcard open question |
 | Generic constructors (`<T> Foo(T value)`) | Checker error | Not scheduled |
 | A `case` hidden behind an earlier one | Accepted and never runs, where javac says it's dominated | Before `javai check` ships |
 | Primitive patterns (`case int i`, a Java preview) | Checker error outside of specialized code | When Java finalizes them |
@@ -1066,9 +1066,15 @@ Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 | Maven version ranges | `[1.0,2.0)` uses 1.0, since we don't ask the server what exists | When a library needs it |
 | Private Maven repositories with a login, classifiers, snapshots | Not supported | When somebody needs one |
 | A dependency's `comptimeInputs`, git submodules and LFS | Not read, so a library can only embed files next to its source | When a library needs it |
-| JDK classes that real libraries ask for first: `Spliterator`, `AbstractSequentialList`, `Reader`, `Charset`, `ByteArrayOutputStream`, `java.lang.reflect.Array`, streams, array `clone()` | The library methods that use them are checker errors | The next round of porting |
+| JDK classes that real libraries ask for first: `Spliterator`, `AbstractSequentialList`, `BitSet`, `Reader`, `Charset`, `ByteArrayOutputStream`, `java.lang.reflect.Array`, streams, array `clone()` | The library methods that use them are checker errors | The next round of porting |
 | `Locale` only has languages, countries and the usual constants | No display names or locale-specific formatting, and the default is always `en_US` | When real code asks |
 | `PrintStream` only writes to stdout and stderr | No `new PrintStream(OutputStream)` | Milestone 6, with I/O |
+| The library gets checked on first use, every run | Hello starts in 2.9 ms, but a program that logs takes 11 ms and one that uses `TreeMap` 14 ms, mostly spent checking library classes | Step 2 of the startup plan: a precompiled library baked into the binary |
+| A field whose type doesn't exist disappears | Every use of it says `cannot find symbol: table`, where javac points at the missing class once. Shows up in dependencies that need JDK classes we don't have | Before `javai check` ships |
+| Stack traces of library code don't match the JDK's | The JDK writes `java.base/java.util.TreeMap.put(TreeMap.java:568)`. We print `java.util.TreeMap.put(TreeMap.java:205)`, with our own line numbers | Deliberate. Our library is different source |
+| `StackTraceElement.hashCode` | Different numbers than the JDK's | Deliberate, nothing should depend on it |
+| Grouped numbers in log messages round with `Math.rint` | A value exactly halfway at the third decimal can round differently than `DecimalFormat` | With `java.text` |
+| `node --test tools/teavm.test.mjs` isn't part of `zig build test` | The import script's tests only run by hand | When the script becomes a javai task |
 | Logging configuration: `logging.properties`, the `java.util.logging.SimpleFormatter.format` property, resource bundles, `System.Logger` | Always the JDK's default setup | When real code asks. There's no `System.getProperty` yet either |
 | `MessageFormat`-style parameters in log messages | `{0}`, `{0,number}` and `{0,number,integer}` work. Dates, choices and number patterns print the plain value | With `java.text` |
 | The local time zone comes from `/etc/localtime` only, and stops at the file's last transition | `TZ` is ignored, and DST changes after 2037 come out an hour off | With `java.time` |
