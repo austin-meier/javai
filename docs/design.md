@@ -19,6 +19,9 @@ build or just bad ideas, and don't build them. Legacy code that depends on those
 rewritten, not accommodated. Every break goes in the [porting notes](#porting-notes) so the rewrite
 is mechanical.
 
+New here? [Where we are](#where-we-are) says what's next, and the [code map](#code-map) says where
+everything lives.
+
 ## Why not native-image / SnapStart / Leyden
 
 They exist and they work. They're also complexity stacked on complexity:
@@ -460,6 +463,13 @@ These are cheap now and miserable to retrofit, so they're non-negotiable from th
    to the interpreter with a "call this, then resume me" request.
 3. **Yield checks exist in the bytecode from day one**, even while there's only one thread.
 
+Where those stand today: frames and registers are heap `ArrayList`s on `Vm`, not the Zig stack
+(1 holds). Natives don't call Java, apart from `callJava` printing an uncaught exception at the
+very top (2 holds). There's no yield instruction, but `Vm.tick` counts reductions on every call and
+backward jump, and comptime already uses that budget to catch endless loops (3 is half there). The
+gap for milestone 6 is that there's exactly one `frames` and one `registers` on the `Vm`, so they
+have to move into a per-thread struct before anything can be scheduled.
+
 ## Hot reload
 
 The JVM can only hot-swap method bodies. We own the class model, so we can do structural reloads.
@@ -573,7 +583,10 @@ don't need.
 - is a hot primitive loop an interpreter makes painfully slow (`indexOf`, `equals`, `hashCode`,
   number formatting and parsing).
 
-Natives are leaf functions, tagged pure or effectful.
+Natives are leaf functions, tagged pure or effectful. `effectOf` in `src/vm/natives.zig` is a
+switch over every native with no `else`, so a new native doesn't compile until you say whether it
+reads the clock, prints, or does nothing outside the heap. Anything with an effect is a checker
+error at comptime, checked in one place before the native runs.
 
 **One source of truth, OpenJDK-style.** Every library class is declared in Java. Methods that need
 Zig are marked `native`, and the runtime binds them by `Class.method(signature)`. There's no
@@ -668,7 +681,8 @@ gets paid, in order:
    (`src/lib/java/util/HashMap.java`, JDK layout), and `src/library.zig` indexes them by binary
    name at build time. A class is parsed and declared the first time a name resolves to it, and a
    method body is checked only once something can call it. It's the JVM's own model: Hello
-   touches 28 of the 81 library classes, and adding a class costs nothing until a program uses it.
+   touches a small slice of the 186 library classes, and adding a class costs nothing until a
+   program uses it.
 2. **A precompiled library baked into the binary.** `build.zig` runs javai over the library and
    embeds the result. This is the deploy image design, applied to the library first. It lands in
    two parts:
@@ -851,7 +865,9 @@ client (43 libraries). They agree everywhere except one version in Hibernate, wh
 2.1.1 and Maven picks 2.1.0.
 
 `build.java` is checked and run by javai itself, and javai starts in milliseconds, so evaluating the
-build file costs about 3 ms. Caching the description by content hash would get rid of most of that.
+build file costs about 4 ms. The project comes back to Zig as `Json.encode(project())`, so
+`javai.json` is dogfooded on every project command, and about 0.6 ms of that is specializing the
+encoder for `Project`. Caching the description by content hash would get rid of most of it.
 
 ## Testing
 
@@ -946,7 +962,7 @@ because we own every native function:
 - Overrides: `@BuildInit` forces snapshotting (you're vouching for it), `@RuntimeInit` forces
   startup init.
 
-It's the same pure/effectful tagging comptime uses to forbid I/O, so it comes nearly free.
+It's the same `effectOf` tag comptime uses to forbid I/O, so it comes nearly free.
 
 ### Targets
 
@@ -1015,6 +1031,37 @@ silent behavior changes, so they're the ones to grep for.
 | Threads | Green threads on one OS thread, no CPU parallelism | silent (slower, not wrong) |
 
 Once this table gets big it wants to be its own doc.
+
+## Code map
+
+Where things live, in the order a program flows through them. You need Zig 0.17.1 or newer.
+`zig build` makes `zig-out/bin/javai`, and `zig build test` runs everything (about a minute and a
+half from cold, most of it precompiling the library).
+
+| Path | What's in it |
+| --- | --- |
+| `src/main.zig` | The CLI. Picks the command and hands off to `run.zig` (a file) or `project.zig` (a `build.java`). |
+| `src/syntax/` | `lexer.zig`, `parser.zig` (with error recovery) and `ast.zig`. `sexpr.zig` prints trees for `javai parse`, `codec.zig` is the binary tree format the precompiled library uses. |
+| `src/check/checker.zig` | `Checker`: declares classes, resolves names and types across the program, decides what's reachable, and holds the helpers the other checker files share. |
+| `src/check/method.zig` | `MethodChecker`: checks one body (statements, expressions, overloads, lambdas, patterns) and produces typed IR. The biggest file in the repo. |
+| `src/check/inference.zig` | Local type inference for generic calls: bounds per type variable, solved without a global constraint solver. |
+| `src/check/tir.zig`, `types.zig`, `generics.zig` | The typed IR, the type representation, and substitution. |
+| `src/check/comptime.zig`, `evaluate.zig` | `comptime switch`/`if`/`for` and `T.fields()`, and running code while checking (lower, run in a VM, bake the result). |
+| `src/check/nullness.zig` | The JSpecify flow pass over typed IR. `walk.zig` is the IR visitor it uses. |
+| `src/check/signatures.zig` | The library's signature table and reach records, written at build time. |
+| `src/vm/lower.zig`, `bytecode.zig` | Typed IR to register bytecode, lazily per method. |
+| `src/vm/vm.zig`, `heap.zig` | The interpreter loop, class init, exceptions, and the 32-bit-ref mark-sweep heap. |
+| `src/vm/natives.zig` | Every `native` method, as an enum keyed by `Class.method(signature)`. |
+| `src/vm/image.zig` | The lowered library image format. |
+| `src/lib/` | The Java class library. Every file has to be listed in `src/library.zig`. |
+| `src/precompile.zig`, `precompiled.zig` | The build-time tool that parses, checks and lowers `src/lib`, and the runtime side that reads what it embedded. |
+| `src/run.zig`, `sources.zig` | Running, checking and testing a file, and finding source files lazily by package. |
+| `src/project.zig`, `tests.zig` | `build.java` projects and tasks, and the generated JUnit runner. |
+| `src/dependencies.zig`, `git.zig`, `maven.zig`, `xml.zig`, `zip.zig` | Resolving and fetching dependencies, plus the POM and jar readers they need. |
+| `src/unpack.zig` | What git and Maven share on disk: unpacking into a `.partial` folder, moving it into place, and the `.sha256` file next to it. |
+| `tests/run_test.zig` | The program tests. A new `tests/programs/Foo.java` only runs once its name is in the `programs` (or `superset_programs`) list there. |
+| `tests/projects/` | Project fixtures used by `tests/run_test.zig`. |
+| `tools/teavm.*` | The TeaVM import script and its tests (`node --test tools/teavm.test.mjs`). |
 
 ## Milestones
 

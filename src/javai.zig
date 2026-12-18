@@ -10,6 +10,7 @@ pub const maven = @import("maven.zig");
 pub const xml = @import("xml.zig");
 pub const zip = @import("zip.zig");
 pub const dependencies = @import("dependencies.zig");
+pub const unpack = @import("unpack.zig");
 pub const precompiled = @import("precompiled.zig");
 
 test {
@@ -26,5 +27,6 @@ test {
     testing.refAllDecls(xml);
     testing.refAllDecls(zip);
     testing.refAllDecls(dependencies);
+    testing.refAllDecls(unpack);
     testing.refAllDecls(precompiled);
 }

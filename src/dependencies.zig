@@ -1,6 +1,7 @@
 const std = @import("std");
 const git = @import("git.zig");
 const maven = @import("maven.zig");
+const unpack = @import("unpack.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -46,6 +47,7 @@ pub const Reader = struct {
 pub const Store = struct {
     git: git.Cache,
     maven: maven.Repository,
+    failure: []const u8 = "",
 
     fn pin(store: *Store, request: Request) ![]const u8 {
         return switch (request.kind) {
@@ -81,18 +83,19 @@ pub const Store = struct {
     pub fn hash(store: *Store, entry: Resolved) ![]const u8 {
         const place = try store.path(entry);
         return switch (entry.kind) {
-            .git => if (store.git.has(place)) store.git.savedHash(place) else (try store.git.fetch(entry.from, entry.version)).sha256,
-            .maven => if (store.maven.exists(place)) store.maven.savedHash(place) else (try store.maven.download(entry.name, entry.version, entry.from)) orelse "",
+            .git => if (unpack.exists(store.git.io, place)) store.git.savedHash(place) else (try store.git.fetch(entry.from, entry.version)).sha256,
+            .maven => if (unpack.exists(store.maven.io, place)) store.maven.savedHash(place) else (try store.maven.download(entry.name, entry.version, entry.from)) orelse "",
         };
     }
 
     pub fn problem(store: *const Store) []const u8 {
-        return if (store.git.problem.len > 0) store.git.problem else store.maven.problem;
+        for ([_][]const u8{ store.failure, store.git.problem, store.maven.problem }) |text| if (text.len > 0) return text;
+        return "";
     }
 
-    pub fn fail(store: *Store, comptime format: []const u8, args: anytype) error{ GitFailed, OutOfMemory } {
-        store.git.problem = try std.fmt.allocPrint(store.git.arena, format, args);
-        return error.GitFailed;
+    pub fn fail(store: *Store, comptime format: []const u8, args: anytype) error{ DependencyFailed, OutOfMemory } {
+        store.failure = try std.fmt.allocPrint(store.git.arena, format, args);
+        return error.DependencyFailed;
     }
 };
 

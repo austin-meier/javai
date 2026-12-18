@@ -21,6 +21,35 @@ const Description = struct {
     requests: []const dependencies.Request,
 };
 
+const Declared = struct {
+    name: []const u8,
+    version: []const u8,
+    main: ?[]const u8,
+    sources: []const []const u8,
+    tests: []const []const u8,
+    comptimeInputs: []const []const u8,
+    dependencies: []const DeclaredDependency,
+};
+
+const DeclaredDependency = struct {
+    type: enum { Git, Maven },
+    url: []const u8 = "",
+    commit: []const u8 = "",
+    folder: []const u8 = "",
+    name: []const u8 = "",
+    version: []const u8 = "",
+    repository: []const u8 = "",
+    excludes: []const []const u8 = &.{},
+    onlyForTests: bool,
+
+    fn request(dependency: DeclaredDependency) dependencies.Request {
+        return switch (dependency.type) {
+            .Git => .{ .kind = .git, .name = git.nameOf(dependency.url, dependency.folder), .from = dependency.url, .version = dependency.commit, .folder = dependency.folder, .forTests = dependency.onlyForTests },
+            .Maven => .{ .kind = .maven, .name = dependency.name, .from = dependency.repository, .version = dependency.version, .forTests = dependency.onlyForTests, .excludes = dependency.excludes },
+        };
+    }
+};
+
 pub const Setup = struct {
     gpa: Allocator,
     arena: Allocator,
@@ -77,66 +106,26 @@ pub const Project = struct {
         var captured: std.Io.Writer.Allocating = .init(arena);
         const call =
             \\void main() {
-            \\    javai.build.Project project = project();
-            \\    System.out.print("\0" + project.name() + "\0" + project.version() + "\0" + (project.main() == null ? "" : project.main())
-            \\        + "\0" + String.join("\1", project.sources()) + "\0" + String.join("\1", project.tests()) + "\0" + String.join("\1", project.comptimeInputs()) + "\0");
-            \\    for (javai.build.Dependency dependency : project.dependencies()) {
-            \\        System.out.print(switch (dependency) {
-            \\            case javai.build.Git(var url, var commit, var folder, var tests) -> "git\2\2" + url + "\2" + commit + "\2" + folder + "\2" + tests + "\2";
-            \\            case javai.build.Maven(var name, var version, var repository, var excludes, var tests) ->
-            \\                "maven\2" + name + "\2" + repository + "\2" + version + "\2\2" + tests + "\2" + String.join("\3", excludes);
-            \\        } + "\1");
-            \\    }
+            \\    System.out.print("\0" + javai.json.Json.encode(project()));
             \\}
         ;
         const code = try project.runBuildCode(call, &.{}, .{ .out = &captured.writer, .err = project.output.err }, null);
         const text = captured.written();
-        if (code != 0) {
-            try project.output.out.writeAll(text);
-            return null;
-        }
-        var parts = std.mem.splitBackwardsScalar(u8, text, 0);
-        const requests = parts.first();
-        const inputs = parts.next().?;
-        const test_folders = parts.next().?;
-        const folders = parts.next().?;
-        const main = parts.next().?;
-        const version = parts.next().?;
-        const name = parts.next().?;
-        try project.output.out.writeAll(parts.rest());
+        const start = std.mem.lastIndexOfScalar(u8, text, 0) orelse text.len;
+        try project.output.out.writeAll(text[0..start]);
+        if (code != 0) return null;
+        const declared = try std.json.parseFromSliceLeaky(Declared, arena, text[start + 1 ..], .{});
+        const requests = try arena.alloc(dependencies.Request, declared.dependencies.len);
+        for (declared.dependencies, requests) |dependency, *request| request.* = dependency.request();
         return .{
-            .name = name,
-            .version = version,
-            .main = if (main.len > 0) main else null,
-            .sources = try listed(arena, folders),
-            .tests = try listed(arena, test_folders),
-            .comptimeInputs = try listed(arena, inputs),
-            .requests = try requestsIn(arena, requests),
+            .name = declared.name,
+            .version = declared.version,
+            .main = declared.main,
+            .sources = declared.sources,
+            .tests = declared.tests,
+            .comptimeInputs = declared.comptimeInputs,
+            .requests = requests,
         };
-    }
-
-    fn requestsIn(arena: Allocator, text: []const u8) ![]const dependencies.Request {
-        const entries = try listed(arena, text);
-        const requests = try arena.alloc(dependencies.Request, entries.len);
-        for (entries, requests) |entry, *request| {
-            var parts = std.mem.splitScalar(u8, entry, 2);
-            const kind = std.meta.stringToEnum(dependencies.Kind, parts.next().?).?;
-            const name = parts.next().?;
-            const from = parts.next().?;
-            const version = parts.next().?;
-            const folder = parts.next().?;
-            const for_tests = std.mem.eql(u8, parts.next().?, "true");
-            request.* = .{
-                .kind = kind,
-                .name = if (kind == .git) git.nameOf(from, folder) else name,
-                .from = from,
-                .version = version,
-                .folder = folder,
-                .forTests = for_tests,
-                .excludes = try pieces(arena, parts.next().?, 3),
-            };
-        }
-        return requests;
     }
 
     fn lock(project: *const Project) !?dependencies.Lock {
@@ -190,7 +179,7 @@ pub const Project = struct {
 
     fn reportDependency(project: *const Project, store: *const dependencies.Store, err: anyerror) !?dependencies.Lock {
         switch (err) {
-            error.GitFailed, error.MavenFailed => try project.output.err.print("javai: {s}\n", .{store.problem()}),
+            error.GitFailed, error.MavenFailed, error.DependencyFailed => try project.output.err.print("javai: {s}\n", .{store.problem()}),
             error.Reported => {},
             else => return err,
         }
@@ -237,17 +226,6 @@ pub const Project = struct {
         var tree: dependencies.Tree = .{ .arena = project.arena, .w = project.output.out, .store = &store, .lock = locked };
         try tree.write();
         return 0;
-    }
-
-    fn listed(arena: Allocator, text: []const u8) ![]const []const u8 {
-        return pieces(arena, text, 1);
-    }
-
-    fn pieces(arena: Allocator, text: []const u8, separator: u8) ![]const []const u8 {
-        var items: std.ArrayList([]const u8) = .empty;
-        var parts = std.mem.splitScalar(u8, text, separator);
-        while (parts.next()) |part| if (part.len > 0) try items.append(arena, part);
-        return items.items;
     }
 
     fn runBuildCode(project: *Project, call: []const u8, arguments: []const []const u8, output: run.Output, host: ?vm_module.Host) !u8 {

@@ -1,4 +1,5 @@
 const std = @import("std");
+const unpack = @import("unpack.zig");
 
 const Allocator = std.mem.Allocator;
 const Dir = std.Io.Dir;
@@ -44,17 +45,12 @@ pub const Cache = struct {
         return std.fs.path.join(cache.arena, &.{ try cache.folderFor(url), commit });
     }
 
-    pub fn has(cache: *const Cache, path: []const u8) bool {
-        Dir.cwd().access(cache.io, path, .{}) catch return false;
-        return true;
-    }
-
     pub fn fetch(cache: *Cache, url: []const u8, wanted: []const u8) Error!Tree {
         if (url.len == 0 or url[0] == '-') return cache.fail("{s} isn't a git address", .{url});
         const folder = try cache.folderFor(url);
         const db = try std.fs.path.join(cache.arena, &.{ folder, "db" });
         if (!isCommit(wanted)) return cache.rejectName(url, wanted);
-        if (!cache.has(db)) {
+        if (!unpack.exists(cache.io, db)) {
             Dir.cwd().createDirPath(cache.io, folder) catch |err| return cache.fail("can't create {s}: {s}", .{ folder, @errorName(err) });
             if (!try cache.succeeds(&.{ "init", "--quiet", "--bare", db })) return cache.fail("can't create {s}", .{db});
         }
@@ -66,7 +62,7 @@ pub const Cache = struct {
         };
         if (wanted.len == 40 and !std.mem.eql(u8, wanted, commit)) return cache.fail("{s} is the hash of a tag; the commit it points at is {s}", .{ short(wanted), commit });
         const path = try std.fs.path.join(cache.arena, &.{ folder, commit });
-        const sha256 = if (cache.has(path)) try cache.savedHash(path) else try cache.extract(db, commit, path);
+        const sha256 = if (unpack.exists(cache.io, path)) try cache.savedHash(path) else try cache.extract(db, commit, path);
         return .{ .commit = commit, .path = path, .sha256 = sha256 };
     }
 
@@ -83,7 +79,7 @@ pub const Cache = struct {
     }
 
     fn fetchAll(cache: *Cache, db: []const u8, url: []const u8) Error!void {
-        const shallow = cache.has(try std.fs.path.join(cache.arena, &.{ db, "shallow" }));
+        const shallow = unpack.exists(cache.io, try std.fs.path.join(cache.arena, &.{ db, "shallow" }));
         const refs = "+refs/*:refs/remotes/origin/*";
         const result = if (shallow)
             try cache.git(&.{ "--git-dir", db, "fetch", "--quiet", "--no-tags", "--unshallow", url, refs })
@@ -109,41 +105,14 @@ pub const Cache = struct {
     fn extract(cache: *Cache, db: []const u8, commit: []const u8, path: []const u8) Error![]const u8 {
         const archive = try cache.git(&.{ "--git-dir", db, "archive", "--format=tar", commit });
         if (!archive.term.success()) return cache.fail("can't read {s}: {s}", .{ commit, reason(archive.stderr) });
-        const partial = try std.fmt.allocPrint(cache.arena, "{s}.partial", .{path});
-        Dir.cwd().deleteTree(cache.io, partial) catch {};
-        const sha256 = cache.unpack(archive.stdout, partial) catch |err| return cache.fail("can't unpack {s}: {s}", .{ commit, @errorName(err) });
-        Dir.cwd().rename(partial, Dir.cwd(), path, cache.io) catch |err| if (!cache.has(path)) return cache.fail("can't write {s}: {s}", .{ path, @errorName(err) });
-        Dir.cwd().writeFile(cache.io, .{ .sub_path = try hashPath(cache.arena, path), .data = sha256 }) catch |err| return cache.fail("can't write {s}: {s}", .{ path, @errorName(err) });
-        return sha256;
-    }
-
-    fn unpack(cache: *Cache, archive: []const u8, path: []const u8) ![]const u8 {
-        try Dir.cwd().createDirPath(cache.io, path);
-        var target = try Dir.cwd().openDir(cache.io, path, .{});
-        defer target.close(cache.io);
-        var reader: std.Io.Reader = .fixed(archive);
-        var name_buffer: [std.fs.max_path_bytes]u8 = undefined;
-        var link_buffer: [std.fs.max_path_bytes]u8 = undefined;
-        var entries: std.tar.Iterator = .init(&reader, .{ .file_name_buffer = &name_buffer, .link_name_buffer = &link_buffer });
-        var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
-        while (try entries.next()) |entry| {
-            if (entry.kind != .file) continue;
-            if (!staysInside(entry.name)) return error.UnsafePath;
-            var content: std.Io.Writer.Allocating = .init(cache.arena);
-            try entries.streamRemaining(entry, &content.writer);
-            const name = try cache.arena.dupe(u8, entry.name);
-            if (std.fs.path.dirname(name)) |folder| try target.createDirPath(cache.io, folder);
-            try target.writeFile(cache.io, .{ .sub_path = name, .data = content.written() });
-            hash.update(name);
-            hash.update(&std.mem.toBytes(std.mem.nativeToLittle(u64, entry.size)));
-            hash.update(content.written());
-        }
-        return cache.arena.dupe(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower));
+        return unpack.install(cache.arena, cache.io, path, Tarball{ .arena = cache.arena, .archive = archive.stdout }) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => cache.fail("can't unpack {s}: {s}", .{ commit, @errorName(err) }),
+        };
     }
 
     pub fn savedHash(cache: *Cache, path: []const u8) Error![]const u8 {
-        return Dir.cwd().readFileAlloc(cache.io, try hashPath(cache.arena, path), cache.arena, .unlimited) catch
-            cache.fail("{s} is incomplete; delete it and try again", .{path});
+        return try unpack.savedHash(cache.arena, cache.io, path) orelse cache.fail("{s} is incomplete; delete it and try again", .{path});
     }
 
     fn succeeds(cache: *Cache, arguments: []const []const u8) Error!bool {
@@ -160,9 +129,28 @@ pub const Cache = struct {
     }
 };
 
-fn hashPath(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "{s}.sha256", .{path});
-}
+const Tarball = struct {
+    arena: Allocator,
+    archive: []const u8,
+
+    pub fn fill(tarball: Tarball, io: std.Io, target: Dir) ![]const u8 {
+        var reader: std.Io.Reader = .fixed(tarball.archive);
+        var name_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var link_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var entries: std.tar.Iterator = .init(&reader, .{ .file_name_buffer = &name_buffer, .link_name_buffer = &link_buffer });
+        var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
+        while (try entries.next()) |entry| {
+            if (entry.kind != .file) continue;
+            var content: std.Io.Writer.Allocating = .init(tarball.arena);
+            try entries.streamRemaining(entry, &content.writer);
+            try unpack.writeEntry(io, target, entry.name, content.written());
+            hash.update(entry.name);
+            hash.update(&std.mem.toBytes(std.mem.nativeToLittle(u64, entry.size)));
+            hash.update(content.written());
+        }
+        return tarball.arena.dupe(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower));
+    }
+};
 
 fn reason(text: []const u8) []const u8 {
     var lines = std.mem.tokenizeScalar(u8, text, '\n');
@@ -182,13 +170,6 @@ fn isCommit(text: []const u8) bool {
 
 pub fn short(commit: []const u8) []const u8 {
     return commit[0..@min(commit.len, 7)];
-}
-
-pub fn staysInside(path: []const u8) bool {
-    if (path.len == 0 or std.fs.path.isAbsolute(path)) return false;
-    var parts = std.mem.splitAny(u8, path, "/\\");
-    while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) return false;
-    return true;
 }
 
 pub fn nameOf(url: []const u8, folder: []const u8) []const u8 {
@@ -246,9 +227,4 @@ test "the same repository has one identity however it's written" {
 test "only commit hashes count as pinned" {
     try std.testing.expect(isCommit("a1b2c3d") and isCommit("0123456789abcdef0123456789abcdef01234567"));
     try std.testing.expect(!isCommit("main") and !isCommit("a1b2c3") and !isCommit("v1.2.3") and !isCommit("--upload-pack=x"));
-}
-
-test "archives can't write outside their folder" {
-    try std.testing.expect(staysInside("src/a/B.java"));
-    try std.testing.expect(!staysInside("../x") and !staysInside("/etc/passwd") and !staysInside("a/../../b") and !staysInside("a\\..\\b"));
 }

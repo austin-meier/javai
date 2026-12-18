@@ -69,7 +69,80 @@ pub const Native = enum {
     @"java.util.Arrays.copyOfArray(java.lang.Object[],int,int)",
 };
 
+pub const Effect = enum {
+    clock,
+    time_zone,
+    output,
+    build_step,
+
+    pub fn describe(effect: Effect) []const u8 {
+        return switch (effect) {
+            .clock => "read the clock",
+            .time_zone => "read the time zone",
+            .output => "print",
+            .build_step => "run build steps",
+        };
+    }
+};
+
+pub fn effectOf(native: Native) ?Effect {
+    return switch (native) {
+        .@"java.lang.System.nanoTime()" => .clock,
+        .@"java.lang.System.currentTimeMillis()" => .clock,
+        .@"java.lang.JavaiRuntime.offsetSeconds(long)" => .time_zone,
+        .@"java.io.PrintStream.writeString(int,java.lang.String)" => .output,
+        .@"java.io.PrintStream.writeBytes(int,byte[],int,int)" => .output,
+        .@"javai.build.Build.step(java.lang.String,java.lang.String[])" => .build_step,
+        .@"java.lang.Object.getClass()",
+        .@"java.lang.Object.hashCode()",
+        .@"java.lang.String.length()",
+        .@"java.lang.String.charAt(int)",
+        .@"java.lang.String.equals(java.lang.Object)",
+        .@"java.lang.String.hashCode()",
+        .@"java.lang.String.$fromChars(char[],int,int)",
+        .@"java.lang.String.getChars(int,int,char[],int)",
+        .@"java.lang.String.substring(int,int)",
+        .@"java.lang.String.valueOf(char)",
+        .@"java.lang.String.valueOf(int)",
+        .@"java.lang.String.valueOf(long)",
+        .@"java.lang.String.valueOf(float)",
+        .@"java.lang.String.valueOf(double)",
+        .@"java.lang.Class.getName()",
+        .@"java.lang.Class.getSimpleName()",
+        .@"java.lang.Class.isInterface()",
+        .@"java.lang.System.arraycopy(java.lang.Object,int,java.lang.Object,int,int)",
+        .@"java.lang.JavaiRuntime.clear(java.lang.Object,int,int)",
+        .@"java.lang.JavaiRuntime.shallowCopy(java.lang.Object)",
+        .@"java.lang.JavaiRuntime.frameNames(java.lang.Throwable)",
+        .@"java.lang.JavaiRuntime.frameLines(java.lang.Throwable)",
+        .@"java.lang.Throwable.fillInStackTrace()",
+        .@"java.lang.System.identityHashCode(java.lang.Object)",
+        .@"java.lang.Math.max(double,double)",
+        .@"java.lang.Math.min(double,double)",
+        .@"java.lang.Math.sqrt(double)",
+        .@"java.lang.Math.pow(double,double)",
+        .@"java.lang.Math.floor(double)",
+        .@"java.lang.Math.ceil(double)",
+        .@"java.lang.Math.log(double)",
+        .@"java.lang.Math.log10(double)",
+        .@"java.lang.Math.exp(double)",
+        .@"java.lang.Math.sin(double)",
+        .@"java.lang.Math.cos(double)",
+        .@"java.lang.Math.tan(double)",
+        .@"java.lang.Math.atan(double)",
+        .@"java.lang.Math.atan2(double,double)",
+        .@"java.lang.Integer.toHexString(int)",
+        .@"java.lang.Float.floatToRawIntBits(float)",
+        .@"java.lang.Double.doubleToRawLongBits(double)",
+        .@"java.lang.Double.parseDecimal(java.lang.String)",
+        .@"javai.test.Runner.framesOf(java.lang.Throwable)",
+        .@"java.util.Arrays.copyOfArray(java.lang.Object[],int,int)",
+        => null,
+    };
+}
+
 pub fn invoke(vm: *Vm, native: Native, args: []const u64) Error!u64 {
+    if (effectOf(native)) |effect| try vm.forbidAtComptime(effect.describe());
     return switch (native) {
         .@"java.lang.Object.getClass()" => {
             const class = vm.heap.classOf(@truncate(args[0]));
@@ -144,14 +217,8 @@ pub fn invoke(vm: *Vm, native: Native, args: []const u64) Error!u64 {
         .@"java.lang.Class.getName()" => try vm.stringFromAscii(classOfMirror(vm, args).name),
         .@"java.lang.Class.getSimpleName()" => try vm.stringFromAscii(try simpleName(vm, classOfMirror(vm, args))),
         .@"java.lang.Class.isInterface()" => @intFromBool(classOfMirror(vm, args).kind == .interface),
-        .@"java.lang.System.nanoTime()" => {
-            try vm.forbidAtComptime("read the clock");
-            return fromI64(@truncate(std.Io.Clock.now(.awake, vm.io).nanoseconds));
-        },
-        .@"java.lang.System.currentTimeMillis()" => {
-            try vm.forbidAtComptime("read the clock");
-            return fromI64(@truncate(@divFloor(std.Io.Clock.now(.real, vm.io).nanoseconds, std.time.ns_per_ms)));
-        },
+        .@"java.lang.System.nanoTime()" => fromI64(@truncate(std.Io.Clock.now(.awake, vm.io).nanoseconds)),
+        .@"java.lang.System.currentTimeMillis()" => fromI64(@truncate(@divFloor(std.Io.Clock.now(.real, vm.io).nanoseconds, std.time.ns_per_ms))),
         .@"java.lang.Math.max(double,double)" => fromF64(javaMax(asF64(args[0]), asF64(args[1]))),
         .@"java.lang.Math.min(double,double)" => fromF64(javaMin(asF64(args[0]), asF64(args[1]))),
         .@"java.lang.Math.sqrt(double)" => fromF64(@sqrt(asF64(args[0]))),
@@ -190,16 +257,10 @@ pub fn invoke(vm: *Vm, native: Native, args: []const u64) Error!u64 {
             return 0;
         },
         .@"javai.test.Runner.framesOf(java.lang.Throwable)" => traceOf(vm, try vm.nonNull(args[0])),
-        .@"javai.build.Build.step(java.lang.String,java.lang.String[])" => {
-            try vm.forbidAtComptime("run build steps");
-            return runStep(vm, try vm.nonNull(args[0]), try vm.nonNull(args[1]));
-        },
+        .@"javai.build.Build.step(java.lang.String,java.lang.String[])" => runStep(vm, try vm.nonNull(args[0]), try vm.nonNull(args[1])),
         .@"java.lang.JavaiRuntime.frameNames(java.lang.Throwable)" => frameNames(vm, try vm.nonNull(args[0])),
         .@"java.lang.JavaiRuntime.frameLines(java.lang.Throwable)" => frameLines(vm, try vm.nonNull(args[0])),
-        .@"java.lang.JavaiRuntime.offsetSeconds(long)" => {
-            try vm.forbidAtComptime("read the time zone");
-            return fromI32(vm.offsetSeconds(asI64(args[0])));
-        },
+        .@"java.lang.JavaiRuntime.offsetSeconds(long)" => fromI32(vm.offsetSeconds(asI64(args[0]))),
         .@"java.lang.Throwable.fillInStackTrace()" => {
             const thrown = try vm.nonNull(args[0]);
             try vm.fillBacktrace(thrown);
@@ -221,14 +282,12 @@ pub fn invoke(vm: *Vm, native: Native, args: []const u64) Error!u64 {
             return 0;
         },
         .@"java.io.PrintStream.writeBytes(int,byte[],int,int)" => {
-            try vm.forbidAtComptime("print");
             const stream = if (asI32(args[0]) == 2) vm.err else vm.out;
             const bytes = vm.heap.arrayElements(try vm.nonNull(args[1]));
             try stream.writeAll(bytes[@intCast(asI32(args[2]))..][0..@intCast(asI32(args[3]))]);
             return 0;
         },
         .@"java.io.PrintStream.writeString(int,java.lang.String)" => {
-            try vm.forbidAtComptime("print");
             const stream = if (asI32(args[0]) == 2) vm.err else vm.out;
             try writeUtf16(stream, vm.heap.stringUnits(try vm.nonNull(args[1])));
             return 0;

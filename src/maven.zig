@@ -1,6 +1,6 @@
 const std = @import("std");
 const dependencies = @import("dependencies.zig");
-const git = @import("git.zig");
+const unpack = @import("unpack.zig");
 const xml = @import("xml.zig");
 const zip = @import("zip.zig");
 
@@ -170,7 +170,7 @@ pub const Repository = struct {
 
     pub fn download(repository: *Repository, name: []const u8, version: []const u8, from: []const u8) Error!?[]const u8 {
         const path = try repository.sourcePath(name, version);
-        if (repository.exists(path)) return try repository.savedHash(path);
+        if (unpack.exists(repository.io, path)) return try repository.savedHash(path);
         if (std.mem.eql(u8, (try repository.pom(name, version, from)).packaging, "pom")) return null;
         repository.out.print("fetching {s} {s}\n", .{ name, version }) catch return error.MavenFailed;
         repository.out.flush() catch return error.MavenFailed;
@@ -178,38 +178,14 @@ pub const Repository = struct {
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(jar, &digest, .{});
         const sha256 = try repository.arena.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
-        repository.unpack(jar, path) catch |err| return repository.fail("can't unpack the sources of {s} {s}: {s}", .{ name, version, @errorName(err) });
-        Dir.cwd().writeFile(repository.io, .{ .sub_path = try hashPath(repository.arena, path), .data = sha256 }) catch |err| return repository.fail("can't write {s}: {s}", .{ path, @errorName(err) });
-        return sha256;
-    }
-
-    pub fn exists(repository: *const Repository, path: []const u8) bool {
-        Dir.cwd().access(repository.io, path, .{}) catch return false;
-        return true;
+        return unpack.install(repository.arena, repository.io, path, SourcesJar{ .arena = repository.arena, .jar = jar, .sha256 = sha256 }) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => repository.fail("can't unpack the sources of {s} {s}: {s}", .{ name, version, @errorName(err) }),
+        };
     }
 
     pub fn savedHash(repository: *Repository, path: []const u8) Error![]const u8 {
-        return Dir.cwd().readFileAlloc(repository.io, try hashPath(repository.arena, path), repository.arena, .unlimited) catch
-            repository.fail("{s} is incomplete; delete it and try again", .{path});
-    }
-
-    fn unpack(repository: *Repository, jar: []const u8, path: []const u8) !void {
-        const arena = repository.arena;
-        const io = repository.io;
-        const partial = try std.fmt.allocPrint(arena, "{s}.partial", .{path});
-        Dir.cwd().deleteTree(io, partial) catch {};
-        try Dir.cwd().createDirPath(io, partial);
-        var target = try Dir.cwd().openDir(io, partial, .{});
-        defer target.close(io);
-        var entries = try zip.Iterator.init(jar);
-        while (try entries.next()) |entry| {
-            const name = entry.name;
-            if (name.len == 0 or name[name.len - 1] == '/' or std.mem.startsWith(u8, name, "META-INF/")) continue;
-            if (!git.staysInside(name)) return error.UnsafePath;
-            if (std.fs.path.dirname(name)) |inner| try target.createDirPath(io, inner);
-            try target.writeFile(io, .{ .sub_path = name, .data = try entry.read(arena) });
-        }
-        Dir.cwd().rename(partial, Dir.cwd(), path, io) catch |err| if (!repository.exists(path)) return err;
+        return try unpack.savedHash(repository.arena, repository.io, path) orelse repository.fail("{s} is incomplete; delete it and try again", .{path});
     }
 
     fn file(repository: *Repository, name: []const u8, from: []const u8, keep: enum { kept, temporary }) Error!?[]const u8 {
@@ -305,9 +281,21 @@ const Model = struct {
     }
 };
 
-fn hashPath(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "{s}.sha256", .{path});
-}
+const SourcesJar = struct {
+    arena: Allocator,
+    jar: []const u8,
+    sha256: []const u8,
+
+    pub fn fill(sources: SourcesJar, io: std.Io, target: Dir) ![]const u8 {
+        var entries = try zip.Iterator.init(sources.jar);
+        while (try entries.next()) |entry| {
+            const name = entry.name;
+            if (name.len == 0 or name[name.len - 1] == '/' or std.mem.startsWith(u8, name, "META-INF/")) continue;
+            try unpack.writeEntry(io, target, name, try entry.read(sources.arena));
+        }
+        return sources.sha256;
+    }
+};
 
 fn isRuntime(scope: []const u8) bool {
     return scope.len == 0 or std.mem.eql(u8, scope, "compile") or std.mem.eql(u8, scope, "runtime");
