@@ -334,7 +334,7 @@ fn appendFields(mc: *MethodChecker, t: Type, id: types.ClassId, fields: *std.Arr
             .index = fields.items.len,
             .type = generics.upperBound(try c.substitute(field.type, s)),
             .id = field_id,
-            .accessor = writtenAccessor(c, id, field.name),
+            .accessor = try writtenAccessor(c, id, field.name),
             .accepts_null = !field.type.isPrimitive() and field.nullness != .non_null,
         });
     }
@@ -348,7 +348,7 @@ fn permittedTypes(mc: *MethodChecker, t: Type) Error![]const Type {
 }
 
 fn appendPermitted(c: *Checker, t: Type, found: *std.ArrayList(Type)) Allocator.Error!void {
-    if (!c.isSealed(t.class.id)) return;
+    if (!try c.isSealed(t.class.id)) return;
     for (try c.permittedSubclasses(t.class.id)) |id| {
         const candidate = try c.inferFromSupertype(id, t);
         if (!try c.possibleSubtype(candidate, t.class)) continue;
@@ -357,7 +357,7 @@ fn appendPermitted(c: *Checker, t: Type, found: *std.ArrayList(Type)) Allocator.
                 if (existing.eql(candidate)) break;
             } else try found.append(c.arena, candidate);
         }
-        if (c.isSealed(id)) try appendPermitted(c, candidate, found);
+        if (try c.isSealed(id)) try appendPermitted(c, candidate, found);
     }
 }
 
@@ -398,9 +398,9 @@ fn canonicalConstructor(c: *const Checker, id: types.ClassId, fields: []const Fi
     unreachable;
 }
 
-fn writtenAccessor(c: *const Checker, id: types.ClassId, name: []const u8) ?tir.MethodId {
+fn writtenAccessor(c: *Checker, id: types.ClassId, name: []const u8) Allocator.Error!?tir.MethodId {
     const class = c.classes.items[id];
-    if (class.special != .record or !checker_module.declaresMethod(class.decl.?, name, 0)) return null;
+    if (class.special != .record or !checker_module.declaresMethod((try c.declOf(id)).?, name, 0)) return null;
     return c.findMethod(id, name, &.{});
 }
 

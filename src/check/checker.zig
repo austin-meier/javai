@@ -142,6 +142,7 @@ const ClassBuilder = struct {
     anonymous_count: u32 = 0,
     lambda_count: u32 = 0,
     outer_param_count: usize = 0,
+    unit: ?u32 = null,
     var_types: []const tir.VarType = &.{},
     superset: bool = false,
     trusted: bool = false,
@@ -250,6 +251,7 @@ pub const Checker = struct {
     type_scope: ?*MethodChecker = null,
     loaded: [library.classes.len]?ClassId = @splat(null),
     var_slots: []?*TypeVar = &.{},
+    unattached: []?signatures.Unit = &.{},
     unsettled: std.ArrayList(ClassId) = .empty,
     settling: bool = false,
     specialized_classes: std.ArrayList(ClassId) = .empty,
@@ -315,6 +317,8 @@ pub const Checker = struct {
         try c.field_final.appendNTimes(c.arena, false, header.fields);
         c.var_slots = try c.arena.alloc(?*TypeVar, header.vars);
         @memset(c.var_slots, null);
+        c.unattached = try c.arena.alloc(?signatures.Unit, library.classes.len);
+        @memset(c.unattached, null);
         c.named_through = header.classes;
     }
 
@@ -330,7 +334,8 @@ pub const Checker = struct {
             c.field_members.items[sig.id] = if (sig.member) |index| index else null;
             c.field_final.items[sig.id] = sig.final;
         }
-        try c.attachTrees(position, unit);
+        c.unattached[position] = unit;
+        if (comptime_eval.isOwnPackage(c.classes.items[first].package) or std.mem.indexOf(u8, class.source, "comptime") != null) try c.ensureTrees(first);
         if (std.mem.startsWith(u8, class.path, "javai:javai/") or std.mem.startsWith(u8, class.path, "javai:org/junit/")) c.uses_comptime = true;
         for (box_names, &c.boxes) |names, *slot| if (std.mem.eql(u8, names[1], class.name)) {
             slot.* = first;
@@ -360,6 +365,7 @@ pub const Checker = struct {
             .source_path = class.path,
             .decl = null,
             .members = &.{},
+            .unit = @intCast(library.find(class.name).?),
             .implicit = sig.implicit,
             .library = true,
             .interfaces = listOf(ClassId, sig.interfaces),
@@ -402,6 +408,33 @@ pub const Checker = struct {
             .generated = sig.generated,
             .access = sig.access,
         };
+    }
+
+    fn ensureTrees(c: *Checker, id: ClassId) Allocator.Error!void {
+        const position = c.classes.items[id].unit orelse return;
+        const unit = c.unattached[position] orelse return;
+        c.unattached[position] = null;
+        try c.attachTrees(position, unit);
+    }
+
+    pub fn declOf(c: *Checker, id: ClassId) Allocator.Error!?*const ast.TypeDecl {
+        try c.ensureTrees(id);
+        return c.classes.items[id].decl;
+    }
+
+    pub fn membersOf(c: *Checker, id: ClassId) Allocator.Error![]const ast.Member {
+        try c.ensureTrees(id);
+        return c.classes.items[id].members;
+    }
+
+    pub fn methodDecl(c: *Checker, method_id: tir.MethodId) Allocator.Error!MemberDecl {
+        try c.ensureTrees(c.methods.items[method_id].owner);
+        return c.method_decls.items[method_id];
+    }
+
+    pub fn fieldInit(c: *Checker, field_id: tir.FieldId) Allocator.Error!?*const ast.Expr {
+        try c.ensureTrees(c.fields.items[field_id].owner);
+        return c.field_inits.items[field_id];
     }
 
     fn attachTrees(c: *Checker, position: usize, unit: signatures.Unit) Allocator.Error!void {
@@ -756,7 +789,7 @@ pub const Checker = struct {
         if (c.classes.items[origin].local) {
             const boxed = try c.arena.alloc(Type, expanded.len);
             for (expanded, boxed) |arg, *slot| slot.* = (try c.boxedType(arg)) orelse arg;
-            try c.note(c.pathOf(origin), c.classes.items[origin].decl.?.name.span, "primitive type arguments for the local class {s} aren't supported yet", .{c.classes.items[origin].name});
+            try c.note(c.pathOf(origin), (try c.declOf(origin)).?.name.span, "primitive type arguments for the local class {s} aren't supported yet", .{c.classes.items[origin].name});
             return .{ .class = .{ .id = origin, .args = boxed } };
         }
         const pattern = try primitivePattern(c.arena, expanded);
@@ -768,6 +801,7 @@ pub const Checker = struct {
     }
 
     fn specializeClass(c: *Checker, origin: ClassId, args: []const Type, pattern: []const ?Type) Allocator.Error!ClassId {
+        try c.ensureTrees(origin);
         const generic = c.classes.items[origin];
         const inherited = generic.outer_param_count;
         const outer: ?ClassId = if (generic.closure) |closure| blk: {
@@ -849,7 +883,7 @@ pub const Checker = struct {
             if (entry.origin == origin and samePattern(entry.pattern, pattern)) return entry.method;
         }
         const generic = c.methods.items[origin];
-        const syntax = c.method_decls.items[origin].method;
+        const syntax = (try c.methodDecl(origin)).method;
         const vars = try c.specializedVars(generic.type_params, pattern);
         const names = try std.mem.concat(c.arena, *const TypeVar, &.{ vars.open, vars.fixed });
         try c.resolveBounds(generic.owner, names, syntax.type_params, vars.open);
@@ -867,7 +901,7 @@ pub const Checker = struct {
         if (method.body == .code) method.body = .unchecked;
         method.overrides = &.{};
         const id: tir.MethodId = @intCast(c.methods.items.len);
-        try c.addMethod(generic.owner, method, c.method_decls.items[origin]);
+        try c.addMethod(generic.owner, method, try c.methodDecl(origin));
         try c.method_fixed_vars.put(c.arena, id, vars.fixed);
         try c.specialized_methods.append(c.arena, .{ .origin = origin, .pattern = pattern, .method = id });
         const overrides = try c.arena.alloc(tir.MethodId, generic.overrides.len);
@@ -2232,7 +2266,7 @@ pub const Checker = struct {
 
     pub fn permittedSubclasses(c: *Checker, id: ClassId) Allocator.Error![]const ClassId {
         const origin = c.originOf(id);
-        const decl = c.classes.items[origin].decl.?;
+        const decl = (try c.declOf(origin)).?;
         var permitted: std.ArrayList(ClassId) = .empty;
         for (decl.permits) |syntax| {
             const resolved = c.resolveTypeWith(origin, &.{}, syntax, .bare) catch |err| switch (err) {
@@ -2254,8 +2288,8 @@ pub const Checker = struct {
         return false;
     }
 
-    pub fn isSealed(c: *const Checker, id: ClassId) bool {
-        const decl = c.classes.items[id].decl orelse return false;
+    pub fn isSealed(c: *Checker, id: ClassId) Allocator.Error!bool {
+        const decl = try c.declOf(id) orelse return false;
         return decl.modifiers.flags.sealed;
     }
 
@@ -2265,7 +2299,7 @@ pub const Checker = struct {
         if (class.library or class.origin != null) return;
         const supertypes = try std.mem.concat(c.arena, ClassId, &.{ if (class.superclass) |*super| super[0..1] else &.{}, class.interfaces.items });
         for (supertypes) |super| {
-            if (!c.isSealed(super)) continue;
+            if (!try c.isSealed(super)) continue;
             if (std.mem.indexOfScalar(ClassId, try c.permittedSubclasses(super), id) == null) {
                 try c.note(class.source_path.?, decl.name.span, "class is not allowed to extend sealed class: {s} (as it is not listed in its 'permits' clause)", .{c.classes.items[c.originOf(super)].name});
             }
@@ -2312,7 +2346,7 @@ pub const Checker = struct {
         const class = c.classes.items[subject.class.id];
         if (class.special == .enumeration) return c.coversConstants(subject.class.id, columns[1..], rows);
         if (class.special == .record) return c.coversComponents(subject, columns[1..], rows);
-        if (!class.abstract or !c.isSealed(subject.class.id)) return false;
+        if (!class.abstract or !try c.isSealed(subject.class.id)) return false;
         for (try c.permittedSubclasses(subject.class.id)) |permitted| {
             const candidate = try c.inferFromSupertype(permitted, subject);
             if (!try c.possibleSubtype(candidate, subject.class)) continue;
@@ -2330,7 +2364,7 @@ pub const Checker = struct {
     }
 
     fn coversConstants(c: *Checker, id: ClassId, rest: []const Type, rows: []const []const Cover) Allocator.Error!bool {
-        const decl = c.classes.items[id].decl.?;
+        const decl = (try c.declOf(id)).?;
         for (decl.constants) |constant| {
             const field = c.findField(id, constant.name.text) orelse return false;
             var matching: std.ArrayList([]const Cover) = .empty;
@@ -2361,7 +2395,7 @@ pub const Checker = struct {
     }
 
     fn componentTypes(c: *Checker, record: Type) Allocator.Error![]const Type {
-        const components = c.classes.items[record.class.id].decl.?.components;
+        const components = (try c.declOf(record.class.id)).?.components;
         const result = try c.arena.alloc(Type, components.len);
         for (components, result) |component, *slot| {
             const accessor = c.methods.items[c.findMethod(record.class.id, component.name.text, &.{}).?];
@@ -2469,8 +2503,8 @@ pub const Checker = struct {
         if (c.field_codes.get(field_id)) |code| return code;
         const field = c.fields.items[field_id];
         if (c.fields_in_progress.contains(field_id)) return mc.fail(span, "{s} needs its own value to work out its value", .{field.name});
-        const init = c.field_inits.items[field_id] orelse {
-            for (c.classes.items[field.owner].members) |member| if (member == .initializer and member.initializer.static) {
+        const init = try c.fieldInit(field_id) orelse {
+            for (try c.membersOf(field.owner)) |member| if (member == .initializer and member.initializer.static) {
                 return mc.fail(span, "{s} gets its value in a static block, and those don't run at comptime", .{field.name});
             };
             return null;
@@ -2497,9 +2531,10 @@ pub const Checker = struct {
         return code;
     }
 
-    fn isComptimeField(c: *const Checker, field_id: tir.FieldId) bool {
+    fn isComptimeField(c: *Checker, field_id: tir.FieldId) Allocator.Error!bool {
+        const members = try c.membersOf(c.fields.items[field_id].owner);
         const index = c.field_members.items[field_id] orelse return false;
-        const member = c.classes.items[c.fields.items[field_id].owner].members[index];
+        const member = members[index];
         return member == .field and member.field.modifiers.flags.@"comptime";
     }
 
@@ -2523,7 +2558,7 @@ pub const Checker = struct {
             c.specialization = saved_specialization;
             c.current_version = saved_version;
         }
-        const code: ?tir.Code = switch (c.method_decls.items[method_id]) {
+        const code: ?tir.Code = switch (try c.methodDecl(method_id)) {
             .none => null,
             .method => |decl| if (decl.body) |body| blk: {
                 var mc = try MethodChecker.start(c, id, path, method, parent);
@@ -2668,6 +2703,7 @@ pub const Checker = struct {
     }
 
     fn checkStaticInit(c: *Checker, id: ClassId, path: []const u8, parent: ?*MethodChecker) Allocator.Error!void {
+        try c.ensureTrees(id);
         const builder = c.classes.items[id];
         if (builder.origin != null or (try c.static_inits.getOrPut(c.arena, id)).found_existing) return;
         const init_method: tir.Method = .{
@@ -4386,7 +4422,7 @@ pub const MethodChecker = struct {
             .static_field => |field_id| {
                 if (mc.c.field_values.get(field_id)) |known| return if (known.kind == .constant) known.kind.constant else null;
                 if (!mc.c.field_final.items[field_id]) return null;
-                const init = mc.c.field_inits.items[field_id] orelse return null;
+                const init = (mc.c.fieldInit(field_id) catch return null) orelse return null;
                 const entry = mc.c.constant_guard.getOrPut(mc.c.arena, field_id) catch return null;
                 if (entry.found_existing) return null;
                 defer _ = mc.c.constant_guard.remove(field_id);
@@ -4474,7 +4510,7 @@ pub const MethodChecker = struct {
 
     fn checkFieldInit(mc: *MethodChecker, field_id: tir.FieldId, init: *const ast.Expr) Error!*const tir.Expr {
         const field = mc.c.fields.items[field_id];
-        const value = if (mc.c.isComptimeField(field_id))
+        const value = if (try mc.c.isComptimeField(field_id))
             try mc.comptimeFieldValue(field_id, init)
         else
             try mc.coerce(try mc.checkInitializer(init, field.type), field.type);
@@ -4486,6 +4522,7 @@ pub const MethodChecker = struct {
     }
 
     fn appendInstanceInitializers(mc: *MethodChecker, statements: *std.ArrayList(tir.Stmt)) Allocator.Error!void {
+        try mc.c.ensureTrees(mc.class);
         const builder = mc.c.classes.items[mc.class];
         for (builder.members, 0..) |member, member_index| switch (member) {
             .field => for (builder.fields.items) |field_id| {
@@ -4931,7 +4968,7 @@ pub const MethodChecker = struct {
         } });
         const parts = try c.arena.alloc(Cover, components.len);
         var condition: *const tir.Expr = test_expr;
-        for (pattern.components, components, c.classes.items[origin].decl.?.components, parts) |nested, component_type, component, *part| {
+        for (pattern.components, components, (try c.declOf(origin)).?.components, parts) |nested, component_type, component, *part| {
             part.* = .any;
             if (nested.kind == .any) continue;
             const value = try mc.makeExpr(nested.span, component_type, .{ .call = .{

@@ -689,9 +689,11 @@ gets paid, in order:
         library and writes what it declared with `src/check/signatures.zig`, so the table can't
         drift from the checker. At runtime the library's ids are reserved up front, and a file is
         filled in from its entry (plus the files its signatures mention) the first time a name
-        resolves to it. Nothing gets resolved or settled. Syntax trees are still attached right
-        away, so the filled-in state is identical to declaring it. Attaching them only when a
-        body gets checked is the next small step.
+        resolves to it. Nothing gets resolved or settled. A file's syntax trees are decoded the
+        first time something reads them (a body to check, a constant, a sealed `permits` list),
+        through `declOf`, `membersOf`, `methodDecl` and `fieldInit` in the checker. Files that
+        use `comptime` or live in `javai.*` get theirs right away, since comptime analysis reads
+        parameters and bodies all over the place.
      2. **Lowered library bytecode for the VM.** Bodies are checked and lowered once, at build
         time, and a method's bytecode is used the first time it's called. That removes checking
         library bodies (about 60%) and most of lowering.
