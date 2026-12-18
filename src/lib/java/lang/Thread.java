@@ -248,6 +248,8 @@ public class Thread implements Runnable {
 
         Thread start(Runnable task);
 
+        java.util.concurrent.ThreadFactory factory();
+
         interface OfPlatform extends Builder {
             OfPlatform name(String name);
 
@@ -324,6 +326,10 @@ public class Thread implements Runnable {
             thread.start();
             return thread;
         }
+
+        public java.util.concurrent.ThreadFactory factory() {
+            return this::unstarted;
+        }
     }
 
     private static final class VirtualBuilder implements Builder.OfVirtual {
@@ -362,6 +368,10 @@ public class Thread implements Runnable {
             Thread thread = unstarted(task);
             thread.start();
             return thread;
+        }
+
+        public java.util.concurrent.ThreadFactory factory() {
+            return this::unstarted;
         }
     }
 }

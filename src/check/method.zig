@@ -714,11 +714,6 @@ pub const MethodChecker = struct {
         return .{ .class = .{ .id = class.id, .args = args } };
     }
 
-    fn functionalArity(mc: *MethodChecker, target: Type) Allocator.Error!?usize {
-        const functional = try mc.functionalMethod(target) orelse return null;
-        return functional.params.len;
-    }
-
     fn checkFunctional(mc: *MethodChecker, value: *const ast.Expr, target: Type, probe: ?*std.ArrayList(Type)) Error!*const tir.Expr {
         return switch (value.kind) {
             .lambda => |lambda| mc.checkLambda(value.span, lambda, target, probe),
@@ -1657,8 +1652,8 @@ pub const MethodChecker = struct {
     pub fn implicitSuperCall(mc: *MethodChecker, span: ast.Span) Error!?*const tir.Expr {
         const super_id = mc.c.classes.items[mc.class].superclass orelse return null;
         if (super_id == types.object_id) return null;
-        if (mc.c.classes.items[mc.class].special == .enumeration) return mc.invokeConstructor(span, super_id, try mc.enumHiddenArguments(span));
-        return mc.invokeConstructor(span, super_id, &.{});
+        if (mc.c.classes.items[mc.class].special == .enumeration) return mc.invokeConstructor(span, super_id, try mc.enumHiddenArguments(span), &.{});
+        return mc.invokeConstructor(span, super_id, &.{}, &.{});
     }
 
     fn enumHiddenArguments(mc: *MethodChecker, span: ast.Span) Allocator.Error![]*const tir.Expr {
@@ -1688,19 +1683,23 @@ pub const MethodChecker = struct {
             .this => mc.class,
             .super => mc.c.classes.items[mc.class].superclass orelse return null,
         };
-        var arguments = try mc.checkArguments(call.arguments);
-        if (target_class == types.object_id and arguments.len == 0) return null;
+        if (target_class == types.object_id and call.arguments.len == 0) return null;
         if (call.kind == .this and mc.c.classes.items[mc.class].special == .enumeration) {
-            arguments = try std.mem.concat(mc.c.arena, *const tir.Expr, &.{ try mc.enumHiddenArguments(span), arguments });
+            const arguments = try std.mem.concat(mc.c.arena, *const tir.Expr, &.{ try mc.enumHiddenArguments(span), try mc.checkArguments(call.arguments) });
+            return mc.invokeConstructor(span, target_class, arguments, &.{});
         }
-        return mc.invokeConstructor(span, target_class, arguments);
+        const checked = try mc.checkArgumentsFor(try mc.constructorsOf(target_class), call.arguments, try mc.constructorReceiver(target_class), &.{}, null);
+        return mc.invokeConstructor(span, target_class, checked.arguments, checked.pending);
     }
 
-    fn invokeConstructor(mc: *MethodChecker, span: ast.Span, class: ClassId, declared_arguments: []*const tir.Expr) Error!*const tir.Expr {
-        const builder = mc.c.classes.items[mc.class];
+    fn constructorReceiver(mc: *MethodChecker, class: ClassId) Allocator.Error!Type {
+        if (class == mc.class) return mc.c.thisType(class);
+        return mc.c.classes.items[mc.class].super_type orelse Type.of(class);
+    }
+
+    fn invokeConstructor(mc: *MethodChecker, span: ast.Span, class: ClassId, declared_arguments: []*const tir.Expr, pending: []const ?*const ast.Expr) Error!*const tir.Expr {
         const hidden = if (class == mc.class) try mc.hiddenParamReads(span) else try mc.closureArguments(span, class, null);
-        const receiver: Type = if (class == mc.class) try mc.c.thisType(class) else builder.super_type orelse Type.of(class);
-        const chosen = try mc.selectMethod(span, try mc.constructorsOf(class), declared_arguments, .{ .receiver = receiver }) orelse
+        const chosen = try mc.selectMethod(span, try mc.constructorsOf(class), declared_arguments, .{ .receiver = try mc.constructorReceiver(class), .pending = pending }) orelse
             return mc.fail(span, "no suitable constructor found for {s}({s})", .{ mc.c.classes.items[class].name, try mc.argumentTypes(declared_arguments) });
         const arguments = try std.mem.concat(mc.c.arena, *const tir.Expr, &.{ hidden, try mc.passArguments(span, declared_arguments, chosen) });
         const constructor = chosen.method;
@@ -2338,6 +2337,12 @@ pub const MethodChecker = struct {
         return try mc.callStatic(span, compare, &.{ object, argument });
     }
 
+    fn cloneArray(mc: *MethodChecker, span: ast.Span, array: *const tir.Expr) Error!*const tir.Expr {
+        const runtime = try mc.c.findClassByQualifiedName("java.lang.JavaiRuntime") orelse return mc.fail(span, "java.lang.JavaiRuntime is missing", .{});
+        const copy = mc.c.findMethod(runtime, "shallowCopy", &.{object_type}) orelse return mc.fail(span, "JavaiRuntime.shallowCopy is missing", .{});
+        return mc.makeExpr(span, array.type, .{ .cast = try mc.callStatic(span, copy, &.{array}) });
+    }
+
     fn callStatic(mc: *MethodChecker, span: ast.Span, method_id: tir.MethodId, arguments: []const *const tir.Expr) Error!*const tir.Expr {
         return mc.makeExpr(span, mc.c.methods.items[method_id].return_type, .{ .call = .{
             .method = method_id,
@@ -2523,6 +2528,7 @@ pub const MethodChecker = struct {
                     const boxes = mc.c.specialization != null and found.type.isPrimitive();
                     if (boxes) if (try mc.callOnPrimitive(span, found, invocation)) |direct| return direct;
                     const object = if (boxes) try mc.box(found) else found;
+                    if (object.type == .array and invocation.arguments.len == 0 and std.mem.eql(u8, invocation.name.text, "clone")) return mc.cloneArray(span, object);
                     class = try mc.c.receiverClass(object.type) orelse
                         return mc.fail(target.span, "cannot call methods on {s}", .{try mc.typeName(object.type)});
                     receiver = object;
@@ -2614,6 +2620,7 @@ pub const MethodChecker = struct {
     }
 
     fn targetTypedCall(mc: *MethodChecker, value: *const ast.Expr) Error!?ClassId {
+        if (value.kind == .new) return mc.diamondClass(value.kind.new);
         if (value.kind != .call) return null;
         const call = value.kind.call;
         if (call.arguments.len > 0 or call.type_arguments.len > 0) return null;
@@ -2626,6 +2633,19 @@ pub const MethodChecker = struct {
             returned = method.return_type.class.id;
         }
         return returned;
+    }
+
+    fn diamondClass(mc: *MethodChecker, new: ast.Expr.New) Allocator.Error!?ClassId {
+        if (new.outer != null or new.body != null or new.arguments.len > 0 or !isDiamond(new.type)) return null;
+        const mark = mc.c.diagnostics.items.len;
+        const created = mc.c.resolveTypeWith(mc.class, mc.type_names, new.type, .bare) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.CheckError => {
+                mc.c.diagnostics.shrinkRetainingCapacity(mark);
+                return null;
+            },
+        };
+        return if (created == .class) created.class.id else null;
     }
 
     fn namedClass(mc: *MethodChecker, value: *const ast.Expr) Error!?ClassId {
@@ -2882,7 +2902,7 @@ pub const MethodChecker = struct {
             if (applicable.items.len == 0) continue;
             for (applicable.items) |candidate| {
                 const most_specific = for (applicable.items) |other| {
-                    if (other.method != candidate.method and !try mc.isMoreSpecific(candidate.params, other.params)) break false;
+                    if (other.method != candidate.method and !try mc.isMoreSpecificFor(candidate.params, other.params, context)) break false;
                 } else true;
                 if (!most_specific) continue;
                 if (!context.hasPending()) return candidate;
@@ -2957,8 +2977,10 @@ pub const MethodChecker = struct {
                     if (param != .class or !c.implementsInterface(returned, param.class.id)) return null;
                     continue;
                 }
-                const arity = try mc.functionalArity(param) orelse return null;
-                if (pending.kind == .lambda and lambdaArity(pending.kind.lambda) != arity) return null;
+                const functional = try mc.functionalMethod(param) orelse return null;
+                if (pending.kind != .lambda) continue;
+                if (lambdaArity(pending.kind.lambda) != functional.params.len) return null;
+                if (!try mc.lambdaFits(pending, param, functional.return_type == .void)) return null;
                 continue;
             }
             if (!try mc.convertible(argument.type, param, phase)) return null;
@@ -3001,11 +3023,43 @@ pub const MethodChecker = struct {
         return false;
     }
 
-    fn isMoreSpecific(mc: *MethodChecker, candidate: []const Type, other: []const Type) Allocator.Error!bool {
-        for (candidate, other) |a, b| {
-            if (!try mc.c.invocationConvertible(a, b)) return false;
+    fn isMoreSpecificFor(mc: *MethodChecker, candidate: []const Type, other: []const Type, context: CallContext) Allocator.Error!bool {
+        for (candidate, other, 0..) |a, b, index| {
+            if (try mc.c.invocationConvertible(a, b)) continue;
+            const pending = mc.pendingAt(context, index) orelse return false;
+            if (pending.kind != .lambda) return false;
+            const mine = try mc.functionalMethod(a) orelse return false;
+            const theirs = try mc.functionalMethod(b) orelse return false;
+            if (theirs.return_type != .void or mine.return_type == .void) return false;
         }
         return true;
+    }
+
+    fn lambdaFits(mc: *MethodChecker, value: *const ast.Expr, target: Type, returns_void: bool) Allocator.Error!bool {
+        switch (value.kind.lambda.body) {
+            .expr => |body| {
+                if (returns_void) return isStatementExpression(body);
+                if (lambdaArity(value.kind.lambda) > 0 or body.kind != .call) return true;
+                var returns: std.ArrayList(Type) = .empty;
+                const mark = mc.c.diagnostics.items.len;
+                _ = mc.checkFunctional(value, target, &returns) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.CheckError => {},
+                };
+                mc.c.diagnostics.shrinkRetainingCapacity(mark);
+                for (returns.items) |returned| if (returned == .void) return false;
+                return true;
+            },
+            .block => |block| {
+                var shape: ReturnShape = .{};
+                shape.add(block.statements);
+                if (returns_void) return !shape.value;
+                if (shape.empty) return false;
+                if (shape.value) return true;
+                const last = if (block.statements.len > 0) block.statements[block.statements.len - 1] else return false;
+                return last.kind == .throw;
+            },
+        }
     }
 
     fn argumentTypes(mc: *MethodChecker, arguments: []const *const tir.Expr) Allocator.Error![]const u8 {
@@ -3151,6 +3205,54 @@ fn isParameterized(t: Type) bool {
 
 fn isFunctionalSyntax(value: *const ast.Expr) bool {
     return value.kind == .lambda or value.kind == .method_ref;
+}
+
+const ReturnShape = struct {
+    value: bool = false,
+    empty: bool = false,
+
+    fn add(shape: *ReturnShape, statements: []const ast.Stmt) void {
+        for (statements) |*statement| shape.addOne(statement);
+    }
+
+    fn addOne(shape: *ReturnShape, statement: *const ast.Stmt) void {
+        switch (statement.kind) {
+            .block => |block| shape.add(block.statements),
+            .@"return" => |value| if (value != null) {
+                shape.value = true;
+            } else {
+                shape.empty = true;
+            },
+            .@"if" => |branch| {
+                shape.addOne(branch.then);
+                if (branch.otherwise) |otherwise| shape.addOne(otherwise);
+            },
+            .@"while", .do_while => |loop| shape.addOne(loop.body),
+            .@"for" => |loop| shape.addOne(loop.body),
+            .for_each => |loop| shape.addOne(loop.body),
+            .labeled => |labeled| shape.addOne(labeled.body),
+            .@"switch" => |choice| for (choice.cases) |case| shape.add(case.body),
+            .@"try" => |attempt| {
+                shape.add(attempt.body.statements);
+                for (attempt.catches) |handler| shape.add(handler.body.statements);
+                if (attempt.finally) |finally| shape.add(finally.statements);
+            },
+            .synchronized => |sync| shape.add(sync.body.statements),
+            .@"comptime" => |inner| shape.addOne(inner),
+            else => {},
+        }
+    }
+};
+
+fn isStatementExpression(value: *const ast.Expr) bool {
+    return switch (value.kind) {
+        .call, .assign, .new => true,
+        .unary => |unary| switch (unary.op) {
+            .pre_increment, .pre_decrement, .post_increment, .post_decrement => true,
+            else => false,
+        },
+        else => false,
+    };
 }
 
 fn lambdaArity(lambda: ast.Expr.Lambda) usize {

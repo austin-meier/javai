@@ -444,7 +444,7 @@ there's nothing to lock against.
 | Blocking I/O | Natives submit to the event loop (epoll/kqueue/io_uring, WASI poll later) and park the green thread. |
 | Syscalls with no async form | Handed to a small pool of OS worker threads that never touch the Java heap. |
 | `synchronized`, `wait`/`notify` | Green monitors. Still needed, since preemption can land mid-critical-section. Cheap, no atomics. |
-| `volatile`, atomics | Trivial. One OS thread means no memory model to speak of. |
+| `volatile`, atomics | Trivial. One OS thread means no memory model to speak of. The scheduler only switches threads at calls and backward jumps, so a method body with neither runs start to finish. `AtomicInteger` and friends are plain field updates that lean on this, so keep it true. |
 | GC | Every parked thread is stopped at a known point with its frames on the heap, so roots are precise and there's no safepoint protocol. |
 | Hot reload | Swaps happen between scheduler slices. |
 
@@ -489,9 +489,25 @@ to fill, so the Java side just checks a number: 0 for normal, 1 for interrupted,
 - An uncaught exception in main is held until the other non-daemon threads finish, like the JDK.
 - Comptime can't start threads, and anything that would block at comptime is a checker error.
 
-`tests/programs/Threads.java` and `Monitors.java` are the golden tests, both checked against the
-JDK. The race in `Monitors.java` loses about a quarter of its updates with the locks taken out, so
-it actually proves something.
+`java.util.concurrent` is hand-written in Java on top of those monitors, not ported. TeaVM's
+version assumes a single thread that never gets preempted, so its "concurrent" classes are plain
+collections that would corrupt themselves here.
+
+| Area | What's there |
+| --- | --- |
+| Executors | `ExecutorService`, `ThreadPoolExecutor` (the JDK's algorithm: core threads, then the queue, then extra threads up to the max, then reject, plus the rejection policies), `Executors` fixed, cached, single and virtual-thread-per-task pools, `FutureTask`, `invokeAll`/`invokeAny`, `ExecutorCompletionService`, `close()` for try-with-resources |
+| Coordination | `CountDownLatch`, `Semaphore`, `CyclicBarrier`, `TimeUnit` |
+| Locks | `ReentrantLock` and `ReentrantReadWriteLock` with `Condition`s |
+| Atomics | `AtomicInteger`, `AtomicLong`, `AtomicBoolean`, `AtomicReference`, `LongAdder` |
+| Collections | `ConcurrentHashMap` (with `newKeySet`), `CopyOnWriteArrayList` and `CopyOnWriteArraySet`, `LinkedBlockingQueue`, `ArrayBlockingQueue`, `SynchronousQueue`, `ConcurrentLinkedQueue` |
+
+Every lock and queue is a monitor with `wait`/`notifyAll` inside. `ConcurrentHashMap` wraps a
+`HashMap`, so it iterates in the JDK's order, and its iterators walk a snapshot, so changing the
+map mid-loop is fine.
+
+`tests/programs/Threads.java`, `Monitors.java` and `Concurrent.java` are the golden tests, all
+checked against the JDK. The race in `Monitors.java` loses about a quarter of its updates with the
+locks taken out, so it actually proves something.
 
 ## Hot reload
 
@@ -704,8 +720,8 @@ gets paid, in order:
    (`src/lib/java/util/HashMap.java`, JDK layout), and `src/library.zig` indexes them by binary
    name at build time. A class is parsed and declared the first time a name resolves to it, and a
    method body is checked only once something can call it. It's the JVM's own model: Hello
-   touches a small slice of the 186 library classes, and adding a class costs nothing until a
-   program uses it.
+   touches a small slice of the 238 library classes, and adding a class costs almost nothing
+   until a program uses it (the 47 concurrency classes added about 0.15 ms to Hello).
 2. **A precompiled library baked into the binary.** `build.zig` runs javai over the library and
    embeds the result. This is the deploy image design, applied to the library first. It lands in
    two parts:
@@ -1119,7 +1135,7 @@ programs (a JSON parser first) directly in javai.
 Milestones 1 to 5 are done. Right now we're filling in the class library from TeaVM so real
 libraries like Guava run (7 of 9 sample Guava calls work, up from 1). The library is now checked
 and lowered at build time, so a run only checks your own code (Hello is 1.85 ms, `TreeMap` 3.2 ms).
-Milestone 6 has started: green threads and monitors work, I/O and `java.util.concurrent` don't yet. Update this section whenever a step lands, so
+Milestone 6 has started: green threads, monitors and the core of `java.util.concurrent` work, I/O doesn't yet. Update this section whenever a step lands, so
 whoever picks the work up next (or me, on another machine) knows where to start.
 
 | Step | What | Status |
@@ -1140,7 +1156,7 @@ whoever picks the work up next (or me, on another machine) knows where to start.
 | 14 | Maven dependencies: `Maven.of`, POMs, version rules, source jars. Closes milestone 5 | Done |
 | 15 | Library detour: porting from TeaVM, the language features ported code needed, stack traces, logging | In progress |
 | 16 | Precompiled library: parsed, declared, checked and lowered at build time, see [Startup cost](#startup-cost) | Done |
-| 17 | **Milestone 6: green threads and I/O.** Threads, monitors, `wait`/`notify` done, see [What works today](#what-works-today-1). `java.util.concurrent` and the I/O event loop are next | **In progress** |
+| 17 | **Milestone 6: green threads and I/O.** Threads, monitors, `wait`/`notify` and the core of `java.util.concurrent` done, see [What works today](#what-works-today-1). `CompletableFuture`, scheduled executors and the I/O event loop are next | **In progress** |
 
 **The JSON parser** is `tests/programs/JsonParser.java`. A sealed `JsonValue` made of records, with
 rendering, lookups and transforms each written as one pattern switch. The library
@@ -1198,7 +1214,9 @@ Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 | Logging configuration: `logging.properties`, the `java.util.logging.SimpleFormatter.format` property, resource bundles, `System.Logger` | Always the JDK's default setup | When real code asks. There's no `System.getProperty` yet either |
 | `MessageFormat`-style parameters in log messages | `{0}`, `{0,number}` and `{0,number,integer}` work. Dates, choices and number patterns print the plain value | With `java.text` |
 | The local time zone comes from `/etc/localtime` only, and stops at the file's last transition | `TZ` is ignored, and DST changes after 2037 come out an hour off | With `java.time` |
-| No `java.util.concurrent` | Executors, locks, atomics and concurrent collections are missing | Milestone 6, next |
+| Missing from `java.util.concurrent` | `CompletableFuture`, `ScheduledExecutorService`, `ForkJoinPool` and parallel streams, `LockSupport`, `StampedLock`, `Phaser`, `Exchanger`, `ConcurrentSkipListMap`, `PriorityBlockingQueue`, the atomic arrays and field updaters | `CompletableFuture` and scheduled executors next, the rest when real code asks |
+| `Executors.newSingleThreadExecutor()` is a plain `ThreadPoolExecutor` | The JDK wraps it so it can't be cast and reconfigured. Ours can | Not scheduled |
+| Generic calls inside generic calls don't infer from the outer target | `invokeAny(List.of(() -> ..., () -> ...))` can't work out the lambdas' type, where javac can. Writing `List.<Callable<String>>of(...)` works | Not scheduled |
 | Thread ids other than main's don't match the JDK | The JDK hands its own internal threads ids first, so a program's first thread there is 30-something. Ours starts at 4 | Deliberate, nothing should depend on it |
 | When every thread is sleeping, the OS thread sleeps | Nothing else can happen until the earliest deadline, which is fine until there's I/O to wait on | With the event loop |
 | `LinkedHashMap` and `LinkedHashSet` aren't `SequencedMap` and `SequencedSet` | No `reversed()`, `firstEntry()` and friends on them | With the next round of porting |

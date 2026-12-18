@@ -1,0 +1,57 @@
+3000 4 120
+2000000000 9223372036854775807
+1 4
+200000 4999900000 200000
+999 true false 5 6
+50 50 z
+true 1
+10200180000 [pool-1-thread-1, pool-1-thread-2, pool-1-thread-3, pool-1-thread-4]
+[X, Y, Z]
+invokeAny slow
+java.lang.IllegalArgumentException: bad input | IllegalArgumentException | FAILED
+bad input
+timed out false
+true true true CANCELLED
+cancelled
+ready ready SUCCESS false
+rejected after shutdown
+true true true
+[Terminated, pool size = 0, active threads = 0, queued tasks = 0, completed tasks = 16]
+200 virtual tasks overlapped true
+[first, second, third] null
+true
+rejected when full: [Running, pool size = 1, active threads = 1, queued tasks = 1, completed tasks = 0]
+[Terminated, pool size = 0, active threads = 0, queued tasks = 0, completed tasks = 2] 1
+[Count = 3]
+3 0 false
+at most 2 at once, [Permits = 2] false true 0
+[round, round] 3 false
+barrier timed out, broken true
+80000 [Unlocked]
+2 true false [Locked by thread main]
+unlock without holding
+condition buffer 125250
+awaitNanos timed out true, held true
+false
+signal without the lock
+readers shared the lock: 2
+false true 1 [Write locks = 1, Read locks = 1]
+false 1 [Read locks = 1]
+{w0=572, w1=572, w2=572, w3=572, w4=572, w5=572, w6=568} 7 7
+1144 42 false -1
+{17=v17, 2=v2, 20=v20, 5=v5, 8=v8, 11=v11, 14=v14} [17, 2, 20, 5, 8, 11, 14] [v17, v2, v20, v5, v8, v11, v14]
+{17=v17, 5=v5, 11=v11} v5 null true SIX
+no null keys
+no null values
+{17=V17, 5=V5, 6=SIX, 11=V11} true
+true false [a]
+[1, 2, 3, 10, 20] false true 4
+snapshot iterators can't remove
+[8, 6, 4, 2] 8 [6, 4]
+queue total 45150 true
+true true false 0 [1, 2]
+false 1 2
+1 [2] null
+[a, c] 2 true 2147483645
+false 0 []
+received hello
