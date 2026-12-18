@@ -9,6 +9,7 @@ const nullness = @import("nullness.zig");
 const parser = @import("../syntax/parser.zig");
 const precompiled = @import("../precompiled.zig");
 const sexpr = @import("../syntax/sexpr.zig");
+const signatures = @import("signatures.zig");
 const sources_module = @import("../sources.zig");
 const tir = @import("tir.zig");
 const types = @import("types.zig");
@@ -50,6 +51,7 @@ pub const Scope = enum { reachable_library, whole_library, whole_program };
 
 pub fn check(arena: Allocator, io: std.Io, sources: []const Source, scope: Scope, roots: ?*sources_module.Roots) Allocator.Error!Result {
     var checker: Checker = .{ .arena = arena, .io = io, .roots = roots };
+    if (comptime precompiled.signatures) try checker.reserveLibrary();
     checker.settling = true;
     for (library.runtime_classes) |name| _ = try checker.loadLibrary(library.find(name).?);
     for (sources) |source| {
@@ -114,7 +116,7 @@ const MemberDecl = union(enum) {
     default_constructor,
 };
 
-const Special = enum { none, enumeration, record };
+pub const Special = enum { none, enumeration, record };
 
 const ClassBuilder = struct {
     special: Special = .none,
@@ -215,7 +217,7 @@ const base_packages = [_]ImportedName{
     .{ .package = "java.io", .name = null },
 };
 
-const ImportedName = struct {
+pub const ImportedName = struct {
     package: []const u8,
     name: ?[]const u8,
 };
@@ -247,6 +249,7 @@ pub const Checker = struct {
     boxes: [box_names.len]?ClassId = @splat(null),
     type_scope: ?*MethodChecker = null,
     loaded: [library.classes.len]?ClassId = @splat(null),
+    var_slots: []?*TypeVar = &.{},
     unsettled: std.ArrayList(ClassId) = .empty,
     settling: bool = false,
     specialized_classes: std.ArrayList(ClassId) = .empty,
@@ -271,10 +274,16 @@ pub const Checker = struct {
 
     fn loadLibrary(c: *Checker, position: usize) Allocator.Error!ClassId {
         if (c.loaded[position]) |id| return id;
+        if (comptime precompiled.signatures) return c.materialize(position);
         const class = library.classes[position];
         const id: ClassId = @intCast(c.classes.items.len);
         c.loaded[position] = id;
-        try c.declareSource(.{ .path = class.path, .unit = try precompiled.unit(c.arena, position), .library = true, .text = class.source });
+        const unit = if (comptime precompiled.trees) try precompiled.unit(c.arena, position) else blk: {
+            const parsed = try parser.parse(c.arena, class.source);
+            if (parsed.diagnostics.len > 0) std.debug.panic("{s} failed to parse: {s}", .{ class.path, parsed.diagnostics[0].message });
+            break :blk parsed.unit;
+        };
+        try c.declareSource(.{ .path = class.path, .unit = unit, .library = true, .text = class.source });
         if (c.classes.items.len == id or !std.mem.eql(u8, c.classes.items[id].binary_name, class.name)) {
             std.debug.panic("{s} must declare {s} first", .{ class.path, class.name });
         }
@@ -284,6 +293,264 @@ pub const Checker = struct {
         if (comptime_eval.isOwnPackage(c.classes.items[id].package)) try c.loadMentionedPackages(class.source);
         try c.settle();
         return id;
+    }
+
+    pub fn declareLibrary(c: *Checker) Allocator.Error!void {
+        c.settling = true;
+        for (library.runtime_classes) |name| _ = try c.loadLibrary(library.find(name).?);
+        c.settling = false;
+        try c.settle();
+        for (0..library.classes.len) |position| _ = try c.loadLibrary(position);
+        c.requireCoreClasses();
+    }
+
+    fn reserveLibrary(c: *Checker) Allocator.Error!void {
+        const header = precompiled.signatureHeader();
+        try c.classes.appendNTimes(c.arena, .{ .name = "", .binary_name = "", .package = "", .kind = .class, .abstract = false, .superclass = null, .enclosing = null, .source_path = null, .decl = null, .members = &.{}, .implicit = false, .library = true, .supertypes = .resolved }, header.classes);
+        try c.methods.appendNTimes(c.arena, .{ .name = "", .owner = 0, .kind = .static, .abstract = false, .private = true, .params = &.{}, .return_type = .void, .body = .unchecked, .span = .{ .start = 0, .end = 0 } }, header.methods);
+        try c.method_decls.appendNTimes(c.arena, .none, header.methods);
+        try c.fields.appendNTimes(c.arena, .{ .name = "", .owner = 0, .type = .void, .static = true, .span = .{ .start = 0, .end = 0 } }, header.fields);
+        try c.field_inits.appendNTimes(c.arena, null, header.fields);
+        try c.field_members.appendNTimes(c.arena, null, header.fields);
+        try c.field_final.appendNTimes(c.arena, false, header.fields);
+        c.var_slots = try c.arena.alloc(?*TypeVar, header.vars);
+        @memset(c.var_slots, null);
+        c.named_through = header.classes;
+    }
+
+    fn materialize(c: *Checker, position: usize) Allocator.Error!ClassId {
+        const class = library.classes[position];
+        const unit = try precompiled.signatureUnit(c.arena, c.var_slots, position);
+        const first = unit.classes[0].id;
+        c.loaded[position] = first;
+        for (unit.classes) |sig| c.classes.items[sig.id] = try c.builderFrom(sig, class);
+        for (unit.methods) |sig| c.methods.items[sig.id] = methodFrom(sig);
+        for (unit.fields) |sig| {
+            c.fields.items[sig.id] = sig.field;
+            c.field_members.items[sig.id] = if (sig.member) |index| index else null;
+            c.field_final.items[sig.id] = sig.final;
+        }
+        try c.attachTrees(position, unit);
+        if (std.mem.startsWith(u8, class.path, "javai:javai/") or std.mem.startsWith(u8, class.path, "javai:org/junit/")) c.uses_comptime = true;
+        for (box_names, &c.boxes) |names, *slot| if (std.mem.eql(u8, names[1], class.name)) {
+            slot.* = first;
+        };
+        for (unit.classes) |sig| try c.indexClass(sig.id);
+        for (unit.needs) |need| _ = try c.loadLibrary(need);
+        if (comptime_eval.isOwnPackage(c.classes.items[first].package)) try c.loadMentionedPackages(class.source);
+        for (unit.classes) |sig| try c.reachInheritedCalls(sig.id);
+        return first;
+    }
+
+    fn builderFrom(c: *Checker, sig: signatures.Class, class: library.Class) Allocator.Error!ClassBuilder {
+        const closure: ?*Closure = if (sig.closure) |given| blk: {
+            const made = try c.arena.create(Closure);
+            made.* = .{ .outer = given.outer, .outer_field = given.field };
+            break :blk made;
+        } else null;
+        return .{
+            .special = sig.special,
+            .name = sig.name,
+            .binary_name = sig.binary_name,
+            .package = sig.package,
+            .kind = sig.kind,
+            .abstract = sig.abstract,
+            .superclass = sig.superclass,
+            .enclosing = sig.enclosing,
+            .source_path = class.path,
+            .decl = null,
+            .members = &.{},
+            .implicit = sig.implicit,
+            .library = true,
+            .interfaces = listOf(ClassId, sig.interfaces),
+            .supertypes = .resolved,
+            .imports = sig.imports,
+            .static_imports = sig.static_imports,
+            .source_text = class.source,
+            .closure = closure,
+            .outer_param_count = sig.outer_param_count,
+            .superset = sig.superset,
+            .trusted = sig.trusted,
+            .null_marked = sig.null_marked,
+            .access = sig.access,
+            .type_params = sig.type_params,
+            .local = sig.local,
+            .super_type = sig.super_type,
+            .interface_types = listOf(Type, sig.interface_types),
+            .implementations = listOf(tir.Implementation, sig.implementations),
+            .methods = listOf(tir.MethodId, sig.methods),
+            .fields = listOf(tir.FieldId, sig.fields),
+        };
+    }
+
+    fn methodFrom(sig: signatures.Method) tir.Method {
+        return .{
+            .name = sig.name,
+            .owner = sig.owner,
+            .kind = sig.kind,
+            .abstract = sig.abstract,
+            .private = sig.private,
+            .params = sig.params,
+            .return_type = sig.return_type,
+            .body = if (sig.native) .native else .unchecked,
+            .span = sig.span,
+            .type_params = sig.type_params,
+            .overrides = sig.overrides,
+            .return_nullness = sig.return_nullness,
+            .param_nullness = sig.param_nullness,
+            .variadic = sig.variadic,
+            .generated = sig.generated,
+            .access = sig.access,
+        };
+    }
+
+    fn attachTrees(c: *Checker, position: usize, unit: signatures.Unit) Allocator.Error!void {
+        const tree = try precompiled.unit(c.arena, position);
+        var next: usize = 0;
+        for (tree.members) |member| if (member == .type) try c.attachType(member.type, unit.classes, &next);
+        for (unit.methods) |sig| {
+            const members = c.classes.items[sig.owner].members;
+            c.method_decls.items[sig.id] = switch (sig.link) {
+                .none => .none,
+                .default_constructor => .default_constructor,
+                .method => |index| .{ .method = &members[index].method },
+                .constructor => |index| .{ .constructor = &members[index].constructor },
+            };
+        }
+        for (unit.fields) |sig| {
+            const members = c.classes.items[sig.field.owner].members;
+            c.field_inits.items[sig.id] = if (sig.member) |index| members[index].field.declarators[sig.declarator].init else null;
+        }
+    }
+
+    fn attachType(c: *Checker, decl: *const ast.TypeDecl, sigs: []const signatures.Class, next: *usize) Allocator.Error!void {
+        const sig = sigs[next.*];
+        next.* += 1;
+        const builder = &c.classes.items[sig.id];
+        builder.decl = decl;
+        builder.members = switch (sig.special) {
+            .none => decl.members,
+            .enumeration => try c.enumMembers(decl, sig.binary_name),
+            .record => try c.recordMembers(decl),
+        };
+        for (decl.members) |member| if (member == .type) try c.attachType(member.type, sigs, next);
+    }
+
+    pub fn exportSignatures(c: *Checker, gpa: Allocator) (Allocator.Error || error{SharedNode})![]u8 {
+        const arena = c.arena;
+        const unit_of_class = try arena.alloc(u32, c.classes.items.len);
+        for (c.classes.items, unit_of_class) |builder, *unit| {
+            unit.* = for (library.classes, 0..) |class, position| {
+                if (std.mem.eql(u8, class.path, builder.source_path.?)) break @intCast(position);
+            } else unreachable;
+        }
+        var var_ids: std.AutoHashMapUnmanaged(*const TypeVar, u32) = .empty;
+        const units = try arena.alloc([]const u8, library.classes.len);
+        for (units, 0..) |*bytes, position| {
+            var walker: SignatureWalker = .{ .arena = arena, .unit_of_class = unit_of_class, .position = @intCast(position), .var_ids = &var_ids };
+            var classes: std.ArrayList(signatures.Class) = .empty;
+            var methods: std.ArrayList(signatures.Method) = .empty;
+            var fields: std.ArrayList(signatures.Field) = .empty;
+            for (c.classes.items, unit_of_class, 0..) |builder, unit, id| {
+                if (unit != position) continue;
+                try classes.append(arena, try c.classSignature(@intCast(id), &walker));
+                for (builder.methods.items) |method_id| try methods.append(arena, try c.methodSignature(method_id, &walker));
+                for (builder.fields.items) |field_id| try fields.append(arena, try c.fieldSignature(field_id, &walker));
+            }
+            const vars = try arena.alloc(signatures.Var, walker.vars.items.len);
+            for (walker.vars.items, vars) |variable, *slot| slot.* = .{ .id = var_ids.get(variable).?, .name = variable.name, .bounds = variable.bounds, .fixed = variable.fixed };
+            bytes.* = try signatures.encodeUnit(arena, &var_ids, .{ .classes = classes.items, .methods = methods.items, .fields = fields.items, .vars = vars, .needs = walker.needs.items });
+        }
+        return signatures.pack(gpa, .{ .classes = @intCast(c.classes.items.len), .methods = @intCast(c.methods.items.len), .fields = @intCast(c.fields.items.len), .vars = var_ids.count() }, units);
+    }
+
+    fn classSignature(c: *Checker, id: ClassId, walker: *SignatureWalker) Allocator.Error!signatures.Class {
+        const builder = c.classes.items[id];
+        for ([_]?ClassId{ builder.superclass, builder.enclosing }) |related| if (related) |known| try walker.class(known);
+        for (builder.interfaces.items) |iface| try walker.class(iface);
+        for (builder.type_params) |variable| try signatures.walkType(.{ .type_var = variable }, walker);
+        if (builder.super_type) |super| try signatures.walkType(super, walker);
+        for (builder.interface_types.items) |iface| try signatures.walkType(iface, walker);
+        for (builder.implementations.items) |entry| {
+            try walker.class(c.methods.items[entry.interface_method].owner);
+            try walker.class(c.methods.items[entry.method].owner);
+        }
+        const closure: ?signatures.Closure = if (builder.closure) |given| .{ .outer = given.outer, .field = given.outer_field } else null;
+        if (builder.closure) |given| if (given.outer) |outer| try walker.class(outer);
+        return .{
+            .id = id,
+            .special = builder.special,
+            .name = builder.name,
+            .binary_name = builder.binary_name,
+            .package = builder.package,
+            .kind = builder.kind,
+            .abstract = builder.abstract,
+            .superclass = builder.superclass,
+            .enclosing = builder.enclosing,
+            .implicit = builder.implicit,
+            .interfaces = builder.interfaces.items,
+            .imports = builder.imports,
+            .static_imports = builder.static_imports,
+            .closure = closure,
+            .outer_param_count = @intCast(builder.outer_param_count),
+            .superset = builder.superset,
+            .trusted = builder.trusted,
+            .null_marked = builder.null_marked,
+            .access = builder.access,
+            .type_params = builder.type_params,
+            .local = builder.local,
+            .super_type = builder.super_type,
+            .interface_types = builder.interface_types.items,
+            .implementations = builder.implementations.items,
+            .methods = builder.methods.items,
+            .fields = builder.fields.items,
+        };
+    }
+
+    fn methodSignature(c: *Checker, id: tir.MethodId, walker: *SignatureWalker) Allocator.Error!signatures.Method {
+        const method = c.methods.items[id];
+        for (method.params) |param| try signatures.walkType(param, walker);
+        try signatures.walkType(method.return_type, walker);
+        for (method.type_params) |variable| try signatures.walkType(.{ .type_var = variable }, walker);
+        for (method.overrides) |overridden| try walker.class(c.methods.items[overridden].owner);
+        const members = c.classes.items[method.owner].members;
+        const link: signatures.Link = switch (c.method_decls.items[id]) {
+            .none => .none,
+            .default_constructor => .default_constructor,
+            .method => |decl| .{ .method = memberIndex(members, decl) },
+            .constructor => |decl| .{ .constructor = memberIndex(members, decl) },
+        };
+        std.debug.assert(method.body != .code);
+        return .{
+            .id = id,
+            .name = method.name,
+            .owner = method.owner,
+            .kind = method.kind,
+            .abstract = method.abstract,
+            .private = method.private,
+            .params = method.params,
+            .return_type = method.return_type,
+            .native = method.body == .native,
+            .span = method.span,
+            .type_params = method.type_params,
+            .overrides = method.overrides,
+            .return_nullness = method.return_nullness,
+            .param_nullness = method.param_nullness,
+            .variadic = method.variadic,
+            .generated = method.generated,
+            .access = method.access,
+            .link = link,
+        };
+    }
+
+    fn fieldSignature(c: *Checker, id: tir.FieldId, walker: *SignatureWalker) Allocator.Error!signatures.Field {
+        const field = c.fields.items[id];
+        try signatures.walkType(field.type, walker);
+        const member = c.field_members.items[id];
+        const declarator: u32 = if (member) |index| for (c.classes.items[field.owner].members[index].field.declarators, 0..) |given, at| {
+            if (std.mem.eql(u8, given.name.text, field.name)) break @intCast(at);
+        } else unreachable else 0;
+        return .{ .id = id, .field = field, .member = if (member) |index| @intCast(index) else null, .declarator = declarator, .final = c.field_final.items[id] };
     }
 
     fn loadFile(c: *Checker, package: []const u8, file: *sources_module.File) Allocator.Error!void {
@@ -1685,12 +1952,14 @@ pub const Checker = struct {
     }
 
     fn classesNamed(c: *Checker, name: []const u8) Allocator.Error![]const ClassId {
-        while (c.named_through < c.classes.items.len) : (c.named_through += 1) {
-            const entry = try c.classes_by_name.getOrPut(c.arena, c.classes.items[c.named_through].name);
-            if (!entry.found_existing) entry.value_ptr.* = .empty;
-            try entry.value_ptr.append(c.arena, @intCast(c.named_through));
-        }
+        while (c.named_through < c.classes.items.len) : (c.named_through += 1) try c.indexClass(@intCast(c.named_through));
         return if (c.classes_by_name.get(name)) |ids| ids.items else &.{};
+    }
+
+    fn indexClass(c: *Checker, id: ClassId) Allocator.Error!void {
+        const entry = try c.classes_by_name.getOrPut(c.arena, c.classes.items[id].name);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        try entry.value_ptr.append(c.arena, id);
     }
 
     fn importedNames(c: *Checker, imports: []const ast.Import, kind: ast.Import.Kind) Allocator.Error![]const ImportedName {
@@ -5990,6 +6259,42 @@ fn compoundOp(op: ast.Expr.AssignOp) tir.BinaryOp {
         .assign => unreachable,
     };
 }
+
+fn listOf(comptime T: type, items: []const T) std.ArrayList(T) {
+    return .fromOwnedSlice(@constCast(items));
+}
+
+fn memberIndex(members: []const ast.Member, decl: anytype) u32 {
+    for (members, 0..) |*member, index| switch (member.*) {
+        inline .method, .constructor => |*payload| if (comptime @TypeOf(payload) == @TypeOf(decl)) {
+            if (payload == decl) return @intCast(index);
+        },
+        else => {},
+    };
+    unreachable;
+}
+
+const SignatureWalker = struct {
+    arena: Allocator,
+    unit_of_class: []const u32,
+    position: u32,
+    var_ids: *std.AutoHashMapUnmanaged(*const TypeVar, u32),
+    needs: std.ArrayList(u32) = .empty,
+    vars: std.ArrayList(*const TypeVar) = .empty,
+
+    pub fn class(walker: *SignatureWalker, id: ClassId) Allocator.Error!void {
+        const unit = walker.unit_of_class[id];
+        if (unit != walker.position and std.mem.indexOfScalar(u32, walker.needs.items, unit) == null) try walker.needs.append(walker.arena, unit);
+    }
+
+    pub fn variable(walker: *SignatureWalker, given: *const TypeVar) Allocator.Error!bool {
+        const entry = try walker.var_ids.getOrPut(walker.arena, given);
+        if (entry.found_existing) return false;
+        entry.value_ptr.* = @intCast(walker.var_ids.count() - 1);
+        try walker.vars.append(walker.arena, given);
+        return true;
+    }
+};
 
 fn appendUniqueId(arena: Allocator, list: *std.ArrayList(ClassId), id: ClassId) Allocator.Error!void {
     if (std.mem.indexOfScalar(ClassId, list.items, id) == null) try list.append(arena, id);

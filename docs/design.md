@@ -678,10 +678,30 @@ gets paid, in order:
      allocates nothing for text. A class still decodes only when a name resolves to it, and a
      library file that doesn't parse now fails the build instead of the first program that uses
      it.
-   - **Checked at build time (next).** Decoding is now about 1.5 ms for a program that logs, and
-     checking method bodies is most of what's left. The plan is a snapshot of the declared library
-     with fixed class and method ids, with each method's checked body decoded the first time it's
-     reached.
+   - **Checked and lowered at build time (in progress).** Decoding is now about 1.5 ms for a
+     program that logs, and checking library method bodies is most of what's left. Nobody else pays this
+     at startup: javac checks your code against the JDK's signatures in `ct.sym` and never sees a
+     JDK method body, the JVM maps class metadata from a CDS archive, V8 starts from a heap
+     snapshot, and CPython 3.11 compiles its core modules into the binary as static code objects.
+     So the library ships as two build-time products:
+     1. **A signature table for the checker (done).** Classes, members, type parameters and
+        supertypes, with fixed ids. `src/precompile.zig` runs the real checker over the whole
+        library and writes what it declared with `src/check/signatures.zig`, so the table can't
+        drift from the checker. At runtime the library's ids are reserved up front, and a file is
+        filled in from its entry (plus the files its signatures mention) the first time a name
+        resolves to it. Nothing gets resolved or settled. Syntax trees are still attached right
+        away, so the filled-in state is identical to declaring it. Attaching them only when a
+        body gets checked is the next small step.
+     2. **Lowered library bytecode for the VM.** Bodies are checked and lowered once, at build
+        time, and a method's bytecode is used the first time it's called. That removes checking
+        library bodies (about 60%) and most of lowering.
+
+     Both use ids and offsets, never pointers, so they're used straight out of the binary instead
+     of being decoded. It's the image rule from [Memory](#memory), applied to the library first,
+     and milestone 8 builds on it. The syntax trees stay embedded for the cases that still check a
+     library body at runtime: `List<int>` specializations and comptime versions. The common
+     specializations (`int`, `long`, `double`) can be built ahead of time later. Startup then
+     grows with what a program uses, not with the size of the library.
 3. **Intrinsics** for the hot paths where interpretation is too slow.
 
 **Runtime-internal C libraries** (TLS, a Postgres client) via `@cImport` where they pay off. An
@@ -1034,7 +1054,7 @@ whoever picks the work up next (or me, on another machine) knows where to start.
 | 13 | Git dependencies: `Git.at`, `javai.lock`, `javai deps` | Done |
 | 14 | Maven dependencies: `Maven.of`, POMs, version rules, source jars. Closes milestone 5 | Done |
 | 15 | Library detour: porting from TeaVM, the language features ported code needed, stack traces, logging | In progress |
-| 16 | Precompiled library, see [Startup cost](#startup-cost) | In progress: parsing moved to build time |
+| 16 | Precompiled library, see [Startup cost](#startup-cost) | In progress: parsing and the signature table are done, lowered bytecode is next |
 | 17 | **Milestone 6: green threads and I/O** | **Next** |
 
 **The JSON parser** is `tests/programs/JsonParser.java`. A sealed `JsonValue` made of records, with
@@ -1083,7 +1103,7 @@ Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 | JDK classes that real libraries ask for first: `Spliterator`, `AbstractSequentialList`, `BitSet`, `Reader`, `Charset`, `ByteArrayOutputStream`, `java.lang.reflect.Array`, streams, array `clone()` | The library methods that use them are checker errors | The next round of porting |
 | `Locale` only has languages, countries and the usual constants | No display names or locale-specific formatting, and the default is always `en_US` | When real code asks |
 | `PrintStream` only writes to stdout and stderr | No `new PrintStream(OutputStream)` | Milestone 6, with I/O |
-| The library gets checked on first use, every run | Parsing moved to build time, but Hello still starts in 2.2 ms, a program that logs in 9.4 ms and one that uses `TreeMap` in 11 ms, mostly spent checking library method bodies | The second half of step 2 of the startup plan: a checked library snapshot |
+| Library method bodies get checked on first use, every run | Parsing and declaring moved to build time, but Hello still starts in 2.1 ms and programs that log or use `TreeMap` in 8.2 ms, mostly spent checking library method bodies and decoding their syntax trees | Lowered library bytecode, the last part of step 2 of the [startup plan](#startup-cost) |
 | A field whose type doesn't exist disappears | Every use of it says `cannot find symbol: table`, where javac points at the missing class once. Shows up in dependencies that need JDK classes we don't have | Before `javai check` ships |
 | Stack traces of library code don't match the JDK's | The JDK writes `java.base/java.util.TreeMap.put(TreeMap.java:568)`. We print `java.util.TreeMap.put(TreeMap.java:205)`, with our own line numbers | Deliberate. Our library is different source |
 | `StackTraceElement.hashCode` | Different numbers than the JDK's | Deliberate, nothing should depend on it |

@@ -3,6 +3,7 @@ const library = @import("library.zig");
 const parser = @import("syntax/parser.zig");
 const codec = @import("syntax/codec.zig");
 const location = @import("syntax/location.zig");
+const checker = @import("check/checker.zig");
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -23,4 +24,16 @@ pub fn main(init: std.process.Init) !void {
     var header: std.ArrayList(u8) = .empty;
     for (offsets) |offset| try header.appendSlice(arena, &std.mem.toBytes(std.mem.nativeToLittle(u32, offset)));
     try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[1], .data = try std.mem.concat(arena, u8, &.{ header.items, bytes.items }) });
+
+    var declared: checker.Checker = .{ .arena = arena, .io = init.io };
+    try declared.declareLibrary();
+    for (declared.diagnostics.items) |diagnostic| {
+        const source = for (library.classes) |class| {
+            if (std.mem.eql(u8, class.path, diagnostic.path)) break class.source;
+        } else "";
+        const at = location.locate(source, diagnostic.span.start);
+        std.debug.print("{s}:{d}:{d}: error: {s}\n", .{ diagnostic.path, at.line, at.column, diagnostic.message });
+    }
+    if (declared.diagnostics.items.len > 0) std.process.exit(1);
+    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[2], .data = try declared.exportSignatures(arena) });
 }

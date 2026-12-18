@@ -4,16 +4,18 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const precompile = b.addExecutable(.{
-        .name = "precompile",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/precompile.zig"),
-            .target = b.graph.host,
-            .optimize = .ReleaseSafe,
-        }),
+    const precompile_module = b.createModule(.{
+        .root_source_file = b.path("src/precompile.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
     });
+    const nothing = b.addWriteFiles().add("nothing", "");
+    precompile_module.addAnonymousImport("library.ast", .{ .root_source_file = nothing });
+    precompile_module.addAnonymousImport("library.sig", .{ .root_source_file = nothing });
+    const precompile = b.addExecutable(.{ .name = "precompile", .root_module = precompile_module });
     const precompile_run = b.addRunArtifact(precompile);
     const library_ast = precompile_run.addOutputFileArg("library.ast");
+    const library_sig = precompile_run.addOutputFileArg("library.sig");
 
     const javai = b.addModule("javai", .{
         .root_source_file = b.path("src/javai.zig"),
@@ -21,6 +23,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     javai.addAnonymousImport("library.ast", .{ .root_source_file = library_ast });
+    javai.addAnonymousImport("library.sig", .{ .root_source_file = library_sig });
 
     const exe = b.addExecutable(.{
         .name = "javai",
