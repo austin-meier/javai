@@ -140,6 +140,10 @@ pub fn runParsed(gpa: Allocator, arena: Allocator, io: std.Io, entry: Parsed, op
             } else try vm.writeUncaught(output.err);
             return 1;
         },
+        error.Deadlock => {
+            try output.out.flush();
+            return 1;
+        },
         else => return err,
     };
     return 0;

@@ -1,7 +1,7 @@
 const std = @import("std");
 const javai = @import("javai");
 
-const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "ObjectBasics", "ArrayBasics", "Exceptions", "Switches", "EnumsRecords", "Garbage", "Generics", "Closures", "NestedClasses", "Reified", "Varargs", "CollectionsDemo", "HashOrder", "Boxing", "StaticImports", "NumberText", "FormatFuzz", "Patterns", "JsonParser", "JsonRoundTrip", "AssertionMessages", "CodePoints", "EnumBodies", "Resources", "PortedCollections", "TargetTyping", "Cloning", "Logging", "Traces", "LambdaFrames" };
+const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "ObjectBasics", "ArrayBasics", "Exceptions", "Switches", "EnumsRecords", "Garbage", "Generics", "Closures", "NestedClasses", "Reified", "Varargs", "CollectionsDemo", "HashOrder", "Boxing", "StaticImports", "NumberText", "FormatFuzz", "Patterns", "JsonParser", "JsonRoundTrip", "AssertionMessages", "CodePoints", "EnumBodies", "Resources", "PortedCollections", "TargetTyping", "Cloning", "Logging", "Traces", "LambdaFrames", "Threads", "Monitors" };
 
 const superset_programs = [_][]const u8{ "Superset", "PrimitiveGenerics", "SpecializedClasses", "SpecializedMethods", "JsonEncode", "ComptimeTypes", "ComptimeValues", "ComptimeParameters", "JsonMarked" };
 
@@ -89,6 +89,116 @@ test "uncaught exceptions print a stack trace and exit with 1" {
             "\tat Divide.main(Divide.java:5)\n",
         result.err,
     );
+}
+
+test "an uncaught exception ends its own thread, not the program" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try runProgram(arena.allocator(), "Worker.java",
+        \\class Worker {
+        \\    public static void main(String[] args) throws Exception {
+        \\        Thread worker = new Thread(() -> { throw new IllegalStateException("boom"); }, "worker");
+        \\        worker.start();
+        \\        worker.join();
+        \\        System.out.println("main goes on");
+        \\    }
+        \\}
+    );
+    try std.testing.expectEqual(@as(u8, 0), result.exit_code);
+    try std.testing.expectEqualStrings("main goes on\n", result.out);
+    try std.testing.expectStringStartsWith(result.err, "Exception in thread \"worker\" java.lang.IllegalStateException: boom\n" ++
+        "\tat Worker.lambda$main$0(Worker.java:3)\n" ++
+        "\tat java.lang.Thread.run(Thread.java:");
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, result.err, "\n"));
+}
+
+test "a deadlock is reported instead of hanging" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try runProgram(arena.allocator(), "Stuck.java",
+        \\class Stuck {
+        \\    public static void main(String[] args) throws Exception {
+        \\        Thread main = Thread.currentThread();
+        \\        Thread waiter = new Thread(() -> {
+        \\            try { main.join(); } catch (InterruptedException e) {}
+        \\        }, "waiter");
+        \\        waiter.start();
+        \\        waiter.join();
+        \\    }
+        \\}
+    );
+    try std.testing.expectEqual(@as(u8, 1), result.exit_code);
+    try std.testing.expectEqualStrings(
+        \\javai: deadlock, every thread is waiting on another one
+        \\  main is waiting for waiter to finish
+        \\  waiter is waiting for main to finish
+        \\
+    , result.err);
+}
+
+test "locks taken in opposite orders are reported as a deadlock" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try runProgram(arena.allocator(), "Crossed.java",
+        \\class Crossed {
+        \\    static final Object left = new Object();
+        \\    static final Object right = new Object();
+        \\
+        \\    public static void main(String[] args) throws Exception {
+        \\        Thread other = new Thread(() -> {
+        \\            synchronized (right) {
+        \\                pause();
+        \\                synchronized (left) {}
+        \\            }
+        \\        }, "other");
+        \\        other.start();
+        \\        synchronized (left) {
+        \\            pause();
+        \\            synchronized (right) {}
+        \\        }
+        \\    }
+        \\
+        \\    static void pause() {
+        \\        try { Thread.sleep(10); } catch (InterruptedException e) {}
+        \\    }
+        \\}
+    );
+    try std.testing.expectEqual(@as(u8, 1), result.exit_code);
+    try std.testing.expectEqualStrings(
+        \\javai: deadlock, every thread is waiting on another one
+        \\  main is waiting to lock a java.lang.Object held by other
+        \\  other is waiting to lock a java.lang.Object held by main
+        \\
+    , result.err);
+}
+
+test "synchronized needs an object" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try runProgram(arena.allocator(), "Primitive.java",
+        \\class Primitive {
+        \\    public static void main(String[] args) {
+        \\        int count = 3;
+        \\        synchronized (count) {}
+        \\    }
+        \\}
+    );
+    try std.testing.expectEqual(@as(u8, 1), result.exit_code);
+    try std.testing.expectEqualStrings("Primitive.java:4:23: error: synchronized needs an object to lock, not int\n", result.err);
+}
+
+test "comptime can't start threads" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try runProgram(arena.allocator(), "Early.javai",
+        \\class Early {
+        \\    static final comptime int N = spawn();
+        \\    static int spawn() { new Thread(() -> {}).start(); return 1; }
+        \\    public static void main(String[] args) { System.out.println(N); }
+        \\}
+    );
+    try std.testing.expectEqual(@as(u8, 1), result.exit_code);
+    try std.testing.expectEqualStrings("Early.javai:2:35: error: code running at comptime can't start threads\n", result.err);
 }
 
 test "uncaught exceptions show their causes like the JDK" {

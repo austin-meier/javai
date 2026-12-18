@@ -11,7 +11,7 @@ const Allocator = std.mem.Allocator;
 const Heap = heap_module.Heap;
 const Ref = heap_module.Ref;
 
-pub const Error = error{ JavaThrow, OutOfMemory, WriteFailed, Forbidden, TooLong };
+pub const Error = error{ JavaThrow, OutOfMemory, WriteFailed, Forbidden, TooLong, Preempted, Parked, Deadlock };
 
 const ClassState = enum { uninitialized, initializing, initialized };
 
@@ -23,7 +23,45 @@ const Frame = struct {
     initializes: ?u32,
 };
 
+pub const Thread = struct {
+    frames: std.ArrayList(Frame) = .empty,
+    registers: std.ArrayList(u64) = .empty,
+    object: Ref = 0,
+    daemon: bool = false,
+    state: State = .runnable,
+    wait: Wait = .none,
+    deadline: ?i96 = null,
+    resume_into: ?u32 = null,
+    interrupted: bool = false,
+    ticket: u64 = 0,
+    lock_depth: u32 = 1,
+    after_lock: u64 = 0,
+
+    pub const State = enum(u8) { runnable = 1, blocked, waiting, timed_waiting, terminated };
+
+    pub const Wait = union(enum) {
+        none,
+        sleep,
+        join: *Thread,
+        class: u32,
+        monitor: Ref,
+        notify: Ref,
+    };
+
+    fn deinit(thread: *Thread, gpa: Allocator) void {
+        thread.frames.deinit(gpa);
+        thread.registers.deinit(gpa);
+        gpa.destroy(thread);
+    }
+};
+
+const Monitor = struct {
+    owner: *Thread,
+    count: u32,
+};
+
 const quantum = 10_000;
+const thread_entry_frames = 2;
 pub const comptime_rounds = 50_000_000;
 const max_frames = 12_000;
 
@@ -64,8 +102,14 @@ pub const Vm = struct {
     class_arena: std.heap.ArenaAllocator,
     instances: std.StringHashMapUnmanaged(u32) = .empty,
     arrays_of: std.AutoHashMapUnmanaged(u32, u32) = .empty,
-    registers: std.ArrayList(u64) = .empty,
-    frames: std.ArrayList(Frame) = .empty,
+    threads: std.ArrayList(*Thread),
+    current: *Thread,
+    ready: std.ArrayList(*Thread) = .empty,
+    thread_objects: std.AutoHashMapUnmanaged(Ref, *Thread) = .empty,
+    class_initializers: []?*Thread,
+    main_thrown: Ref = 0,
+    monitors: std.AutoHashMapUnmanaged(Ref, Monitor) = .empty,
+    next_ticket: u64 = 0,
     thrown: Ref = 0,
     budget: u32 = quantum,
     next_hash: u32 = 0x2545F491,
@@ -85,6 +129,8 @@ pub const Vm = struct {
         @memset(statics, 0);
         const class_states = try gpa.alloc(ClassState, program.classes.len);
         @memset(class_states, .uninitialized);
+        const class_initializers = try gpa.alloc(?*Thread, program.classes.len);
+        @memset(class_initializers, null);
         var class_objects: std.ArrayList(Ref) = .empty;
         try class_objects.appendNTimes(gpa, 0, program.classes.len);
         var classes: std.ArrayList(bytecode.Class) = .empty;
@@ -93,7 +139,14 @@ pub const Vm = struct {
         const baked_refs = try gpa.alloc(Ref, program.baked.len);
         @memset(baked_refs, 0);
         for (program.strings, string_refs) |units, *ref| ref.* = try heap.newString(types.string_id, units);
+        const main_thread = try gpa.create(Thread);
+        main_thread.* = .{};
+        var threads: std.ArrayList(*Thread) = .empty;
+        try threads.append(gpa, main_thread);
         return .{
+            .threads = threads,
+            .current = main_thread,
+            .class_initializers = class_initializers,
             .gpa = gpa,
             .io = io,
             .program = program,
@@ -218,8 +271,12 @@ pub const Vm = struct {
         vm.instances.deinit(vm.gpa);
         vm.arrays_of.deinit(vm.gpa);
         vm.class_arena.deinit();
-        vm.registers.deinit(vm.gpa);
-        vm.frames.deinit(vm.gpa);
+        for (vm.threads.items) |thread| thread.deinit(vm.gpa);
+        vm.threads.deinit(vm.gpa);
+        vm.ready.deinit(vm.gpa);
+        vm.thread_objects.deinit(vm.gpa);
+        vm.monitors.deinit(vm.gpa);
+        vm.gpa.free(vm.class_initializers);
     }
 
     pub fn runMain(vm: *Vm, arguments: []const []const u8) Error!void {
@@ -231,19 +288,298 @@ pub const Vm = struct {
                 const text = try vm.stringFromUtf8(argument);
                 std.mem.writeInt(u32, (vm.heap.arrayElements(args) + index * 4)[0..4], text, .little);
             }
-            vm.registers.items[vm.frames.items[0].base] = args;
+            vm.current.registers.items[vm.current.frames.items[0].base] = args;
         }
         try vm.initClass(main.class);
-        try vm.interpret(0);
+        try vm.schedule();
     }
 
     pub fn runFunction(vm: *Vm, function_id: u32) Error!u64 {
-        const slot: u32 = @intCast(vm.registers.items.len);
-        try vm.registers.append(vm.gpa, 0);
+        const slot: u32 = @intCast(vm.current.registers.items.len);
+        try vm.current.registers.append(vm.gpa, 0);
         try vm.pushFrame(function_id, slot, null);
         try vm.initClass(vm.program.functions[function_id].class);
         try vm.interpret(0);
-        return vm.registers.items[slot];
+        return vm.current.registers.items[slot];
+    }
+
+    fn schedule(vm: *Vm) Error!void {
+        const main_thread = vm.current;
+        try vm.ready.append(vm.gpa, main_thread);
+        while (try vm.nextReady()) |thread| {
+            vm.current = thread;
+            vm.interpret(0) catch |err| switch (err) {
+                error.Preempted => {
+                    try vm.ready.append(vm.gpa, thread);
+                    continue;
+                },
+                error.Parked => continue,
+                error.JavaThrow => if (thread == main_thread) {
+                    vm.main_thrown = vm.thrown;
+                },
+                else => return err,
+            };
+            try vm.finish(thread);
+        }
+        vm.ready.clearRetainingCapacity();
+        vm.current = main_thread;
+        if (vm.main_thrown == 0) return;
+        vm.thrown = vm.main_thrown;
+        vm.main_thrown = 0;
+        return error.JavaThrow;
+    }
+
+    fn nextReady(vm: *Vm) Error!?*Thread {
+        while (true) {
+            try vm.wakeExpired();
+            if (vm.ready.items.len > 0) return vm.ready.orderedRemove(0);
+            if (!vm.anyoneMustFinish()) return null;
+            const deadline = vm.earliestDeadline() orelse return vm.reportDeadlock();
+            const now = std.Io.Clock.now(.awake, vm.io).nanoseconds;
+            if (deadline > now) std.Io.sleep(vm.io, .fromNanoseconds(deadline - now), .awake) catch {};
+        }
+    }
+
+    fn anyoneMustFinish(vm: *const Vm) bool {
+        for (vm.threads.items) |thread| if (!thread.daemon and thread.state != .terminated) return true;
+        return false;
+    }
+
+    fn earliestDeadline(vm: *const Vm) ?i96 {
+        var earliest: ?i96 = null;
+        for (vm.threads.items) |thread| {
+            const deadline = thread.deadline orelse continue;
+            if (earliest == null or deadline < earliest.?) earliest = deadline;
+        }
+        return earliest;
+    }
+
+    fn wakeExpired(vm: *Vm) Allocator.Error!void {
+        if (vm.earliestDeadline() == null) return;
+        const now = std.Io.Clock.now(.awake, vm.io).nanoseconds;
+        for (vm.threads.items) |thread| {
+            const deadline = thread.deadline orelse continue;
+            if (deadline > now) continue;
+            if (thread.wait == .notify) try vm.relock(thread, 0) else try vm.wake(thread, 0);
+        }
+    }
+
+    fn wake(vm: *Vm, thread: *Thread, value: u64) Allocator.Error!void {
+        if (thread.resume_into) |slot| thread.registers.items[slot] = value;
+        thread.resume_into = null;
+        thread.wait = .none;
+        thread.deadline = null;
+        thread.state = .runnable;
+        try vm.ready.append(vm.gpa, thread);
+    }
+
+    fn park(vm: *Vm, wait: Thread.Wait, state: Thread.State, deadline: ?i96) Error {
+        vm.current.ticket = vm.next_ticket;
+        vm.next_ticket += 1;
+        vm.current.wait = wait;
+        vm.current.state = state;
+        vm.current.deadline = deadline;
+        return error.Parked;
+    }
+
+    fn deadlineAfter(vm: *const Vm, nanos: i64) i96 {
+        return std.Io.Clock.now(.awake, vm.io).nanoseconds + nanos;
+    }
+
+    fn finish(vm: *Vm, thread: *Thread) Allocator.Error!void {
+        thread.state = .terminated;
+        _ = vm.thread_objects.remove(thread.object);
+        for (vm.threads.items) |other| {
+            if (other.wait == .join and other.wait.join == thread) try vm.wake(other, 0);
+        }
+        if (thread == vm.threads.items[0]) return;
+        _ = vm.threads.orderedRemove(std.mem.indexOfScalar(*Thread, vm.threads.items, thread).?);
+        thread.deinit(vm.gpa);
+    }
+
+    fn reportDeadlock(vm: *Vm) Error {
+        try vm.err.writeAll("javai: deadlock, every thread is waiting on another one\n");
+        for (vm.threads.items) |thread| {
+            if (thread.state == .terminated) continue;
+            try vm.err.writeAll("  ");
+            try vm.writeThreadName(vm.err, thread);
+            switch (thread.wait) {
+                .join => |target| {
+                    try vm.err.writeAll(" is waiting for ");
+                    try vm.writeThreadName(vm.err, target);
+                    try vm.err.writeAll(" to finish\n");
+                },
+                .class => |class| try vm.err.print(" is waiting for another thread to initialize {s}\n", .{vm.classes.items[class].name}),
+                .monitor => |lock| {
+                    try vm.err.print(" is waiting to lock a {s} held by ", .{vm.classes.items[vm.heap.classOf(lock)].name});
+                    try vm.writeThreadName(vm.err, vm.monitors.get(lock).?.owner);
+                    try vm.err.writeByte('\n');
+                },
+                .notify => |lock| try vm.err.print(" is waiting for a notify on a {s}, and no thread is left to send one\n", .{vm.classes.items[vm.heap.classOf(lock)].name}),
+                .sleep, .none => try vm.err.writeAll(" is waiting\n"),
+            }
+        }
+        return error.Deadlock;
+    }
+
+    fn writeThreadName(vm: *const Vm, w: *std.Io.Writer, thread: *const Thread) Error!void {
+        if (thread.object == 0) return w.writeAll("main");
+        const name = vm.readU32(thread.object, vm.program.well_known.thread_name_offset);
+        try natives.writeUtf16(w, vm.heap.stringUnits(name));
+    }
+
+    pub fn threadOf(vm: *const Vm, object: Ref) ?*Thread {
+        const thread = vm.thread_objects.get(object) orelse return null;
+        return if (thread.state == .terminated) null else thread;
+    }
+
+    pub fn bindMain(vm: *Vm, object: Ref) Allocator.Error!u64 {
+        vm.current.object = object;
+        try vm.thread_objects.put(vm.gpa, object, vm.current);
+        return 0;
+    }
+
+    pub fn startThread(vm: *Vm, object: Ref) Allocator.Error!u64 {
+        const thread = try vm.gpa.create(Thread);
+        thread.* = .{ .object = object, .daemon = vm.heap.bytes(object)[vm.program.well_known.thread_daemon_offset] != 0 };
+        try vm.threads.append(vm.gpa, thread);
+        try vm.thread_objects.put(vm.gpa, object, thread);
+        try vm.pushFrameOn(thread, vm.program.well_known.thread_entry_function, null, null);
+        thread.registers.items[thread.frames.items[0].base] = object;
+        try vm.ready.append(vm.gpa, thread);
+        return 0;
+    }
+
+    pub fn yieldNow(vm: *Vm) Error!u64 {
+        if (vm.ready.items.len > 0) return error.Preempted;
+        return 0;
+    }
+
+    pub fn sleep(vm: *Vm, nanos: i64) Error!u64 {
+        if (takeInterrupt(vm.current)) return 1;
+        if (nanos <= 0) return vm.yieldNow();
+        return vm.park(.sleep, .timed_waiting, vm.deadlineAfter(nanos));
+    }
+
+    pub fn join(vm: *Vm, object: Ref, nanos: i64) Error!u64 {
+        const target = vm.threadOf(object) orelse return 0;
+        if (takeInterrupt(vm.current)) return 1;
+        if (nanos < 0) return vm.park(.{ .join = target }, .waiting, null);
+        return vm.park(.{ .join = target }, .timed_waiting, vm.deadlineAfter(nanos));
+    }
+
+    pub fn interrupt(vm: *Vm, object: Ref) Allocator.Error!u64 {
+        const thread = vm.threadOf(object) orelse return 0;
+        thread.interrupted = true;
+        switch (thread.wait) {
+            .sleep, .join => {
+                thread.interrupted = false;
+                try vm.wake(thread, 1);
+            },
+            .notify => {
+                thread.interrupted = false;
+                try vm.relock(thread, 1);
+            },
+            .none, .class, .monitor => {},
+        }
+        return 0;
+    }
+
+    pub fn interruptedState(vm: *Vm, object: Ref, clear: bool) u64 {
+        const thread = vm.threadOf(object) orelse return 0;
+        const was = thread.interrupted;
+        if (clear) thread.interrupted = false;
+        return @intFromBool(was);
+    }
+
+    pub fn threadState(vm: *Vm, object: Ref) u64 {
+        const thread = vm.threadOf(object) orelse return @backingInt(Thread.State.terminated);
+        return @backingInt(thread.state);
+    }
+
+    pub fn monitorEnter(vm: *Vm, lock: Ref) Error!u64 {
+        const entry = try vm.monitors.getOrPut(vm.gpa, lock);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = .{ .owner = vm.current, .count = 1 };
+            return 0;
+        }
+        if (entry.value_ptr.owner == vm.current) {
+            entry.value_ptr.count += 1;
+            return 0;
+        }
+        vm.current.lock_depth = 1;
+        vm.current.after_lock = 0;
+        return vm.park(.{ .monitor = lock }, .blocked, null);
+    }
+
+    pub fn monitorExit(vm: *Vm, lock: Ref) Allocator.Error!u64 {
+        const monitor = vm.monitors.getPtr(lock) orelse return 0;
+        if (monitor.owner != vm.current) return 0;
+        monitor.count -= 1;
+        if (monitor.count == 0) try vm.handOff(lock);
+        return 0;
+    }
+
+    pub fn waitOn(vm: *Vm, lock: Ref, nanos: i64) Error!u64 {
+        const monitor = vm.monitors.getPtr(lock) orelse return 2;
+        if (monitor.owner != vm.current) return 2;
+        if (takeInterrupt(vm.current)) return 1;
+        vm.current.lock_depth = monitor.count;
+        try vm.handOff(lock);
+        if (nanos < 0) return vm.park(.{ .notify = lock }, .waiting, null);
+        return vm.park(.{ .notify = lock }, .timed_waiting, vm.deadlineAfter(nanos));
+    }
+
+    pub fn notify(vm: *Vm, lock: Ref, all: bool) Allocator.Error!u64 {
+        const monitor = vm.monitors.get(lock) orelse return 0;
+        if (monitor.owner != vm.current) return 0;
+        while (vm.longestWaiting(.{ .notify = lock })) |thread| {
+            try vm.relock(thread, 0);
+            if (!all) break;
+        }
+        return 1;
+    }
+
+    pub fn holdsLock(vm: *const Vm, lock: Ref) u64 {
+        const monitor = vm.monitors.get(lock) orelse return 0;
+        return @intFromBool(monitor.owner == vm.current);
+    }
+
+    fn handOff(vm: *Vm, lock: Ref) Allocator.Error!void {
+        const next = vm.longestWaiting(.{ .monitor = lock }) orelse {
+            _ = vm.monitors.remove(lock);
+            return;
+        };
+        vm.monitors.getPtr(lock).?.* = .{ .owner = next, .count = next.lock_depth };
+        try vm.wake(next, next.after_lock);
+    }
+
+    fn relock(vm: *Vm, thread: *Thread, value: u64) Allocator.Error!void {
+        const lock = thread.wait.notify;
+        thread.after_lock = value;
+        thread.deadline = null;
+        thread.wait = .{ .monitor = lock };
+        thread.state = .blocked;
+        thread.ticket = vm.next_ticket;
+        vm.next_ticket += 1;
+        const entry = try vm.monitors.getOrPut(vm.gpa, lock);
+        if (entry.found_existing) return;
+        entry.value_ptr.* = .{ .owner = thread, .count = thread.lock_depth };
+        try vm.wake(thread, value);
+    }
+
+    fn longestWaiting(vm: *const Vm, wanted: Thread.Wait) ?*Thread {
+        var best: ?*Thread = null;
+        for (vm.threads.items) |thread| {
+            if (!std.meta.eql(thread.wait, wanted)) continue;
+            if (best == null or thread.ticket < best.?.ticket) best = thread;
+        }
+        return best;
+    }
+
+    fn takeInterrupt(thread: *Thread) bool {
+        defer thread.interrupted = false;
+        return thread.interrupted;
     }
 
     pub fn writeUncaught(vm: *Vm, w: *std.Io.Writer) Error!void {
@@ -313,15 +649,15 @@ pub const Vm = struct {
     }
 
     fn callJava(vm: *Vm, function_id: u32, args: []const u64) Error!u64 {
-        const depth = vm.frames.items.len;
-        const slot: u32 = @intCast(vm.registers.items.len);
-        try vm.registers.append(vm.gpa, 0);
-        defer vm.registers.shrinkRetainingCapacity(slot);
+        const depth = vm.current.frames.items.len;
+        const slot: u32 = @intCast(vm.current.registers.items.len);
+        try vm.current.registers.append(vm.gpa, 0);
+        defer vm.current.registers.shrinkRetainingCapacity(slot);
         try vm.pushFrame(function_id, slot, null);
-        const base = vm.frames.items[vm.frames.items.len - 1].base;
-        @memcpy(vm.registers.items[base..][0..args.len], args);
+        const base = vm.current.frames.items[vm.current.frames.items.len - 1].base;
+        @memcpy(vm.current.registers.items[base..][0..args.len], args);
         try vm.interpret(depth);
-        return vm.registers.items[slot];
+        return vm.current.registers.items[slot];
     }
 
     fn loadBody(vm: *Vm, function_id: u32) Allocator.Error!void {
@@ -337,31 +673,59 @@ pub const Vm = struct {
     }
 
     fn pushFrame(vm: *Vm, function_id: u32, return_to: ?u32, initializes: ?u32) Error!void {
-        if (vm.frames.items.len >= max_frames) return vm.throwKind(vm.program.well_known.stack_overflow_error, "", .{});
+        if (vm.current.frames.items.len >= max_frames) return vm.throwKind(vm.program.well_known.stack_overflow_error, "", .{});
+        try vm.pushFrameOn(vm.current, function_id, return_to, initializes);
+    }
+
+    fn pushFrameOn(vm: *Vm, thread: *Thread, function_id: u32, return_to: ?u32, initializes: ?u32) Allocator.Error!void {
         try vm.loadBody(function_id);
         const function = vm.program.functions[function_id];
-        const base: u32 = @intCast(vm.registers.items.len);
-        try vm.registers.appendNTimes(vm.gpa, 0, function.register_count);
-        try vm.frames.append(vm.gpa, .{ .function = function_id, .pc = 0, .base = base, .return_to = return_to, .initializes = initializes });
+        const base: u32 = @intCast(thread.registers.items.len);
+        try thread.registers.appendNTimes(vm.gpa, 0, function.register_count);
+        try thread.frames.append(vm.gpa, .{ .function = function_id, .pc = 0, .base = base, .return_to = return_to, .initializes = initializes });
     }
 
     fn initClass(vm: *Vm, class: u32) Error!void {
+        if (vm.initializingElsewhere(class)) |busy| return vm.park(.{ .class = busy }, .blocked, null);
+        try vm.initClassChain(class);
+    }
+
+    fn initializingElsewhere(vm: *const Vm, class: u32) ?u32 {
+        if (vm.class_states[class] == .initialized) return null;
+        if (vm.class_states[class] == .initializing) return if (vm.class_initializers[class] == vm.current) null else class;
+        const chain = vm.classes.items[class];
+        if (chain.superclass) |super| if (vm.initializingElsewhere(super)) |busy| return busy;
+        if (chain.origin) |origin| if (vm.initializingElsewhere(origin)) |busy| return busy;
+        return null;
+    }
+
+    fn initClassChain(vm: *Vm, class: u32) Error!void {
         if (vm.class_states[class] != .uninitialized) return;
         if (vm.classes.items[class].static_init) |static_init| {
             vm.class_states[class] = .initializing;
+            vm.class_initializers[class] = vm.current;
             try vm.pushFrame(static_init, null, class);
         } else vm.class_states[class] = .initialized;
-        if (vm.classes.items[class].superclass) |super| try vm.initClass(super);
-        if (vm.classes.items[class].origin) |origin| try vm.initClass(origin);
+        if (vm.classes.items[class].superclass) |super| try vm.initClassChain(super);
+        if (vm.classes.items[class].origin) |origin| try vm.initClassChain(origin);
     }
 
-    fn tick(vm: *Vm) void {
-        vm.budget -= 1;
-        if (vm.budget == 0) {
-            vm.budget = quantum;
-            vm.rounds += quantum;
-            if (vm.at_comptime and vm.rounds >= comptime_rounds) vm.expire();
+    fn finishInit(vm: *Vm, class: u32) Allocator.Error!void {
+        vm.class_states[class] = .initialized;
+        vm.class_initializers[class] = null;
+        for (vm.threads.items) |thread| {
+            if (thread.wait == .class and thread.wait.class == class) try vm.wake(thread, 0);
         }
+    }
+
+    fn tick(vm: *Vm) Error!void {
+        vm.budget -= 1;
+        if (vm.budget != 0) return;
+        vm.budget = quantum;
+        vm.rounds += quantum;
+        if (vm.at_comptime and vm.rounds >= comptime_rounds) vm.expire();
+        try vm.wakeExpired();
+        if (vm.ready.items.len > 0) return error.Preempted;
     }
 
     fn expire(vm: *Vm) void {
@@ -480,16 +844,18 @@ pub const Vm = struct {
 
     pub fn fillBacktrace(vm: *Vm, exception: Ref) Allocator.Error!void {
         const class = vm.heap.classOf(exception);
-        var count: u32 = @intCast(vm.frames.items.len);
+        var count: u32 = @intCast(vm.current.frames.items.len);
         while (count > 0) : (count -= 1) {
-            const function = vm.program.functions[vm.frames.items[count - 1].function];
+            const function = vm.program.functions[vm.current.frames.items[count - 1].function];
             const filling = std.mem.eql(u8, function.name, "<init>") or std.mem.eql(u8, function.name, "fillInStackTrace");
             if (!filling or !vm.isInstance(class, function.class)) break;
         }
-        const backtrace = try vm.heap.allocateArray(vm.program.well_known.int_array_class, count * 2, 4);
+        const entry_frames: u32 = if (vm.current == vm.threads.items[0]) 0 else @min(count, thread_entry_frames);
+        const shown = count - entry_frames;
+        const backtrace = try vm.heap.allocateArray(vm.program.well_known.int_array_class, shown * 2, 4);
         const elements = vm.heap.arrayElements(backtrace);
-        for (0..count) |index| {
-            const frame = vm.frames.items[count - 1 - index];
+        for (0..shown) |index| {
+            const frame = vm.current.frames.items[count - 1 - index];
             std.mem.writeInt(u32, elements[index * 8 ..][0..4], frame.function, .little);
             std.mem.writeInt(u32, elements[index * 8 + 4 ..][0..4], frame.pc -| 1, .little);
         }
@@ -583,30 +949,30 @@ pub const Vm = struct {
     }
 
     fn interpret(vm: *Vm, stop_depth: usize) Error!void {
-        while (vm.frames.items.len > stop_depth) {
+        while (vm.current.frames.items.len > stop_depth) {
             vm.run(stop_depth) catch |err| switch (err) {
-                error.JavaThrow => if (!vm.unwind(stop_depth)) return error.JavaThrow,
+                error.JavaThrow => if (!try vm.unwind(stop_depth)) return error.JavaThrow,
                 else => return err,
             };
         }
     }
 
-    fn unwind(vm: *Vm, stop_depth: usize) bool {
+    fn unwind(vm: *Vm, stop_depth: usize) Allocator.Error!bool {
         const thrown_class = vm.heap.classOf(vm.thrown);
-        while (vm.frames.items.len > stop_depth) {
-            const frame = &vm.frames.items[vm.frames.items.len - 1];
+        while (vm.current.frames.items.len > stop_depth) {
+            const frame = &vm.current.frames.items[vm.current.frames.items.len - 1];
             const function = vm.program.functions[frame.function];
             const at = frame.pc -| 1;
             for (function.handlers) |handler| {
                 if (at < handler.start or at >= handler.end) continue;
                 if (handler.class) |class| if (!vm.isInstance(thrown_class, class)) continue;
-                vm.registers.items[frame.base + handler.register] = vm.thrown;
+                vm.current.registers.items[frame.base + handler.register] = vm.thrown;
                 frame.pc = handler.target;
                 return true;
             }
-            const finished = vm.frames.pop().?;
-            vm.registers.shrinkRetainingCapacity(finished.base);
-            if (finished.initializes) |class| vm.class_states[class] = .initialized;
+            const finished = vm.current.frames.pop().?;
+            vm.current.registers.shrinkRetainingCapacity(finished.base);
+            if (finished.initializes) |class| try vm.finishInit(class);
         }
         return false;
     }
@@ -614,27 +980,40 @@ pub const Vm = struct {
     fn invoke(vm: *Vm, function_id: u32, dest: u32, first_arg: u32) Error!void {
         const function = &vm.program.functions[function_id];
         if (function.native) |native| {
-            const args = vm.registers.items[first_arg..][0..function.param_count];
+            const args = vm.current.registers.items[first_arg..][0..function.param_count];
             if (function.instance) _ = try vm.nonNull(args[0]);
-            const result = try natives.invoke(vm, native, args);
-            vm.registers.items[dest] = result;
+            const result = natives.invoke(vm, native, args) catch |err| {
+                switch (err) {
+                    error.Parked => vm.current.resume_into = dest,
+                    error.Preempted => vm.current.registers.items[dest] = 0,
+                    else => {},
+                }
+                return err;
+            };
+            vm.current.registers.items[dest] = result;
             return;
         }
         if (function.abstract) return vm.throwKind(vm.program.well_known.abstract_method_error, "{s}", .{function.name});
         try vm.loadBody(function_id);
         if (function.code.len == 0) std.debug.panic("{s}.{s} was never checked", .{ vm.classes.items[function.class].name, function.name });
-        if (function.instance) _ = try vm.nonNull(vm.registers.items[first_arg]);
+        if (function.instance) _ = try vm.nonNull(vm.current.registers.items[first_arg]);
         try vm.pushFrame(function_id, dest, null);
-        const base = vm.frames.items[vm.frames.items.len - 1].base;
-        const all = vm.registers.items;
+        const base = vm.current.frames.items[vm.current.frames.items.len - 1].base;
+        const all = vm.current.registers.items;
         @memcpy(all[base..][0..function.param_count], all[first_arg..][0..function.param_count]);
-        vm.tick();
+        try vm.tick();
     }
 
     pub fn collect(vm: *Vm) Allocator.Error!void {
         var pending: std.ArrayList(Ref) = .empty;
         defer pending.deinit(vm.gpa);
-        for (vm.registers.items) |value| try vm.markCandidate(&pending, value);
+        for (vm.threads.items) |thread| {
+            for (thread.registers.items) |value| try vm.markCandidate(&pending, value);
+            try vm.markRef(&pending, thread.object);
+        }
+        try vm.markRef(&pending, vm.main_thrown);
+        var locked = vm.monitors.keyIterator();
+        while (locked.next()) |ref| try vm.markRef(&pending, ref.*);
         for (vm.statics) |value| try vm.markCandidate(&pending, value);
         for (vm.string_refs) |ref| try vm.markRef(&pending, ref);
         for (vm.baked_refs) |ref| try vm.markRef(&pending, ref);
@@ -709,16 +1088,17 @@ pub const Vm = struct {
     }
 
     fn run(vm: *Vm, stop_depth: usize) Error!void {
-        while (vm.frames.items.len > stop_depth) {
+        const thread = vm.current;
+        while (thread.frames.items.len > stop_depth) {
             if (vm.heap.wantsCollection()) {
                 if (vm.expired) return error.TooLong;
                 try vm.collect();
             }
-            const frame = &vm.frames.items[vm.frames.items.len - 1];
+            const frame = &thread.frames.items[thread.frames.items.len - 1];
             const function = &vm.program.functions[frame.function];
             const instr = function.code[frame.pc];
             frame.pc += 1;
-            const r = vm.registers.items[frame.base..];
+            const r = thread.registers.items[frame.base..];
             const a = instr.a;
             const b = instr.b;
             const c = instr.c;
@@ -819,15 +1199,18 @@ pub const Vm = struct {
                 .i2c => r[a] = @as(u16, @truncate(r[b])),
                 .i2s => r[a] = fromI32(@as(i16, @truncate(asI32(r[b])))),
 
-                .jump => vm.jumpTo(frame, instr.wide()),
-                .jump_if => if (r[a] != 0) vm.jumpTo(frame, instr.wide()),
-                .jump_if_not => if (r[a] == 0) vm.jumpTo(frame, instr.wide()),
-                .jump_if_null => if (@as(u32, @truncate(r[a])) == 0) vm.jumpTo(frame, instr.wide()),
-                .jump_if_not_null => if (@as(u32, @truncate(r[a])) != 0) vm.jumpTo(frame, instr.wide()),
+                .jump => try vm.jumpTo(frame, instr.wide()),
+                .jump_if => if (r[a] != 0) try vm.jumpTo(frame, instr.wide()),
+                .jump_if_not => if (r[a] == 0) try vm.jumpTo(frame, instr.wide()),
+                .jump_if_null => if (@as(u32, @truncate(r[a])) == 0) try vm.jumpTo(frame, instr.wide()),
+                .jump_if_not_null => if (@as(u32, @truncate(r[a])) != 0) try vm.jumpTo(frame, instr.wide()),
 
                 .get_static => r[a] = vm.statics[b],
                 .put_static => vm.statics[b] = r[a],
-                .init_class => try vm.initClass(b),
+                .init_class => vm.initClass(b) catch |err| {
+                    if (err == error.Parked) frame.pc -= 1;
+                    return err;
+                },
 
                 .get_field_i8 => r[a] = fromI32(@as(i8, @bitCast((try vm.fieldBytes(r[b], c))[0]))),
                 .get_field_u8 => r[a] = (try vm.fieldBytes(r[b], c))[0],
@@ -932,12 +1315,12 @@ pub const Vm = struct {
                 },
                 .ret, .ret_void => {
                     const value = if (instr.op == .ret) r[a] else 0;
-                    const finished = vm.frames.pop().?;
-                    vm.registers.shrinkRetainingCapacity(finished.base);
+                    const finished = thread.frames.pop().?;
+                    thread.registers.shrinkRetainingCapacity(finished.base);
                     if (instr.op == .ret) if (finished.return_to) |slot| {
-                        vm.registers.items[slot] = value;
+                        thread.registers.items[slot] = value;
                     };
-                    if (finished.initializes) |class| vm.class_states[class] = .initialized;
+                    if (finished.initializes) |class| try vm.finishInit(class);
                 },
                 .throw => return vm.raise(try vm.nonNull(r[a])),
 
@@ -992,9 +1375,10 @@ pub const Vm = struct {
         return outer;
     }
 
-    fn jumpTo(vm: *Vm, frame: *Frame, target: u32) void {
-        if (target < frame.pc) vm.tick();
+    fn jumpTo(vm: *Vm, frame: *Frame, target: u32) Error!void {
+        const backward = target < frame.pc;
         frame.pc = target;
+        if (backward) try vm.tick();
     }
 
     fn divide(vm: *Vm, comptime T: type, lhs: T, rhs: T) Error!T {

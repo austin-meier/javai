@@ -307,6 +307,9 @@ pub const WellKnown = struct {
     trace_function: u32,
     class_class: u32,
     class_id_offset: u32,
+    thread_entry_function: u32,
+    thread_name_offset: u32,
+    thread_daemon_offset: u32,
 };
 
 pub const array_header_size = 16;

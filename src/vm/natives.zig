@@ -67,11 +67,27 @@ pub const Native = enum {
     @"javai.test.Runner.framesOf(java.lang.Throwable)",
     @"javai.build.Build.step(java.lang.String,java.lang.String[])",
     @"java.util.Arrays.copyOfArray(java.lang.Object[],int,int)",
+    @"java.lang.Thread.current0()",
+    @"java.lang.Thread.bindMain0(java.lang.Thread)",
+    @"java.lang.Thread.sleep0(long)",
+    @"java.lang.Thread.yield0()",
+    @"java.lang.Thread.start0()",
+    @"java.lang.Thread.join0(long)",
+    @"java.lang.Thread.interrupt0()",
+    @"java.lang.Thread.interrupted0(boolean)",
+    @"java.lang.Thread.alive0()",
+    @"java.lang.Thread.state0()",
+    @"java.lang.JavaiRuntime.monitorEnter(java.lang.Object)",
+    @"java.lang.JavaiRuntime.monitorExit(java.lang.Object)",
+    @"java.lang.Object.wait0(long)",
+    @"java.lang.Object.notify0(boolean)",
+    @"java.lang.Thread.holdsLock(java.lang.Object)",
 };
 
 pub const Effect = enum {
     clock,
     time_zone,
+    threads,
     output,
     build_step,
 
@@ -79,6 +95,7 @@ pub const Effect = enum {
         return switch (effect) {
             .clock => "read the clock",
             .time_zone => "read the time zone",
+            .threads => "start threads",
             .output => "print",
             .build_step => "run build steps",
         };
@@ -93,6 +110,8 @@ pub fn effectOf(native: Native) ?Effect {
         .@"java.io.PrintStream.writeString(int,java.lang.String)" => .output,
         .@"java.io.PrintStream.writeBytes(int,byte[],int,int)" => .output,
         .@"javai.build.Build.step(java.lang.String,java.lang.String[])" => .build_step,
+        .@"java.lang.Thread.sleep0(long)" => .clock,
+        .@"java.lang.Thread.start0()" => .threads,
         .@"java.lang.Object.getClass()",
         .@"java.lang.Object.hashCode()",
         .@"java.lang.String.length()",
@@ -137,6 +156,19 @@ pub fn effectOf(native: Native) ?Effect {
         .@"java.lang.Double.parseDecimal(java.lang.String)",
         .@"javai.test.Runner.framesOf(java.lang.Throwable)",
         .@"java.util.Arrays.copyOfArray(java.lang.Object[],int,int)",
+        .@"java.lang.Thread.current0()",
+        .@"java.lang.Thread.bindMain0(java.lang.Thread)",
+        .@"java.lang.Thread.yield0()",
+        .@"java.lang.Thread.join0(long)",
+        .@"java.lang.Thread.interrupt0()",
+        .@"java.lang.Thread.interrupted0(boolean)",
+        .@"java.lang.Thread.alive0()",
+        .@"java.lang.Thread.state0()",
+        .@"java.lang.JavaiRuntime.monitorEnter(java.lang.Object)",
+        .@"java.lang.JavaiRuntime.monitorExit(java.lang.Object)",
+        .@"java.lang.Object.wait0(long)",
+        .@"java.lang.Object.notify0(boolean)",
+        .@"java.lang.Thread.holdsLock(java.lang.Object)",
         => null,
     };
 }
@@ -144,6 +176,21 @@ pub fn effectOf(native: Native) ?Effect {
 pub fn invoke(vm: *Vm, native: Native, args: []const u64) Error!u64 {
     if (effectOf(native)) |effect| try vm.forbidAtComptime(effect.describe());
     return switch (native) {
+        .@"java.lang.Thread.current0()" => vm.current.object,
+        .@"java.lang.Thread.bindMain0(java.lang.Thread)" => try vm.bindMain(try vm.nonNull(args[0])),
+        .@"java.lang.Thread.sleep0(long)" => try vm.sleep(asI64(args[0])),
+        .@"java.lang.Thread.yield0()" => try vm.yieldNow(),
+        .@"java.lang.Thread.start0()" => try vm.startThread(@truncate(args[0])),
+        .@"java.lang.Thread.join0(long)" => try vm.join(@truncate(args[0]), asI64(args[1])),
+        .@"java.lang.Thread.interrupt0()" => try vm.interrupt(@truncate(args[0])),
+        .@"java.lang.Thread.interrupted0(boolean)" => vm.interruptedState(@truncate(args[0]), args[1] != 0),
+        .@"java.lang.Thread.alive0()" => @intFromBool(vm.threadOf(@truncate(args[0])) != null),
+        .@"java.lang.Thread.state0()" => vm.threadState(@truncate(args[0])),
+        .@"java.lang.JavaiRuntime.monitorEnter(java.lang.Object)" => try vm.monitorEnter(try vm.nonNull(args[0])),
+        .@"java.lang.JavaiRuntime.monitorExit(java.lang.Object)" => try vm.monitorExit(@truncate(args[0])),
+        .@"java.lang.Object.wait0(long)" => try vm.waitOn(@truncate(args[0]), asI64(args[1])),
+        .@"java.lang.Object.notify0(boolean)" => try vm.notify(@truncate(args[0]), args[1] != 0),
+        .@"java.lang.Thread.holdsLock(java.lang.Object)" => vm.holdsLock(try vm.nonNull(args[0])),
         .@"java.lang.Object.getClass()" => {
             const class = vm.heap.classOf(@truncate(args[0]));
             return try vm.classObject(vm.classes.items[class].base orelse class);

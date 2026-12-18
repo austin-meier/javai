@@ -475,6 +475,7 @@ const Lowering = struct {
     fn wellKnown(l: *Lowering) Allocator.Error!bytecode.WellKnown {
         const throwable = l.classNamed("java.lang.Throwable");
         const class_class = l.classNamed("java.lang.Class");
+        const thread = l.classNamed("java.lang.Thread");
         return .{
             .arithmetic_exception = l.classNamed("java.lang.ArithmeticException"),
             .null_pointer_exception = l.classNamed("java.lang.NullPointerException"),
@@ -493,6 +494,9 @@ const Lowering = struct {
             .trace_function = l.methodNamed(l.classNamed("java.lang.JavaiRuntime"), "trace"),
             .class_class = class_class,
             .class_id_offset = l.fieldOffset(class_class, "id"),
+            .thread_entry_function = l.methodNamed(l.classNamed("java.lang.JavaiRuntime"), "runThread"),
+            .thread_name_offset = l.fieldOffset(thread, "name"),
+            .thread_daemon_offset = l.fieldOffset(thread, "daemon"),
         };
     }
 

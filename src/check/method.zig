@@ -215,6 +215,47 @@ pub const MethodChecker = struct {
         mc.param_count = @intCast(mc.locals.items.len);
     }
 
+    pub fn checkBody(mc: *MethodChecker, decl: *const ast.Method, statements: []const ast.Stmt) Allocator.Error![]const tir.Stmt {
+        const checked = try mc.checkStatements(statements);
+        if (!decl.modifiers.flags.synchronized) return checked;
+        return mc.synchronizedBody(decl.span, checked) catch |err| switch (err) {
+            error.CheckError => checked,
+            error.OutOfMemory => error.OutOfMemory,
+        };
+    }
+
+    fn synchronizedBody(mc: *MethodChecker, span: ast.Span, checked: []const tir.Stmt) Error![]const tir.Stmt {
+        const lock = if (mc.static_context) try mc.ownClassLiteral(span) else try mc.thisExpr(span);
+        return mc.synchronize(span, lock, checked);
+    }
+
+    fn ownClassLiteral(mc: *MethodChecker, span: ast.Span) Error!*const tir.Expr {
+        const c = mc.c;
+        const class_id = try c.findClassByQualifiedName("java.lang.Class") orelse return mc.fail(span, "java.lang.Class is missing", .{});
+        const erased = try c.erasureWithWildcards(Type.of(mc.class));
+        const literal_type: Type = .{ .class = .{ .id = class_id, .args = try c.arena.dupe(Type, &.{erased}) } };
+        return mc.makeExpr(span, literal_type, .{ .class_literal = try mc.runtimeType(span, erased) });
+    }
+
+    fn synchronize(mc: *MethodChecker, span: ast.Span, lock: *const tir.Expr, body: []const tir.Stmt) Error![]const tir.Stmt {
+        const c = mc.c;
+        const runtime = try c.findClassByQualifiedName("java.lang.JavaiRuntime") orelse return mc.fail(span, "java.lang.JavaiRuntime is missing", .{});
+        const enter = c.findMethod(runtime, "monitorEnter", &.{object_type}) orelse return mc.fail(span, "JavaiRuntime.monitorEnter is missing", .{});
+        const exit = c.findMethod(runtime, "monitorExit", &.{object_type}) orelse return mc.fail(span, "JavaiRuntime.monitorExit is missing", .{});
+        const local = try mc.hiddenLocal(lock.type);
+        const entering = try mc.makeExpr(span, lock.type, .{ .local = local });
+        const leaving = try mc.makeExpr(span, lock.type, .{ .local = local });
+        return c.arena.dupe(tir.Stmt, &.{
+            .{ .local = .{ .local = local, .value = lock } },
+            .{ .expr = try mc.callStatic(span, enter, &.{entering}) },
+            .{ .@"try" = .{
+                .body = body,
+                .catches = &.{},
+                .finally = try c.arena.dupe(tir.Stmt, &.{.{ .expr = try mc.callStatic(span, exit, &.{leaving}) }}),
+            } },
+        });
+    }
+
     pub fn finish(mc: *MethodChecker, statements: []const tir.Stmt) Allocator.Error!tir.Code {
         for (mc.flags.items) |flags| {
             const span = flags.captured_at orelse continue;
@@ -1004,8 +1045,11 @@ pub const MethodChecker = struct {
             .empty, .assert => return .{ .block = &.{} },
             .invalid => return error.CheckError,
             .synchronized => |sync| {
-                _ = try mc.checkExpression(sync.lock);
-                return .{ .block = try mc.checkStatements(sync.body.statements) };
+                const lock = try mc.checkExpression(sync.lock);
+                if (lock.type.isPrimitive() or lock.type == .null) {
+                    return mc.fail(sync.lock.span, "synchronized needs an object to lock, not {s}", .{try mc.typeName(lock.type)});
+                }
+                return .{ .block = try mc.synchronize(statement.span, lock, try mc.checkStatements(sync.body.statements)) };
             },
             .local_type => |decl| return mc.checkLocalClass(decl),
         }

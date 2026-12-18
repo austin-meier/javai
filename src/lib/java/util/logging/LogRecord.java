@@ -8,7 +8,7 @@ public class LogRecord implements java.io.Serializable {
     private String sourceClassName;
     private String sourceMethodName;
     private String message;
-    private long threadId = 3;
+    private long threadId = Thread.currentThread().threadId();
     private long millis;
     private Throwable thrown;
     private String loggerName;

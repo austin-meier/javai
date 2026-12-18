@@ -463,12 +463,35 @@ These are cheap now and miserable to retrofit, so they're non-negotiable from th
    to the interpreter with a "call this, then resume me" request.
 3. **Yield checks exist in the bytecode from day one**, even while there's only one thread.
 
-Where those stand today: frames and registers are heap `ArrayList`s on `Vm`, not the Zig stack
+Where those stand today: each `Vm.Thread` owns its frames and registers as heap `ArrayList`s
 (1 holds). Natives don't call Java, apart from `callJava` printing an uncaught exception at the
-very top (2 holds). There's no yield instruction, but `Vm.tick` counts reductions on every call and
-backward jump, and comptime already uses that budget to catch endless loops (3 is half there). The
-gap for milestone 6 is that there's exactly one `frames` and one `registers` on the `Vm`, so they
-have to move into a per-thread struct before anything can be scheduled.
+very top (2 holds). `Vm.tick` counts reductions on every call and backward jump, and when the
+budget runs out with another thread ready it raises `error.Preempted` (3 holds).
+
+### What works today
+
+The scheduler lives in `src/vm/vm.zig` (`schedule`, `park`, `wake`). A native that has to block
+(`sleep0`, `join0`, `wait0`, `monitorEnter`) sets the thread's wait state and returns
+`error.Parked`. Whoever wakes it writes the native's result into the register the call was going
+to fill, so the Java side just checks a number: 0 for normal, 1 for interrupted, and
+`Thread.java` throws `InterruptedException` itself.
+
+- `Thread`: platform and virtual builders, `start`, `join` with and without a timeout, `sleep`,
+  `yield`, `interrupt`, daemons, `getState`, uncaught exception handlers, `holdsLock`.
+- `synchronized` blocks and methods are desugared in the checker into `monitorEnter`, a
+  `try`, and `monitorExit` in the `finally`. Static methods lock their `Class` object.
+- `wait`, `notify` and `notifyAll`, with `IllegalMonitorStateException`, timeouts, and the lock
+  taken back in full (reentrant depth included) before `wait` returns.
+- Locks and notifies are handed out first come, first served.
+- A thread that reaches a class another thread is still initializing waits for it.
+- When every thread is waiting on another one, javai prints who waits on what and exits with 1
+  instead of hanging.
+- An uncaught exception in main is held until the other non-daemon threads finish, like the JDK.
+- Comptime can't start threads, and anything that would block at comptime is a checker error.
+
+`tests/programs/Threads.java` and `Monitors.java` are the golden tests, both checked against the
+JDK. The race in `Monitors.java` loses about a quarter of its updates with the locks taken out, so
+it actually proves something.
 
 ## Hot reload
 
@@ -1050,7 +1073,7 @@ half from cold, most of it precompiling the library).
 | `src/check/nullness.zig` | The JSpecify flow pass over typed IR. `walk.zig` is the IR visitor it uses. |
 | `src/check/signatures.zig` | The library's signature table and reach records, written at build time. |
 | `src/vm/lower.zig`, `bytecode.zig` | Typed IR to register bytecode, lazily per method. |
-| `src/vm/vm.zig`, `heap.zig` | The interpreter loop, class init, exceptions, and the 32-bit-ref mark-sweep heap. |
+| `src/vm/vm.zig`, `heap.zig` | The interpreter loop, class init, exceptions, the green-thread scheduler and monitors, and the 32-bit-ref mark-sweep heap. |
 | `src/vm/natives.zig` | Every `native` method, as an enum keyed by `Class.method(signature)`. |
 | `src/vm/image.zig` | The lowered library image format. |
 | `src/lib/` | The Java class library. Every file has to be listed in `src/library.zig`. |
@@ -1096,7 +1119,7 @@ programs (a JSON parser first) directly in javai.
 Milestones 1 to 5 are done. Right now we're filling in the class library from TeaVM so real
 libraries like Guava run (7 of 9 sample Guava calls work, up from 1). The library is now checked
 and lowered at build time, so a run only checks your own code (Hello is 1.85 ms, `TreeMap` 3.2 ms).
-After the detour comes milestone 6, green threads and I/O. Update this section whenever a step lands, so
+Milestone 6 has started: green threads and monitors work, I/O and `java.util.concurrent` don't yet. Update this section whenever a step lands, so
 whoever picks the work up next (or me, on another machine) knows where to start.
 
 | Step | What | Status |
@@ -1117,7 +1140,7 @@ whoever picks the work up next (or me, on another machine) knows where to start.
 | 14 | Maven dependencies: `Maven.of`, POMs, version rules, source jars. Closes milestone 5 | Done |
 | 15 | Library detour: porting from TeaVM, the language features ported code needed, stack traces, logging | In progress |
 | 16 | Precompiled library: parsed, declared, checked and lowered at build time, see [Startup cost](#startup-cost) | Done |
-| 17 | **Milestone 6: green threads and I/O** | **Next** |
+| 17 | **Milestone 6: green threads and I/O.** Threads, monitors, `wait`/`notify` done, see [What works today](#what-works-today-1). `java.util.concurrent` and the I/O event loop are next | **In progress** |
 
 **The JSON parser** is `tests/programs/JsonParser.java`. A sealed `JsonValue` made of records, with
 rendering, lookups and transforms each written as one pattern switch. The library
@@ -1175,7 +1198,9 @@ Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 | Logging configuration: `logging.properties`, the `java.util.logging.SimpleFormatter.format` property, resource bundles, `System.Logger` | Always the JDK's default setup | When real code asks. There's no `System.getProperty` yet either |
 | `MessageFormat`-style parameters in log messages | `{0}`, `{0,number}` and `{0,number,integer}` work. Dates, choices and number patterns print the plain value | With `java.text` |
 | The local time zone comes from `/etc/localtime` only, and stops at the file's last transition | `TZ` is ignored, and DST changes after 2037 come out an hour off | With `java.time` |
-| `LogRecord` says the thread is 3, the id of the JDK's main thread | Right for today's single thread | Milestone 6, with threads |
+| No `java.util.concurrent` | Executors, locks, atomics and concurrent collections are missing | Milestone 6, next |
+| Thread ids other than main's don't match the JDK | The JDK hands its own internal threads ids first, so a program's first thread there is 30-something. Ours starts at 4 | Deliberate, nothing should depend on it |
+| When every thread is sleeping, the OS thread sleeps | Nothing else can happen until the earliest deadline, which is fine until there's I/O to wait on | With the event loop |
 | `LinkedHashMap` and `LinkedHashSet` aren't `SequencedMap` and `SequencedSet` | No `reversed()`, `firstEntry()` and friends on them | With the next round of porting |
 | JUnit features that aren't there: `@Tag`, `@Timeout`, `@TestInstance`, `@NullSource`, `@CsvFileSource`, `Assumptions`, `assertTimeout`, the value-returning `assertDoesNotThrow` | `@Tag` and `@Timeout` are ignored, the rest are checker errors | When real tests ask |
 | Test output isn't captured | What a test prints shows up above its class's result | Not scheduled |

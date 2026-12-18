@@ -1,0 +1,24 @@
+main 3 false RUNNABLE true
+worker-0 NEW false
+worker-1 NEW false
+worker-2 NEW false
+worker-3 NEW false
+worker-0 TERMINATED false
+worker-1 TERMINATED false
+worker-2 TERMINATED false
+worker-3 TERMINATED false
+[5000050000, 20000100000, 45000150000, 80000200000]
+fast slow
+sleeper is TIMED_WAITING
+interrupted: sleep interrupted false
+still alive after a short join: true
+then TERMINATED
+true false
+sleep while interrupted: sleep interrupted
+v-1 virtual=true daemon=true
+p NEW
+bad died: java.lang.IllegalStateException: boom
+can't start twice
+spinner saw go
+main is done
+a thread outlives main

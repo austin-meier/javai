@@ -63,6 +63,7 @@ fn explain(mc: *MethodChecker, span: ast.Span, vm: *Vm, err: vm_module.Error) Er
             vm.describeThrown(&text.writer) catch return mc.fail(span, "this threw an exception at comptime", .{});
             return mc.fail(span, "this threw {s} at comptime", .{text.written()});
         },
+        error.Parked, error.Deadlock => return mc.fail(span, "this waits for another thread, and comptime only has one", .{}),
         else => return mc.fail(span, "this can't run at comptime", .{}),
     }
 }

@@ -1,0 +1,16 @@
+200000 200000
+consumed 500500
+reentrant true
+still held true
+released false
+caught inside, held false
+other got the lock
+42
+wait: current thread is not owner
+notify: current thread is not owner
+timed wait returned true, held true
+waiter is WAITING
+waiter interrupted, held true
+blocked is BLOCKED
+blocked thread got in
+can't lock null

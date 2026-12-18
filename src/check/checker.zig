@@ -2606,7 +2606,7 @@ pub const Checker = struct {
                 try mc.declareParams(decl.params);
                 try mc.declareTypeParams();
                 try comptime_eval.bindParameters(&mc, method_id);
-                break :blk try mc.finish(try mc.checkStatements(body.statements));
+                break :blk try mc.finish(try mc.checkBody(decl, body.statements));
             } else null,
             .constructor => |decl| try c.checkConstructor(id, path, method, c.constructorParams(id, decl), decl.body.statements, decl.params == null, parent),
             .default_constructor => try c.checkConstructor(id, path, method, &.{}, &.{}, false, parent),

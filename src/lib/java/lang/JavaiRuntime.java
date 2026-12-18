@@ -11,11 +11,19 @@ public final class JavaiRuntime {
 
     static native int offsetSeconds(long epochMillis);
 
+    static native void monitorEnter(Object lock);
+
+    static native void monitorExit(Object lock);
+
     static String describe(Throwable throwable) {
         return throwable.toString();
     }
 
     static String trace(Throwable throwable) {
         return throwable.traceText();
+    }
+
+    static void runThread(Thread thread) {
+        thread.begin();
     }
 }
