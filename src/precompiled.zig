@@ -9,11 +9,18 @@ const Allocator = std.mem.Allocator;
 
 const tree_blob = @embedFile("library.ast");
 const signature_blob = @embedFile("library.sig");
+const image_blob = @embedFile("library.img");
+const reach_blob = @embedFile("library.reach");
 const header_size = (library.classes.len + 1) * 4;
 const signature_table: signature_format.Packed(library.classes.len) = .{ .bytes = signature_blob };
 
 pub const trees = tree_blob.len > 0;
 pub const signatures = signature_blob.len > 0;
+pub const image = image_blob.len > 0;
+
+pub fn libraryImage(arena: Allocator) Allocator.Error!@import("vm/lower.zig").Image {
+    return @import("vm/image.zig").decode(arena, image_blob);
+}
 
 pub fn unit(arena: Allocator, position: usize) Allocator.Error!ast.CompilationUnit {
     return codec.decode(arena, library.classes[position].source, tree_blob[header_size + offset(position) .. header_size + offset(position + 1)]);
@@ -21,6 +28,10 @@ pub fn unit(arena: Allocator, position: usize) Allocator.Error!ast.CompilationUn
 
 fn offset(position: usize) u32 {
     return std.mem.readInt(u32, tree_blob[position * 4 ..][0..4], .little);
+}
+
+pub fn reaches(arena: Allocator, index: usize) Allocator.Error![]const signature_format.Reach {
+    return signature_format.reachesAt(arena, reach_blob, index);
 }
 
 pub fn signatureHeader() signature_format.Header {

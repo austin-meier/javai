@@ -13,28 +13,85 @@ const ElementKind = bytecode.ElementKind;
 
 pub fn lower(arena: Allocator, program: tir.Program, main: tir.MethodId) Allocator.Error!bytecode.Program {
     var lowering = try Lowering.init(arena, program);
-    for (0..program.classes.len) |id| try lowering.buildClass(@intCast(id));
-    for (0..program.classes.len) |id| try lowering.buildTemplates(@intCast(id));
-    const functions = try arena.alloc(bytecode.Function, program.methods.len);
-    for (program.methods, functions) |method, *function| {
-        function.* = switch (method.body) {
-            .code => |code| try lowering.lowerMethod(method, code),
-            .native => placeholder(method, try lowering.nativeBinding(method)),
-            .unchecked => placeholder(method, null),
-        };
-    }
+    const functions = try lowering.lowerFrom(0, 0);
     const well_known = try lowering.wellKnown();
+    return lowering.finish(functions, well_known, main);
+}
+
+pub const Image = struct {
+    classes: []const bytecode.Class,
+    functions: []const bytecode.Function,
+    strings: []const []const u16,
+    baked: []const bytecode.Baked,
+    field_offsets: []const u32,
+    method_slots: []const ?u32,
+    array_classes: []const Named,
+    instantiations: []const Named,
+    vars: []const VarIndex,
+    var_count: u32,
+    well_known: bytecode.WellKnown,
+    bodies: []const u8 = "",
+
+    pub const Named = struct {
+        name: []const u8,
+        class: u32,
+    };
+
+    pub const VarIndex = struct {
+        variable: u32,
+        index: u32,
+    };
+};
+
+pub fn lowerLibrary(arena: Allocator, program: tir.Program, var_ids: *const std.AutoHashMapUnmanaged(*const types.TypeVar, u32)) Allocator.Error!Image {
+    var lowering = try Lowering.init(arena, program);
+    const functions = try lowering.lowerFrom(0, 0);
+    const well_known = try lowering.wellKnown();
+    var vars: std.ArrayList(Image.VarIndex) = .empty;
+    var entries = lowering.var_indices.iterator();
+    while (entries.next()) |entry| if (var_ids.get(entry.key_ptr.*)) |id| try vars.append(arena, .{ .variable = id, .index = entry.value_ptr.* });
     return .{
-        .functions = functions,
         .classes = lowering.classes.items,
+        .functions = functions,
         .strings = lowering.strings.list.items,
         .baked = lowering.baked.items,
         .field_offsets = lowering.field_offsets,
-        .static_count = @intCast(program.fields.len),
-        .main = main,
-        .main_takes_args = program.methods[main].params.len == 1,
+        .method_slots = lowering.method_slots,
+        .array_classes = try namedEntries(arena, lowering.array_classes),
+        .instantiations = try namedEntries(arena, lowering.instantiations),
+        .vars = vars.items,
+        .var_count = lowering.var_count,
         .well_known = well_known,
     };
+}
+
+fn namedEntries(arena: Allocator, map: std.StringHashMapUnmanaged(u32)) Allocator.Error![]const Image.Named {
+    const named = try arena.alloc(Image.Named, map.count());
+    var entries = map.iterator();
+    var index: usize = 0;
+    while (entries.next()) |entry| : (index += 1) named[index] = .{ .name = entry.key_ptr.*, .class = entry.value_ptr.* };
+    return named;
+}
+
+pub fn lowerResumed(arena: Allocator, program: tir.Program, main: tir.MethodId, image: *const Image, library_vars: []const ?*types.TypeVar) Allocator.Error!bytecode.Program {
+    var lowering = try Lowering.init(arena, program);
+    @memcpy(lowering.classes.items[0..image.classes.len], image.classes);
+    @memset(lowering.states[0..image.classes.len], .done);
+    @memcpy(lowering.field_offsets[0..image.field_offsets.len], image.field_offsets);
+    @memcpy(lowering.method_slots[0..image.method_slots.len], image.method_slots);
+    lowering.prefix_classes = @intCast(image.classes.len);
+    try lowering.strings.list.appendSlice(arena, image.strings);
+    for (image.strings, 0..) |units, index| try lowering.strings.index.put(arena, std.mem.sliceAsBytes(units), @intCast(index));
+    try lowering.baked.appendSlice(arena, image.baked);
+    for (image.array_classes) |entry| try lowering.array_classes.put(arena, entry.name, entry.class);
+    for (image.instantiations) |entry| try lowering.instantiations.put(arena, entry.name, entry.class);
+    for (image.vars) |entry| if (library_vars[entry.variable]) |variable| try lowering.var_indices.put(arena, variable, entry.index);
+    lowering.var_count = image.var_count;
+    const functions = try lowering.lowerFrom(@intCast(image.classes.len), @intCast(image.functions.len));
+    @memcpy(functions[0..image.functions.len], image.functions);
+    var lowered = lowering.finish(functions, image.well_known, main);
+    lowered.bodies = image.bodies;
+    return lowered;
 }
 
 fn placeholder(method: tir.Method, native: ?natives.Native) bytecode.Function {
@@ -99,6 +156,8 @@ const Lowering = struct {
     var_indices: std.AutoHashMapUnmanaged(*const types.TypeVar, u32) = .empty,
     field_offsets: []u32,
     method_slots: []?u32,
+    prefix_classes: u32 = 0,
+    var_count: u32 = 0,
 
     fn init(arena: Allocator, program: tir.Program) Allocator.Error!Lowering {
         const states = try arena.alloc(BuildState, program.classes.len);
@@ -117,6 +176,42 @@ const Lowering = struct {
         };
         try lowering.classes.resize(arena, program.classes.len);
         return lowering;
+    }
+
+    fn lowerFrom(l: *Lowering, first_class: u32, first_method: u32) Allocator.Error![]bytecode.Function {
+        for (first_class..l.program.classes.len) |id| try l.buildClass(@intCast(id));
+        for (first_class..l.program.classes.len) |id| try l.buildTemplates(@intCast(id));
+        const functions = try l.arena.alloc(bytecode.Function, l.program.methods.len);
+        for (l.program.methods[first_method..], functions[first_method..]) |method, *function| {
+            function.* = switch (method.body) {
+                .code => |code| try l.lowerMethod(method, code),
+                .native => placeholder(method, try l.nativeBinding(method)),
+                .unchecked => placeholder(method, null),
+            };
+        }
+        return functions;
+    }
+
+    fn finish(l: *Lowering, functions: []bytecode.Function, well_known: bytecode.WellKnown, main: tir.MethodId) bytecode.Program {
+        return .{
+            .functions = functions,
+            .classes = l.classes.items,
+            .strings = l.strings.list.items,
+            .baked = l.baked.items,
+            .field_offsets = l.field_offsets,
+            .static_count = @intCast(l.program.fields.len),
+            .main = main,
+            .main_takes_args = l.program.methods[main].params.len == 1,
+            .well_known = well_known,
+        };
+    }
+
+    fn staticInitOf(l: *const Lowering, id: tir.ClassId) ?u32 {
+        return if (id < l.prefix_classes) l.classes.items[id].static_init else l.program.classes[id].static_init;
+    }
+
+    fn superclassOf(l: *const Lowering, id: tir.ClassId) ?tir.ClassId {
+        return if (id < l.prefix_classes) l.classes.items[id].superclass else l.program.classes[id].superclass;
     }
 
     fn sameSignature(l: *const Lowering, a: tir.MethodId, b: tir.MethodId) bool {
@@ -274,7 +369,10 @@ const Lowering = struct {
 
     fn variableIndex(l: *Lowering, variable: *const types.TypeVar) Allocator.Error!u32 {
         const entry = try l.var_indices.getOrPut(l.arena, variable);
-        if (!entry.found_existing) entry.value_ptr.* = @intCast(l.var_indices.count() - 1);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = l.var_count;
+            l.var_count += 1;
+        }
         return entry.value_ptr.*;
     }
 
@@ -612,7 +710,7 @@ const Builder = struct {
 
     fn isAncestorOfOwner(b: *const Builder, class: tir.ClassId) bool {
         var current: ?tir.ClassId = b.owner;
-        while (current) |id| : (current = b.l.program.classes[id].superclass) {
+        while (current) |id| : (current = b.l.superclassOf(id)) {
             if (id == class) return true;
         }
         return false;
@@ -620,9 +718,9 @@ const Builder = struct {
 
     fn needsInit(b: *const Builder, class: tir.ClassId) bool {
         var current: ?tir.ClassId = class;
-        while (current) |id| : (current = b.l.program.classes[id].superclass) {
-            if (b.l.program.classes[id].static_init != null) return true;
-            if (b.l.program.classes[id].origin) |origin| if (b.needsInit(origin)) return true;
+        while (current) |id| : (current = b.l.superclassOf(id)) {
+            if (b.l.staticInitOf(id) != null) return true;
+            if (id >= b.l.prefix_classes) if (b.l.program.classes[id].origin) |origin| if (b.needsInit(origin)) return true;
         }
         return false;
     }

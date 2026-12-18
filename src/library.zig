@@ -222,9 +222,14 @@ pub fn find(name: []const u8) ?usize {
     return by_name.get(name);
 }
 
+const by_path: std.StaticStringMap(usize) = .initComptime(entries: {
+    var pairs: [classes.len]struct { []const u8, usize } = undefined;
+    for (classes, &pairs, 0..) |class, *pair, position| pair.* = .{ class.path, position };
+    break :entries pairs;
+});
+
 pub fn sourceOf(path: []const u8) []const u8 {
-    for (classes) |class| if (std.mem.eql(u8, class.path, path)) return class.source;
-    return "";
+    return if (by_path.get(path)) |position| classes[position].source else "";
 }
 
 fn index(comptime names: []const []const u8) [names.len]Class {

@@ -3,6 +3,7 @@ const ast = @import("syntax/ast.zig");
 const syntax = @import("syntax.zig");
 const checker = @import("check/checker.zig");
 const lower = @import("vm/lower.zig");
+const precompiled = @import("precompiled.zig");
 const sources = @import("sources.zig");
 const tests = @import("tests.zig");
 const vm_module = @import("vm/vm.zig");
@@ -122,7 +123,10 @@ pub fn runParsed(gpa: Allocator, arena: Allocator, io: std.Io, entry: Parsed, op
         try output.err.print("{s}: error: no main method found\n", .{entry.path});
         return 1;
     };
-    const program = try lower.lower(arena, checked.program, main);
+    const program = if (comptime precompiled.image) blk: {
+        const image = try precompiled.libraryImage(arena);
+        break :blk try lower.lowerResumed(arena, checked.program, main, &image, checked.library_vars);
+    } else try lower.lower(arena, checked.program, main);
     var vm = try Vm.init(gpa, io, &program, output.out, output.err);
     defer vm.deinit();
     vm.host = options.host;

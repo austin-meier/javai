@@ -4,6 +4,7 @@ const types = @import("../check/types.zig");
 const bytecode = @import("bytecode.zig");
 const format = @import("format.zig");
 const natives = @import("natives.zig");
+const image = @import("image.zig");
 const heap_module = @import("heap.zig");
 
 const Allocator = std.mem.Allocator;
@@ -323,8 +324,21 @@ pub const Vm = struct {
         return vm.registers.items[slot];
     }
 
+    fn loadBody(vm: *Vm, function_id: u32) Allocator.Error!void {
+        const function = &vm.program.functions[function_id];
+        const index = function.body orelse return;
+        const body = try image.decodeBody(vm.class_arena.allocator(), vm.program.bodies, index);
+        function.code = body.code;
+        function.constants = body.constants;
+        function.handlers = body.handlers;
+        function.register_count = body.register_count;
+        function.marks = body.marks;
+        function.body = null;
+    }
+
     fn pushFrame(vm: *Vm, function_id: u32, return_to: ?u32, initializes: ?u32) Error!void {
         if (vm.frames.items.len >= max_frames) return vm.throwKind(vm.program.well_known.stack_overflow_error, "", .{});
+        try vm.loadBody(function_id);
         const function = vm.program.functions[function_id];
         const base: u32 = @intCast(vm.registers.items.len);
         try vm.registers.appendNTimes(vm.gpa, 0, function.register_count);
@@ -607,6 +621,7 @@ pub const Vm = struct {
             return;
         }
         if (function.abstract) return vm.throwKind(vm.program.well_known.abstract_method_error, "{s}", .{function.name});
+        try vm.loadBody(function_id);
         if (function.code.len == 0) std.debug.panic("{s}.{s} was never checked", .{ vm.classes.items[function.class].name, function.name });
         if (function.instance) _ = try vm.nonNull(vm.registers.items[first_arg]);
         try vm.pushFrame(function_id, dest, null);

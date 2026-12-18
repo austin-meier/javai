@@ -201,6 +201,7 @@ pub const Function = struct {
     abstract: bool,
     instance: bool,
     marks: []const Mark = &.{},
+    body: ?u32 = null,
 };
 
 pub const Mark = struct {
@@ -330,7 +331,8 @@ pub const Baked = struct {
 };
 
 pub const Program = struct {
-    functions: []const Function,
+    functions: []Function,
+    bodies: []const u8 = "",
     classes: []const Class,
     strings: []const []const u16,
     baked: []const Baked,

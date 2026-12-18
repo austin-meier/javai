@@ -9,6 +9,51 @@ const Allocator = std.mem.Allocator;
 const Type = types.Type;
 const TypeVar = types.TypeVar;
 
+pub const Reach = struct {
+    kind: Kind,
+    id: u32,
+
+    pub const Kind = enum { method, overrides, class };
+};
+
+pub fn packReaches(gpa: Allocator, lists: []const []const Reach) codec.EncodeError![]u8 {
+    const encoded = try gpa.alloc([]const u8, lists.len);
+    for (lists, encoded) |list, *slot| {
+        var encoder: codec.Encoder(NoHooks) = .{ .gpa = gpa, .source = "", .hooks = .{} };
+        try encoder.value([]const Reach, list);
+        slot.* = encoder.bytes.items;
+    }
+    var bytes: std.ArrayList(u8) = .empty;
+    try appendWord(gpa, &bytes, @intCast(lists.len));
+    var offset: u32 = 0;
+    for (encoded) |list| {
+        try appendWord(gpa, &bytes, offset);
+        offset += @intCast(list.len);
+    }
+    try appendWord(gpa, &bytes, offset);
+    for (encoded) |list| try bytes.appendSlice(gpa, list);
+    return bytes.items;
+}
+
+pub fn reachesAt(arena: Allocator, bytes: []const u8, index: usize) Allocator.Error![]const Reach {
+    const count = std.mem.readInt(u32, bytes[0..4], .little);
+    const start = 4 + (count + 1) * 4;
+    const from = std.mem.readInt(u32, bytes[4 + index * 4 ..][0..4], .little);
+    const to = std.mem.readInt(u32, bytes[4 + (index + 1) * 4 ..][0..4], .little);
+    var decoder: codec.Decoder(NoHooks) = .{ .arena = arena, .source = "", .bytes = bytes[start + from .. start + to], .hooks = .{} };
+    var list: []const Reach = undefined;
+    try decoder.into([]const Reach, &list);
+    return list;
+}
+
+const NoHooks = struct {
+    pub const shared_nodes = true;
+
+    pub fn handles(comptime _: type) bool {
+        return false;
+    }
+};
+
 pub const Header = struct {
     classes: u32,
     methods: u32,

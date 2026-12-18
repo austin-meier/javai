@@ -12,10 +12,14 @@ pub fn build(b: *std.Build) void {
     const nothing = b.addWriteFiles().add("nothing", "");
     precompile_module.addAnonymousImport("library.ast", .{ .root_source_file = nothing });
     precompile_module.addAnonymousImport("library.sig", .{ .root_source_file = nothing });
+    precompile_module.addAnonymousImport("library.img", .{ .root_source_file = nothing });
+    precompile_module.addAnonymousImport("library.reach", .{ .root_source_file = nothing });
     const precompile = b.addExecutable(.{ .name = "precompile", .root_module = precompile_module });
     const precompile_run = b.addRunArtifact(precompile);
     const library_ast = precompile_run.addOutputFileArg("library.ast");
     const library_sig = precompile_run.addOutputFileArg("library.sig");
+    const library_img = precompile_run.addOutputFileArg("library.img");
+    const library_reach = precompile_run.addOutputFileArg("library.reach");
 
     const javai = b.addModule("javai", .{
         .root_source_file = b.path("src/javai.zig"),
@@ -24,6 +28,8 @@ pub fn build(b: *std.Build) void {
     });
     javai.addAnonymousImport("library.ast", .{ .root_source_file = library_ast });
     javai.addAnonymousImport("library.sig", .{ .root_source_file = library_sig });
+    javai.addAnonymousImport("library.img", .{ .root_source_file = library_img });
+    javai.addAnonymousImport("library.reach", .{ .root_source_file = library_reach });
 
     const exe = b.addExecutable(.{
         .name = "javai",
