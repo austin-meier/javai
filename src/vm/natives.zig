@@ -96,6 +96,8 @@ pub const Native = enum {
     @"javai.internal.Native.cwd()",
     @"javai.internal.Native.realPath(java.lang.String,int[])",
     @"javai.internal.Native.tempDir()",
+    @"javai.internal.Native.decode(byte[],int,int,boolean,char[],int,int,int)",
+    @"javai.internal.Native.lineEnd(char[],int,int)",
     @"java.lang.String.$decode(byte[],int,int,int)",
     @"java.lang.String.encode(int)",
 };
@@ -203,6 +205,8 @@ pub fn effectOf(native: Native) ?Effect {
         .@"java.lang.String.encode(int)",
         .@"javai.internal.Native.cwd()",
         .@"javai.internal.Native.tempDir()",
+        .@"javai.internal.Native.decode(byte[],int,int,boolean,char[],int,int,int)",
+        .@"javai.internal.Native.lineEnd(char[],int,int)",
         => null,
     };
 }
@@ -238,6 +242,8 @@ pub fn invoke(vm: *Vm, native: Native, args: []const u64) Error!u64 {
         .@"javai.internal.Native.cwd()" => try files.workingDirectory(vm),
         .@"javai.internal.Native.realPath(java.lang.String,int[])" => try files.realPath(vm, try vm.nonNull(args[0]), try vm.nonNull(args[1])),
         .@"javai.internal.Native.tempDir()" => try files.temporaryDirectory(vm),
+        .@"javai.internal.Native.decode(byte[],int,int,boolean,char[],int,int,int)" => try files.decodeInto(vm, try vm.nonNull(args[0]), asI32(args[1]), asI32(args[2]), args[3] != 0, try vm.nonNull(args[4]), asI32(args[5]), asI32(args[6]), asI32(args[7])),
+        .@"javai.internal.Native.lineEnd(char[],int,int)" => try files.lineEnd(vm, try vm.nonNull(args[0]), asI32(args[1]), asI32(args[2])),
         .@"java.lang.String.$decode(byte[],int,int,int)" => try files.decode(vm, try vm.nonNull(args[0]), asI32(args[1]), asI32(args[2]), asI32(args[3])),
         .@"java.lang.String.encode(int)" => try files.encode(vm, @truncate(args[0]), asI32(args[1])),
         .@"java.lang.Object.getClass()" => {

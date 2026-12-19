@@ -44,11 +44,11 @@ public class ByteArrayInputStream extends InputStream {
 
     @Override
     public int read(byte[] b, int off, int len) {
+        java.util.Objects.checkFromIndexSize(off, len, b.length);
         int bytesToRead = Math.min(len, count - pos);
-        for (int i = 0; i < bytesToRead; ++i) {
-            b[off++] = buf[pos++];
-        }
-        return bytesToRead > 0 ? bytesToRead : -1;
+        if (bytesToRead > 0) System.arraycopy(buf, pos, b, off, bytesToRead);
+        pos += Math.max(bytesToRead, 0);
+        return bytesToRead > 0 ? bytesToRead : len == 0 && pos < count ? 0 : -1;
     }
 
     @Override

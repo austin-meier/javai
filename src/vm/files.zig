@@ -318,52 +318,73 @@ pub fn decode(vm: *Vm, array: Ref, offset: i32, count: i32, charset: i32) Error!
     const bytes = try region(vm, array, offset, count);
     const units = try vm.gpa.alloc(u16, bytes.len);
     defer vm.gpa.free(units);
-    const length = switch (charset) {
-        0 => decodeUtf8(bytes, units),
-        1 => latin1: {
-            for (bytes, units[0..bytes.len]) |byte, *unit| unit.* = byte;
-            break :latin1 bytes.len;
-        },
-        else => ascii: {
-            for (bytes, units[0..bytes.len]) |byte, *unit| unit.* = if (byte < 0x80) byte else 0xFFFD;
-            break :ascii bytes.len;
-        },
-    };
-    return try vm.heap.newString(types.string_id, units[0..length]);
+    const decoded = decodeUnits(bytes, units, charset, true);
+    return try vm.heap.newString(types.string_id, units[0..decoded.produced]);
 }
 
-fn decodeUtf8(bytes: []const u8, units: []u16) usize {
-    var length: usize = 0;
-    var at: usize = 0;
-    while (at < bytes.len) {
-        const lead = bytes[at];
-        if (lead < 0x80) {
-            units[length] = lead;
-            length += 1;
-            at += 1;
+pub fn decodeInto(vm: *Vm, source: Ref, from: i32, to: i32, ended: bool, target: Ref, offset: i32, count: i32, charset: i32) Error!u64 {
+    const bytes = try region(vm, source, from, to -| from);
+    const length = vm.heap.arrayLength(target);
+    if (offset < 0 or count < 0 or @as(i64, offset) + count > length) {
+        return vm.throwKind(vm.program.well_known.array_index_exception, "Range [{d}, {d} + {d}) out of bounds for length {d}", .{ offset, offset, count, length });
+    }
+    const units = vm.heap.stringUnits(target)[@intCast(offset)..][0..@intCast(count)];
+    const decoded = decodeUnits(bytes, units, charset, ended);
+    return @as(u64, decoded.consumed) << 32 | decoded.produced;
+}
+
+pub fn lineEnd(vm: *Vm, chars: Ref, from: i32, to: i32) Error!u64 {
+    const units = vm.heap.stringUnits(chars);
+    if (from < 0 or to < from or to > units.len) {
+        return vm.throwKind(vm.program.well_known.array_index_exception, "Range [{d}, {d}) out of bounds for length {d}", .{ from, to, units.len });
+    }
+    const start: usize = @intCast(from);
+    const found = std.mem.indexOfAnyPos(u16, units[0..@intCast(to)], start, &.{ '\n', '\r' }) orelse return fromI32(to);
+    return fromI32(@intCast(found));
+}
+
+const Decoded = struct { consumed: u32, produced: u32 };
+
+fn decodeUnits(bytes: []const u8, units: []u16, charset: i32, ended: bool) Decoded {
+    var consumed: usize = 0;
+    var produced: usize = 0;
+    while (consumed < bytes.len and produced < units.len) {
+        const lead = bytes[consumed];
+        if (lead < 0x80 or charset == 1) {
+            units[produced] = lead;
+            produced += 1;
+            consumed += 1;
+            continue;
+        }
+        if (charset != 0) {
+            units[produced] = 0xFFFD;
+            produced += 1;
+            consumed += 1;
             continue;
         }
         const width: usize = if (lead >= 0xC2 and lead <= 0xDF) 2 else if (lead >= 0xE0 and lead <= 0xEF) 3 else if (lead >= 0xF0 and lead <= 0xF4) 4 else 0;
-        const valid = validPrefix(bytes[at..], width);
+        const valid = validPrefix(bytes[consumed..], width);
         if (width == 0 or valid < width) {
-            units[length] = 0xFFFD;
-            length += 1;
-            at += @max(valid, 1);
+            if (width != 0 and consumed + valid == bytes.len and !ended) break;
+            units[produced] = 0xFFFD;
+            produced += 1;
+            consumed += @max(valid, 1);
             continue;
         }
-        const codepoint = std.unicode.utf8Decode(bytes[at..][0..width]) catch 0xFFFD;
+        const codepoint = std.unicode.utf8Decode(bytes[consumed..][0..width]) catch 0xFFFD;
         if (codepoint >= 0x10000) {
+            if (produced + 2 > units.len) break;
             const shifted = codepoint - 0x10000;
-            units[length] = @intCast(0xD800 + (shifted >> 10));
-            units[length + 1] = @intCast(0xDC00 + (shifted & 0x3FF));
-            length += 2;
+            units[produced] = @intCast(0xD800 + (shifted >> 10));
+            units[produced + 1] = @intCast(0xDC00 + (shifted & 0x3FF));
+            produced += 2;
         } else {
-            units[length] = @intCast(codepoint);
-            length += 1;
+            units[produced] = @intCast(codepoint);
+            produced += 1;
         }
-        at += width;
+        consumed += width;
     }
-    return length;
+    return .{ .consumed = @intCast(consumed), .produced = @intCast(produced) };
 }
 
 fn validPrefix(bytes: []const u8, width: usize) usize {
@@ -373,7 +394,6 @@ fn validPrefix(bytes: []const u8, width: usize) usize {
         const byte = bytes[valid];
         const low: u8, const high: u8 = if (valid == 1) switch (bytes[0]) {
             0xE0 => .{ 0xA0, 0xBF },
-            0xED => .{ 0x80, 0x9F },
             0xF0 => .{ 0x90, 0xBF },
             0xF4 => .{ 0x80, 0x8F },
             else => .{ 0x80, 0xBF },

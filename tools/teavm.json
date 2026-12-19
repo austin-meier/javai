@@ -147,6 +147,18 @@
         "    public int read(byte[] b, int off, int len) throws IOException {\n        for",
         "    public int read(byte[] b, int off, int len) throws IOException {\n        java.util.Objects.checkFromIndexSize(off, len, b.length);\n        if (len == 0) {\n            return 0;\n        }\n        for"
       ]
+    ],
+    "java.io.ByteArrayInputStream": [
+      [
+        "        int bytesToRead = Math.min(len, count - pos);\n        for (int i = 0; i < bytesToRead; ++i) {\n            b[off++] = buf[pos++];\n        }\n        return bytesToRead > 0 ? bytesToRead : -1;\n",
+        "        java.util.Objects.checkFromIndexSize(off, len, b.length);\n        int bytesToRead = Math.min(len, count - pos);\n        if (bytesToRead > 0) System.arraycopy(buf, pos, b, off, bytesToRead);\n        pos += Math.max(bytesToRead, 0);\n        return bytesToRead > 0 ? bytesToRead : len == 0 && pos < count ? 0 : -1;\n"
+      ]
+    ],
+    "java.io.ByteArrayOutputStream": [
+      [
+        "        ensureCapacity(count + len);\n        for (int i = 0; i < len; ++i) {\n            buf[count++] = b[off++];\n        }\n",
+        "        java.util.Objects.checkFromIndexSize(off, len, b.length);\n        ensureCapacity(count + len);\n        System.arraycopy(b, off, buf, count, len);\n        count += len;\n"
+      ]
     ]
   }
 }

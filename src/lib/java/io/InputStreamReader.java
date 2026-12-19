@@ -16,7 +16,7 @@ public class InputStreamReader extends Reader {
     private int limit;
     private boolean ended;
     private char pendingLow;
-    private int width;
+    private final char[] pair = new char[2];
 
     public InputStreamReader(InputStream in) {
         this(in, StandardCharsets.UTF_8);
@@ -49,58 +49,17 @@ public class InputStreamReader extends Reader {
         };
     }
 
-    private int decodeAt(int at) {
-        int lead = bytes[at] & 0xFF;
-        width = 1;
-        if (kind == LATIN_1) return lead;
-        if (lead < 0x80) return lead;
-        if (kind == ASCII) return 0xFFFD;
-        int size = lead >= 0xC2 && lead <= 0xDF ? 2 : lead >= 0xE0 && lead <= 0xEF ? 3 : lead >= 0xF0 && lead <= 0xF4 ? 4 : 0;
-        if (size == 0) return 0xFFFD;
-        int code = lead & (0x7F >> size);
-        for (int i = 1; i < size; i++) {
-            if (at + i >= limit) {
-                if (ended) {
-                    width = i;
-                    return 0xFFFD;
-                }
-                return -1;
-            }
-            int next = bytes[at + i] & 0xFF;
-            int low = 0x80;
-            int high = 0xBF;
-            if (i == 1) {
-                if (lead == 0xE0) low = 0xA0;
-                else if (lead == 0xED) high = 0x9F;
-                else if (lead == 0xF0) low = 0x90;
-                else if (lead == 0xF4) high = 0x8F;
-            }
-            if (next < low || next > high) {
-                width = i;
-                return 0xFFFD;
-            }
-            code = code << 6 | next & 0x3F;
-        }
-        width = size;
-        return code;
-    }
-
     private int decode(char[] target, int offset, int length) {
-        int produced = 0;
-        while (produced < length && position < limit) {
-            int code = decodeAt(position);
-            if (code < 0) break;
-            position += width;
-            if (code < 0x10000) {
-                target[offset + produced++] = (char) code;
-            } else {
-                target[offset + produced++] = Character.highSurrogate(code);
-                char low = Character.lowSurrogate(code);
-                if (produced < length) target[offset + produced++] = low;
-                else pendingLow = low;
-            }
-        }
-        return produced;
+        long decoded = javai.internal.Native.decode(bytes, position, limit, ended, target, offset, length, kind);
+        position += (int) (decoded >>> 32);
+        int produced = (int) decoded;
+        if (produced > 0 || length > 1) return produced;
+        decoded = javai.internal.Native.decode(bytes, position, limit, ended, pair, 0, 2, kind);
+        if ((int) decoded == 0) return 0;
+        position += (int) (decoded >>> 32);
+        target[offset] = pair[0];
+        pendingLow = pair[1];
+        return 1;
     }
 
     private boolean fill() throws IOException {

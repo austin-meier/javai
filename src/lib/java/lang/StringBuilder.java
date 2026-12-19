@@ -100,14 +100,16 @@ public final class StringBuilder implements CharSequence, Appendable, Comparable
 
     public StringBuilder append(char[] chars) {
         ensureCapacity(count + chars.length);
-        for (char c : chars) value[count++] = c;
+        System.arraycopy(chars, 0, value, count, chars.length);
+        count += chars.length;
         return this;
     }
 
     public StringBuilder append(char[] chars, int offset, int length) {
         java.util.Objects.checkFromIndexSize(offset, length, chars.length);
         ensureCapacity(count + length);
-        for (int i = 0; i < length; i++) value[count++] = chars[offset + i];
+        System.arraycopy(chars, offset, value, count, length);
+        count += length;
         return this;
     }
 

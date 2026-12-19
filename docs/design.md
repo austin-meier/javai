@@ -1300,7 +1300,6 @@ Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 | Only UTF-8, ISO-8859-1 and US-ASCII | Any other charset name is `UnsupportedCharsetException` | When real code asks |
 | File permissions and the rest of `java.io` | `canRead`, `canWrite`, `isReadable` and `isWritable` just check the file exists. No `setReadable` and friends, `deleteOnExit`, `RandomAccessFile`, `FileChannel`, `DataInputStream`, or POSIX attributes | When real code asks |
 | Interrupting a thread blocked on stdin doesn't wake it | The JDK closes the channel and throws `ClosedByInterruptException`. Ours keeps waiting for input | Not scheduled |
-| Reading text is slow | 7 MB of lines through `BufferedReader.readLine` takes about 3 s, against 0.5 s on the JDK. It's all interpretation (decoding and line splitting in Java), not I/O | A native fast path for decoding, or a faster interpreter |
 | `LinkedHashMap` and `LinkedHashSet` aren't `SequencedMap` and `SequencedSet` | No `reversed()`, `firstEntry()` and friends on them | With the next round of porting |
 | JUnit features that aren't there: `@Tag`, `@Timeout`, `@TestInstance`, `@NullSource`, `@CsvFileSource`, `Assumptions`, `assertTimeout`, the value-returning `assertDoesNotThrow` | `@Tag` and `@Timeout` are ignored, the rest are checker errors | When real tests ask |
 | Test output isn't captured | What a test prints shows up above its class's result | Not scheduled |

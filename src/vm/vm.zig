@@ -1133,252 +1133,264 @@ pub const Vm = struct {
     fn run(vm: *Vm, stop_depth: usize) Error!void {
         const thread = vm.current;
         while (thread.frames.items.len > stop_depth) {
-            if (vm.heap.wantsCollection()) {
-                if (vm.expired) return error.TooLong;
-                try vm.collect();
-            }
             const frame = &thread.frames.items[thread.frames.items.len - 1];
             const function = &vm.program.functions[frame.function];
-            const instr = function.code[frame.pc];
-            frame.pc += 1;
+            const code = function.code;
             const r = thread.registers.items[frame.base..];
-            const a = instr.a;
-            const b = instr.b;
-            const c = instr.c;
-            switch (instr.op) {
-                .mov => r[a] = r[b],
-                .load_const => r[a] = function.constants[b],
-                .load_string => r[a] = vm.string_refs[instr.wide()],
-                .load_null => r[a] = 0,
-                .load_baked => {
-                    const ref = &vm.baked_refs[instr.wide()];
-                    if (ref.* == 0) ref.* = try vm.loadBaked(vm.program.baked[instr.wide()]);
-                    r[a] = ref.*;
-                },
+            frame_loop: while (true) {
+                if (vm.heap.wantsCollection()) {
+                    if (vm.expired) return error.TooLong;
+                    try vm.collect();
+                }
+                const instr = code[frame.pc];
+                frame.pc += 1;
+                const a = instr.a;
+                const b = instr.b;
+                const c = instr.c;
+                switch (instr.op) {
+                    .mov => r[a] = r[b],
+                    .load_const => r[a] = function.constants[b],
+                    .load_string => r[a] = vm.string_refs[instr.wide()],
+                    .load_null => r[a] = 0,
+                    .load_baked => {
+                        const ref = &vm.baked_refs[instr.wide()];
+                        if (ref.* == 0) ref.* = try vm.loadBaked(vm.program.baked[instr.wide()]);
+                        r[a] = ref.*;
+                    },
 
-                .add_i32 => r[a] = fromI32(asI32(r[b]) +% asI32(r[c])),
-                .sub_i32 => r[a] = fromI32(asI32(r[b]) -% asI32(r[c])),
-                .mul_i32 => r[a] = fromI32(asI32(r[b]) *% asI32(r[c])),
-                .div_i32 => r[a] = fromI32(try vm.divide(i32, asI32(r[b]), asI32(r[c]))),
-                .rem_i32 => r[a] = fromI32(try vm.remainder(i32, asI32(r[b]), asI32(r[c]))),
-                .and_i32 => r[a] = fromI32(asI32(r[b]) & asI32(r[c])),
-                .or_i32 => r[a] = fromI32(asI32(r[b]) | asI32(r[c])),
-                .xor_i32 => r[a] = fromI32(asI32(r[b]) ^ asI32(r[c])),
-                .shl_i32 => r[a] = fromI32(@bitCast(@as(u32, @bitCast(asI32(r[b]))) << @as(u5, @truncate(r[c])))),
-                .shr_i32 => r[a] = fromI32(asI32(r[b]) >> @as(u5, @truncate(r[c]))),
-                .ushr_i32 => r[a] = fromI32(@bitCast(@as(u32, @bitCast(asI32(r[b]))) >> @as(u5, @truncate(r[c])))),
-                .neg_i32 => r[a] = fromI32(-%asI32(r[b])),
-                .not_i32 => r[a] = fromI32(~asI32(r[b])),
+                    .add_i32 => r[a] = fromI32(asI32(r[b]) +% asI32(r[c])),
+                    .sub_i32 => r[a] = fromI32(asI32(r[b]) -% asI32(r[c])),
+                    .mul_i32 => r[a] = fromI32(asI32(r[b]) *% asI32(r[c])),
+                    .div_i32 => r[a] = fromI32(try vm.divide(i32, asI32(r[b]), asI32(r[c]))),
+                    .rem_i32 => r[a] = fromI32(try vm.remainder(i32, asI32(r[b]), asI32(r[c]))),
+                    .and_i32 => r[a] = fromI32(asI32(r[b]) & asI32(r[c])),
+                    .or_i32 => r[a] = fromI32(asI32(r[b]) | asI32(r[c])),
+                    .xor_i32 => r[a] = fromI32(asI32(r[b]) ^ asI32(r[c])),
+                    .shl_i32 => r[a] = fromI32(@bitCast(@as(u32, @bitCast(asI32(r[b]))) << @as(u5, @truncate(r[c])))),
+                    .shr_i32 => r[a] = fromI32(asI32(r[b]) >> @as(u5, @truncate(r[c]))),
+                    .ushr_i32 => r[a] = fromI32(@bitCast(@as(u32, @bitCast(asI32(r[b]))) >> @as(u5, @truncate(r[c])))),
+                    .neg_i32 => r[a] = fromI32(-%asI32(r[b])),
+                    .not_i32 => r[a] = fromI32(~asI32(r[b])),
 
-                .add_i64 => r[a] = fromI64(asI64(r[b]) +% asI64(r[c])),
-                .sub_i64 => r[a] = fromI64(asI64(r[b]) -% asI64(r[c])),
-                .mul_i64 => r[a] = fromI64(asI64(r[b]) *% asI64(r[c])),
-                .div_i64 => r[a] = fromI64(try vm.divide(i64, asI64(r[b]), asI64(r[c]))),
-                .rem_i64 => r[a] = fromI64(try vm.remainder(i64, asI64(r[b]), asI64(r[c]))),
-                .and_i64 => r[a] = r[b] & r[c],
-                .or_i64 => r[a] = r[b] | r[c],
-                .xor_i64 => r[a] = r[b] ^ r[c],
-                .shl_i64 => r[a] = r[b] << @as(u6, @truncate(r[c])),
-                .shr_i64 => r[a] = fromI64(asI64(r[b]) >> @as(u6, @truncate(r[c]))),
-                .ushr_i64 => r[a] = r[b] >> @as(u6, @truncate(r[c])),
-                .neg_i64 => r[a] = fromI64(-%asI64(r[b])),
-                .not_i64 => r[a] = ~r[b],
+                    .add_i64 => r[a] = fromI64(asI64(r[b]) +% asI64(r[c])),
+                    .sub_i64 => r[a] = fromI64(asI64(r[b]) -% asI64(r[c])),
+                    .mul_i64 => r[a] = fromI64(asI64(r[b]) *% asI64(r[c])),
+                    .div_i64 => r[a] = fromI64(try vm.divide(i64, asI64(r[b]), asI64(r[c]))),
+                    .rem_i64 => r[a] = fromI64(try vm.remainder(i64, asI64(r[b]), asI64(r[c]))),
+                    .and_i64 => r[a] = r[b] & r[c],
+                    .or_i64 => r[a] = r[b] | r[c],
+                    .xor_i64 => r[a] = r[b] ^ r[c],
+                    .shl_i64 => r[a] = r[b] << @as(u6, @truncate(r[c])),
+                    .shr_i64 => r[a] = fromI64(asI64(r[b]) >> @as(u6, @truncate(r[c]))),
+                    .ushr_i64 => r[a] = r[b] >> @as(u6, @truncate(r[c])),
+                    .neg_i64 => r[a] = fromI64(-%asI64(r[b])),
+                    .not_i64 => r[a] = ~r[b],
 
-                .add_f32 => r[a] = fromF32(asF32(r[b]) + asF32(r[c])),
-                .sub_f32 => r[a] = fromF32(asF32(r[b]) - asF32(r[c])),
-                .mul_f32 => r[a] = fromF32(asF32(r[b]) * asF32(r[c])),
-                .div_f32 => r[a] = fromF32(asF32(r[b]) / asF32(r[c])),
-                .rem_f32 => r[a] = fromF32(@rem(asF32(r[b]), asF32(r[c]))),
-                .neg_f32 => r[a] = fromF32(-asF32(r[b])),
+                    .add_f32 => r[a] = fromF32(asF32(r[b]) + asF32(r[c])),
+                    .sub_f32 => r[a] = fromF32(asF32(r[b]) - asF32(r[c])),
+                    .mul_f32 => r[a] = fromF32(asF32(r[b]) * asF32(r[c])),
+                    .div_f32 => r[a] = fromF32(asF32(r[b]) / asF32(r[c])),
+                    .rem_f32 => r[a] = fromF32(@rem(asF32(r[b]), asF32(r[c]))),
+                    .neg_f32 => r[a] = fromF32(-asF32(r[b])),
 
-                .add_f64 => r[a] = fromF64(asF64(r[b]) + asF64(r[c])),
-                .sub_f64 => r[a] = fromF64(asF64(r[b]) - asF64(r[c])),
-                .mul_f64 => r[a] = fromF64(asF64(r[b]) * asF64(r[c])),
-                .div_f64 => r[a] = fromF64(asF64(r[b]) / asF64(r[c])),
-                .rem_f64 => r[a] = fromF64(@rem(asF64(r[b]), asF64(r[c]))),
-                .neg_f64 => r[a] = fromF64(-asF64(r[b])),
+                    .add_f64 => r[a] = fromF64(asF64(r[b]) + asF64(r[c])),
+                    .sub_f64 => r[a] = fromF64(asF64(r[b]) - asF64(r[c])),
+                    .mul_f64 => r[a] = fromF64(asF64(r[b]) * asF64(r[c])),
+                    .div_f64 => r[a] = fromF64(asF64(r[b]) / asF64(r[c])),
+                    .rem_f64 => r[a] = fromF64(@rem(asF64(r[b]), asF64(r[c]))),
+                    .neg_f64 => r[a] = fromF64(-asF64(r[b])),
 
-                .eq_i32 => r[a] = @intFromBool(asI32(r[b]) == asI32(r[c])),
-                .ne_i32 => r[a] = @intFromBool(asI32(r[b]) != asI32(r[c])),
-                .lt_i32 => r[a] = @intFromBool(asI32(r[b]) < asI32(r[c])),
-                .le_i32 => r[a] = @intFromBool(asI32(r[b]) <= asI32(r[c])),
-                .gt_i32 => r[a] = @intFromBool(asI32(r[b]) > asI32(r[c])),
-                .ge_i32 => r[a] = @intFromBool(asI32(r[b]) >= asI32(r[c])),
-                .eq_i64 => r[a] = @intFromBool(r[b] == r[c]),
-                .ne_i64 => r[a] = @intFromBool(r[b] != r[c]),
-                .lt_i64 => r[a] = @intFromBool(asI64(r[b]) < asI64(r[c])),
-                .le_i64 => r[a] = @intFromBool(asI64(r[b]) <= asI64(r[c])),
-                .gt_i64 => r[a] = @intFromBool(asI64(r[b]) > asI64(r[c])),
-                .ge_i64 => r[a] = @intFromBool(asI64(r[b]) >= asI64(r[c])),
-                .eq_f32 => r[a] = @intFromBool(asF32(r[b]) == asF32(r[c])),
-                .ne_f32 => r[a] = @intFromBool(asF32(r[b]) != asF32(r[c])),
-                .lt_f32 => r[a] = @intFromBool(asF32(r[b]) < asF32(r[c])),
-                .le_f32 => r[a] = @intFromBool(asF32(r[b]) <= asF32(r[c])),
-                .gt_f32 => r[a] = @intFromBool(asF32(r[b]) > asF32(r[c])),
-                .ge_f32 => r[a] = @intFromBool(asF32(r[b]) >= asF32(r[c])),
-                .eq_f64 => r[a] = @intFromBool(asF64(r[b]) == asF64(r[c])),
-                .ne_f64 => r[a] = @intFromBool(asF64(r[b]) != asF64(r[c])),
-                .lt_f64 => r[a] = @intFromBool(asF64(r[b]) < asF64(r[c])),
-                .le_f64 => r[a] = @intFromBool(asF64(r[b]) <= asF64(r[c])),
-                .gt_f64 => r[a] = @intFromBool(asF64(r[b]) > asF64(r[c])),
-                .ge_f64 => r[a] = @intFromBool(asF64(r[b]) >= asF64(r[c])),
-                .eq_ref => r[a] = @intFromBool(@as(u32, @truncate(r[b])) == @as(u32, @truncate(r[c]))),
-                .ne_ref => r[a] = @intFromBool(@as(u32, @truncate(r[b])) != @as(u32, @truncate(r[c]))),
-                .not_bool => r[a] = r[b] ^ 1,
+                    .eq_i32 => r[a] = @intFromBool(asI32(r[b]) == asI32(r[c])),
+                    .ne_i32 => r[a] = @intFromBool(asI32(r[b]) != asI32(r[c])),
+                    .lt_i32 => r[a] = @intFromBool(asI32(r[b]) < asI32(r[c])),
+                    .le_i32 => r[a] = @intFromBool(asI32(r[b]) <= asI32(r[c])),
+                    .gt_i32 => r[a] = @intFromBool(asI32(r[b]) > asI32(r[c])),
+                    .ge_i32 => r[a] = @intFromBool(asI32(r[b]) >= asI32(r[c])),
+                    .eq_i64 => r[a] = @intFromBool(r[b] == r[c]),
+                    .ne_i64 => r[a] = @intFromBool(r[b] != r[c]),
+                    .lt_i64 => r[a] = @intFromBool(asI64(r[b]) < asI64(r[c])),
+                    .le_i64 => r[a] = @intFromBool(asI64(r[b]) <= asI64(r[c])),
+                    .gt_i64 => r[a] = @intFromBool(asI64(r[b]) > asI64(r[c])),
+                    .ge_i64 => r[a] = @intFromBool(asI64(r[b]) >= asI64(r[c])),
+                    .eq_f32 => r[a] = @intFromBool(asF32(r[b]) == asF32(r[c])),
+                    .ne_f32 => r[a] = @intFromBool(asF32(r[b]) != asF32(r[c])),
+                    .lt_f32 => r[a] = @intFromBool(asF32(r[b]) < asF32(r[c])),
+                    .le_f32 => r[a] = @intFromBool(asF32(r[b]) <= asF32(r[c])),
+                    .gt_f32 => r[a] = @intFromBool(asF32(r[b]) > asF32(r[c])),
+                    .ge_f32 => r[a] = @intFromBool(asF32(r[b]) >= asF32(r[c])),
+                    .eq_f64 => r[a] = @intFromBool(asF64(r[b]) == asF64(r[c])),
+                    .ne_f64 => r[a] = @intFromBool(asF64(r[b]) != asF64(r[c])),
+                    .lt_f64 => r[a] = @intFromBool(asF64(r[b]) < asF64(r[c])),
+                    .le_f64 => r[a] = @intFromBool(asF64(r[b]) <= asF64(r[c])),
+                    .gt_f64 => r[a] = @intFromBool(asF64(r[b]) > asF64(r[c])),
+                    .ge_f64 => r[a] = @intFromBool(asF64(r[b]) >= asF64(r[c])),
+                    .eq_ref => r[a] = @intFromBool(@as(u32, @truncate(r[b])) == @as(u32, @truncate(r[c]))),
+                    .ne_ref => r[a] = @intFromBool(@as(u32, @truncate(r[b])) != @as(u32, @truncate(r[c]))),
+                    .not_bool => r[a] = r[b] ^ 1,
 
-                .i2l => r[a] = fromI64(asI32(r[b])),
-                .i2f => r[a] = fromF32(@floatFromInt(asI32(r[b]))),
-                .i2d => r[a] = fromF64(@floatFromInt(asI32(r[b]))),
-                .l2i => r[a] = fromI32(@truncate(asI64(r[b]))),
-                .l2f => r[a] = fromF32(@floatFromInt(asI64(r[b]))),
-                .l2d => r[a] = fromF64(@floatFromInt(asI64(r[b]))),
-                .f2i => r[a] = fromI32(floatToInt(i32, asF32(r[b]))),
-                .f2l => r[a] = fromI64(floatToInt(i64, asF32(r[b]))),
-                .f2d => r[a] = fromF64(asF32(r[b])),
-                .d2i => r[a] = fromI32(floatToInt(i32, asF64(r[b]))),
-                .d2l => r[a] = fromI64(floatToInt(i64, asF64(r[b]))),
-                .d2f => r[a] = fromF32(@floatCast(asF64(r[b]))),
-                .i2b => r[a] = fromI32(@as(i8, @truncate(asI32(r[b])))),
-                .i2c => r[a] = @as(u16, @truncate(r[b])),
-                .i2s => r[a] = fromI32(@as(i16, @truncate(asI32(r[b])))),
+                    .i2l => r[a] = fromI64(asI32(r[b])),
+                    .i2f => r[a] = fromF32(@floatFromInt(asI32(r[b]))),
+                    .i2d => r[a] = fromF64(@floatFromInt(asI32(r[b]))),
+                    .l2i => r[a] = fromI32(@truncate(asI64(r[b]))),
+                    .l2f => r[a] = fromF32(@floatFromInt(asI64(r[b]))),
+                    .l2d => r[a] = fromF64(@floatFromInt(asI64(r[b]))),
+                    .f2i => r[a] = fromI32(floatToInt(i32, asF32(r[b]))),
+                    .f2l => r[a] = fromI64(floatToInt(i64, asF32(r[b]))),
+                    .f2d => r[a] = fromF64(asF32(r[b])),
+                    .d2i => r[a] = fromI32(floatToInt(i32, asF64(r[b]))),
+                    .d2l => r[a] = fromI64(floatToInt(i64, asF64(r[b]))),
+                    .d2f => r[a] = fromF32(@floatCast(asF64(r[b]))),
+                    .i2b => r[a] = fromI32(@as(i8, @truncate(asI32(r[b])))),
+                    .i2c => r[a] = @as(u16, @truncate(r[b])),
+                    .i2s => r[a] = fromI32(@as(i16, @truncate(asI32(r[b])))),
 
-                .jump => try vm.jumpTo(frame, instr.wide()),
-                .jump_if => if (r[a] != 0) try vm.jumpTo(frame, instr.wide()),
-                .jump_if_not => if (r[a] == 0) try vm.jumpTo(frame, instr.wide()),
-                .jump_if_null => if (@as(u32, @truncate(r[a])) == 0) try vm.jumpTo(frame, instr.wide()),
-                .jump_if_not_null => if (@as(u32, @truncate(r[a])) != 0) try vm.jumpTo(frame, instr.wide()),
+                    .jump => try vm.jumpTo(frame, instr.wide()),
+                    .jump_if => if (r[a] != 0) try vm.jumpTo(frame, instr.wide()),
+                    .jump_if_not => if (r[a] == 0) try vm.jumpTo(frame, instr.wide()),
+                    .jump_if_null => if (@as(u32, @truncate(r[a])) == 0) try vm.jumpTo(frame, instr.wide()),
+                    .jump_if_not_null => if (@as(u32, @truncate(r[a])) != 0) try vm.jumpTo(frame, instr.wide()),
 
-                .get_static => r[a] = vm.statics[b],
-                .put_static => vm.statics[b] = r[a],
-                .init_class => vm.initClass(b) catch |err| {
-                    if (err == error.Parked) frame.pc -= 1;
-                    return err;
-                },
+                    .get_static => r[a] = vm.statics[b],
+                    .put_static => vm.statics[b] = r[a],
+                    .init_class => {
+                        vm.initClass(b) catch |err| {
+                            if (err == error.Parked) frame.pc -= 1;
+                            return err;
+                        };
+                        break :frame_loop;
+                    },
 
-                .get_field_i8 => r[a] = fromI32(@as(i8, @bitCast((try vm.fieldBytes(r[b], c))[0]))),
-                .get_field_u8 => r[a] = (try vm.fieldBytes(r[b], c))[0],
-                .get_field_i16 => r[a] = fromI32(std.mem.readInt(i16, (try vm.fieldBytes(r[b], c))[0..2], .little)),
-                .get_field_u16 => r[a] = std.mem.readInt(u16, (try vm.fieldBytes(r[b], c))[0..2], .little),
-                .get_field_i32 => r[a] = fromI32(std.mem.readInt(i32, (try vm.fieldBytes(r[b], c))[0..4], .little)),
-                .get_field_u32 => r[a] = std.mem.readInt(u32, (try vm.fieldBytes(r[b], c))[0..4], .little),
-                .get_field_u64 => r[a] = std.mem.readInt(u64, (try vm.fieldBytes(r[b], c))[0..8], .little),
-                .put_field_8 => (try vm.fieldBytes(r[b], c))[0] = @truncate(r[a]),
-                .put_field_16 => std.mem.writeInt(u16, (try vm.fieldBytes(r[b], c))[0..2], @truncate(r[a]), .little),
-                .put_field_32 => std.mem.writeInt(u32, (try vm.fieldBytes(r[b], c))[0..4], @truncate(r[a]), .little),
-                .put_field_64 => std.mem.writeInt(u64, (try vm.fieldBytes(r[b], c))[0..8], r[a], .little),
+                    .get_field_i8 => r[a] = fromI32(@as(i8, @bitCast((try vm.fieldBytes(r[b], c))[0]))),
+                    .get_field_u8 => r[a] = (try vm.fieldBytes(r[b], c))[0],
+                    .get_field_i16 => r[a] = fromI32(std.mem.readInt(i16, (try vm.fieldBytes(r[b], c))[0..2], .little)),
+                    .get_field_u16 => r[a] = std.mem.readInt(u16, (try vm.fieldBytes(r[b], c))[0..2], .little),
+                    .get_field_i32 => r[a] = fromI32(std.mem.readInt(i32, (try vm.fieldBytes(r[b], c))[0..4], .little)),
+                    .get_field_u32 => r[a] = std.mem.readInt(u32, (try vm.fieldBytes(r[b], c))[0..4], .little),
+                    .get_field_u64 => r[a] = std.mem.readInt(u64, (try vm.fieldBytes(r[b], c))[0..8], .little),
+                    .put_field_8 => (try vm.fieldBytes(r[b], c))[0] = @truncate(r[a]),
+                    .put_field_16 => std.mem.writeInt(u16, (try vm.fieldBytes(r[b], c))[0..2], @truncate(r[a]), .little),
+                    .put_field_32 => std.mem.writeInt(u32, (try vm.fieldBytes(r[b], c))[0..4], @truncate(r[a]), .little),
+                    .put_field_64 => std.mem.writeInt(u64, (try vm.fieldBytes(r[b], c))[0..8], r[a], .little),
 
-                .new_object => r[a] = try vm.heap.allocate(b, vm.classes.items[b].instance_size - 8),
-                .new_array => r[a] = try vm.newArray(b, asI32(r[c])),
-                .new_multi_array => {
-                    const count = function.code[frame.pc].a;
-                    frame.pc += 1;
-                    r[a] = try vm.newMultiArray(b, r[c..][0..count]);
-                },
-                .data => unreachable,
-                .array_length => r[a] = vm.heap.arrayLength(try vm.nonNull(r[b])),
-                .array_load_i8 => r[a] = fromI32(@as(i8, @bitCast((try vm.element(r[b], r[c], 1))[0]))),
-                .array_load_u8 => r[a] = (try vm.element(r[b], r[c], 1))[0],
-                .array_load_i16 => r[a] = fromI32(std.mem.readInt(i16, (try vm.element(r[b], r[c], 2))[0..2], .little)),
-                .array_load_u16 => r[a] = std.mem.readInt(u16, (try vm.element(r[b], r[c], 2))[0..2], .little),
-                .array_load_i32 => r[a] = fromI32(std.mem.readInt(i32, (try vm.element(r[b], r[c], 4))[0..4], .little)),
-                .array_load_u32, .array_load_ref => r[a] = std.mem.readInt(u32, (try vm.element(r[b], r[c], 4))[0..4], .little),
-                .array_load_u64 => r[a] = std.mem.readInt(u64, (try vm.element(r[b], r[c], 8))[0..8], .little),
-                .array_store_8 => (try vm.element(r[b], r[c], 1))[0] = @truncate(r[a]),
-                .array_store_16 => std.mem.writeInt(u16, (try vm.element(r[b], r[c], 2))[0..2], @truncate(r[a]), .little),
-                .array_store_32 => std.mem.writeInt(u32, (try vm.element(r[b], r[c], 4))[0..4], @truncate(r[a]), .little),
-                .array_store_64 => std.mem.writeInt(u64, (try vm.element(r[b], r[c], 8))[0..8], r[a], .little),
-                .array_store_ref => {
-                    const slot = try vm.element(r[b], r[c], 4);
-                    const value: Ref = @truncate(r[a]);
-                    if (value != 0) {
-                        const element_class = vm.classes.items[vm.heap.classOf(@truncate(r[b]))].element_class.?;
-                        const value_class = vm.heap.classOf(value);
-                        if (!vm.isInstance(value_class, element_class)) {
-                            return vm.throwKind(vm.program.well_known.array_store_exception, "{s}", .{vm.classes.items[value_class].name});
+                    .new_object => r[a] = try vm.heap.allocate(b, vm.classes.items[b].instance_size - 8),
+                    .new_array => r[a] = try vm.newArray(b, asI32(r[c])),
+                    .new_multi_array => {
+                        const count = code[frame.pc].a;
+                        frame.pc += 1;
+                        r[a] = try vm.newMultiArray(b, r[c..][0..count]);
+                    },
+                    .data => unreachable,
+                    .array_length => r[a] = vm.heap.arrayLength(try vm.nonNull(r[b])),
+                    .array_load_i8 => r[a] = fromI32(@as(i8, @bitCast((try vm.element(r[b], r[c], 1))[0]))),
+                    .array_load_u8 => r[a] = (try vm.element(r[b], r[c], 1))[0],
+                    .array_load_i16 => r[a] = fromI32(std.mem.readInt(i16, (try vm.element(r[b], r[c], 2))[0..2], .little)),
+                    .array_load_u16 => r[a] = std.mem.readInt(u16, (try vm.element(r[b], r[c], 2))[0..2], .little),
+                    .array_load_i32 => r[a] = fromI32(std.mem.readInt(i32, (try vm.element(r[b], r[c], 4))[0..4], .little)),
+                    .array_load_u32, .array_load_ref => r[a] = std.mem.readInt(u32, (try vm.element(r[b], r[c], 4))[0..4], .little),
+                    .array_load_u64 => r[a] = std.mem.readInt(u64, (try vm.element(r[b], r[c], 8))[0..8], .little),
+                    .array_store_8 => (try vm.element(r[b], r[c], 1))[0] = @truncate(r[a]),
+                    .array_store_16 => std.mem.writeInt(u16, (try vm.element(r[b], r[c], 2))[0..2], @truncate(r[a]), .little),
+                    .array_store_32 => std.mem.writeInt(u32, (try vm.element(r[b], r[c], 4))[0..4], @truncate(r[a]), .little),
+                    .array_store_64 => std.mem.writeInt(u64, (try vm.element(r[b], r[c], 8))[0..8], r[a], .little),
+                    .array_store_ref => {
+                        const slot = try vm.element(r[b], r[c], 4);
+                        const value: Ref = @truncate(r[a]);
+                        if (value != 0) {
+                            const element_class = vm.classes.items[vm.heap.classOf(@truncate(r[b]))].element_class.?;
+                            const value_class = vm.heap.classOf(value);
+                            if (!vm.isInstance(value_class, element_class)) {
+                                return vm.throwKind(vm.program.well_known.array_store_exception, "{s}", .{vm.classes.items[value_class].name});
+                            }
                         }
-                    }
-                    std.mem.writeInt(u32, slot[0..4], value, .little);
-                },
+                        std.mem.writeInt(u32, slot[0..4], value, .little);
+                    },
 
-                .instanceof => {
-                    const ref: Ref = @truncate(r[c]);
-                    r[a] = @intFromBool(ref != 0 and vm.isInstance(vm.heap.classOf(ref), b));
-                },
-                .checkcast => {
-                    const ref: Ref = @truncate(r[c]);
-                    if (ref != 0 and !vm.isInstance(vm.heap.classOf(ref), b)) {
-                        const classes = vm.classes.items;
-                        return vm.throwKind(vm.program.well_known.class_cast_exception, "class {s} cannot be cast to class {s}", .{ classes[vm.heap.classOf(ref)].name, classes[b].name });
-                    }
-                    r[a] = ref;
-                },
-                .null_check => _ = try vm.nonNull(r[a]),
-                .type_arg => r[a] = vm.bindingOf(vm.heap.classOf(try vm.nonNull(r[b])), c) orelse types.object_id,
-                .instantiate => {
-                    const count = function.code[frame.pc].a;
-                    frame.pc += 1;
-                    var args: [16]u32 = undefined;
-                    for (r[c..][0..count], args[0..count]) |value, *slot| slot.* = @truncate(value);
-                    r[a] = try vm.instantiate(b, args[0..count]);
-                },
-                .array_class => r[a] = try vm.arrayOf(@truncate(r[b])),
-                .new_object_dyn => {
-                    const class: u32 = @truncate(r[b]);
-                    r[a] = try vm.heap.allocate(class, vm.classes.items[class].instance_size - 8);
-                },
-                .new_array_dyn => r[a] = try vm.newArray(@truncate(r[b]), asI32(r[c])),
-                .instanceof_dyn => {
-                    const ref: Ref = @truncate(r[c]);
-                    r[a] = @intFromBool(ref != 0 and vm.isInstance(vm.heap.classOf(ref), @truncate(r[b])));
-                },
-                .checkcast_dyn => {
-                    const ref: Ref = @truncate(r[c]);
-                    const class: u32 = @truncate(r[b]);
-                    if (ref != 0 and !vm.isInstance(vm.heap.classOf(ref), class)) {
-                        const classes = vm.classes.items;
-                        return vm.throwKind(vm.program.well_known.class_cast_exception, "class {s} cannot be cast to class {s}", .{ classes[vm.heap.classOf(ref)].name, classes[class].name });
-                    }
-                    r[a] = ref;
-                },
-                .class_object => r[a] = try vm.classObject(@truncate(r[b])),
+                    .instanceof => {
+                        const ref: Ref = @truncate(r[c]);
+                        r[a] = @intFromBool(ref != 0 and vm.isInstance(vm.heap.classOf(ref), b));
+                    },
+                    .checkcast => {
+                        const ref: Ref = @truncate(r[c]);
+                        if (ref != 0 and !vm.isInstance(vm.heap.classOf(ref), b)) {
+                            const classes = vm.classes.items;
+                            return vm.throwKind(vm.program.well_known.class_cast_exception, "class {s} cannot be cast to class {s}", .{ classes[vm.heap.classOf(ref)].name, classes[b].name });
+                        }
+                        r[a] = ref;
+                    },
+                    .null_check => _ = try vm.nonNull(r[a]),
+                    .type_arg => r[a] = vm.bindingOf(vm.heap.classOf(try vm.nonNull(r[b])), c) orelse types.object_id,
+                    .instantiate => {
+                        const count = code[frame.pc].a;
+                        frame.pc += 1;
+                        var args: [16]u32 = undefined;
+                        for (r[c..][0..count], args[0..count]) |value, *slot| slot.* = @truncate(value);
+                        r[a] = try vm.instantiate(b, args[0..count]);
+                    },
+                    .array_class => r[a] = try vm.arrayOf(@truncate(r[b])),
+                    .new_object_dyn => {
+                        const class: u32 = @truncate(r[b]);
+                        r[a] = try vm.heap.allocate(class, vm.classes.items[class].instance_size - 8);
+                    },
+                    .new_array_dyn => r[a] = try vm.newArray(@truncate(r[b]), asI32(r[c])),
+                    .instanceof_dyn => {
+                        const ref: Ref = @truncate(r[c]);
+                        r[a] = @intFromBool(ref != 0 and vm.isInstance(vm.heap.classOf(ref), @truncate(r[b])));
+                    },
+                    .checkcast_dyn => {
+                        const ref: Ref = @truncate(r[c]);
+                        const class: u32 = @truncate(r[b]);
+                        if (ref != 0 and !vm.isInstance(vm.heap.classOf(ref), class)) {
+                            const classes = vm.classes.items;
+                            return vm.throwKind(vm.program.well_known.class_cast_exception, "class {s} cannot be cast to class {s}", .{ classes[vm.heap.classOf(ref)].name, classes[class].name });
+                        }
+                        r[a] = ref;
+                    },
+                    .class_object => r[a] = try vm.classObject(@truncate(r[b])),
 
-                .call => try vm.invoke(b, frame.base + a, frame.base + c),
-                .call_virtual => {
-                    const receiver = try vm.nonNull(r[c]);
-                    const function_id = vm.classes.items[vm.heap.classOf(receiver)].vtable[b];
-                    try vm.invoke(function_id, frame.base + a, frame.base + c);
-                },
-                .call_interface => {
-                    const receiver = try vm.nonNull(r[c]);
-                    const class = vm.classes.items[vm.heap.classOf(receiver)];
-                    const function_id = for (class.itable) |entry| {
-                        if (entry.method == b) break entry.function;
-                    } else b;
-                    try vm.invoke(function_id, frame.base + a, frame.base + c);
-                },
-                .ret, .ret_void => {
-                    const value = if (instr.op == .ret) r[a] else 0;
-                    const finished = thread.frames.pop().?;
-                    thread.registers.shrinkRetainingCapacity(finished.base);
-                    if (instr.op == .ret) if (finished.return_to) |slot| {
-                        thread.registers.items[slot] = value;
-                    };
-                    if (finished.initializes) |class| try vm.finishInit(class);
-                },
-                .throw => return vm.raise(try vm.nonNull(r[a])),
+                    .call => {
+                        try vm.invoke(b, frame.base + a, frame.base + c);
+                        break :frame_loop;
+                    },
+                    .call_virtual => {
+                        const receiver = try vm.nonNull(r[c]);
+                        const function_id = vm.classes.items[vm.heap.classOf(receiver)].vtable[b];
+                        try vm.invoke(function_id, frame.base + a, frame.base + c);
+                        break :frame_loop;
+                    },
+                    .call_interface => {
+                        const receiver = try vm.nonNull(r[c]);
+                        const class = vm.classes.items[vm.heap.classOf(receiver)];
+                        const function_id = for (class.itable) |entry| {
+                            if (entry.method == b) break entry.function;
+                        } else b;
+                        try vm.invoke(function_id, frame.base + a, frame.base + c);
+                        break :frame_loop;
+                    },
+                    .ret, .ret_void => {
+                        const value = if (instr.op == .ret) r[a] else 0;
+                        const finished = thread.frames.pop().?;
+                        thread.registers.shrinkRetainingCapacity(finished.base);
+                        if (instr.op == .ret) if (finished.return_to) |slot| {
+                            thread.registers.items[slot] = value;
+                        };
+                        if (finished.initializes) |class| try vm.finishInit(class);
+                        break :frame_loop;
+                    },
+                    .throw => return vm.raise(try vm.nonNull(r[a])),
 
-                .str_i32 => r[a] = try vm.formatted("{d}", .{asI32(r[b])}),
-                .str_i64 => r[a] = try vm.formatted("{d}", .{asI64(r[b])}),
-                .str_f32 => r[a] = try vm.formattedFloat(asF32(r[b])),
-                .str_f64 => r[a] = try vm.formattedFloat(asF64(r[b])),
-                .str_bool => r[a] = try vm.stringFromAscii(if (r[b] != 0) "true" else "false"),
-                .str_char => r[a] = try vm.heap.newString(types.string_id, &.{@truncate(r[b])}),
-                .str_ref => r[a] = try vm.stringOrNull(@truncate(r[b])),
-                .concat => {
-                    const left = try vm.stringOrNull(@truncate(r[b]));
-                    const right = try vm.stringOrNull(@truncate(r[c]));
-                    r[a] = try vm.heap.concatStrings(types.string_id, left, right);
-                },
+                    .str_i32 => r[a] = try vm.formatted("{d}", .{asI32(r[b])}),
+                    .str_i64 => r[a] = try vm.formatted("{d}", .{asI64(r[b])}),
+                    .str_f32 => r[a] = try vm.formattedFloat(asF32(r[b])),
+                    .str_f64 => r[a] = try vm.formattedFloat(asF64(r[b])),
+                    .str_bool => r[a] = try vm.stringFromAscii(if (r[b] != 0) "true" else "false"),
+                    .str_char => r[a] = try vm.heap.newString(types.string_id, &.{@truncate(r[b])}),
+                    .str_ref => r[a] = try vm.stringOrNull(@truncate(r[b])),
+                    .concat => {
+                        const left = try vm.stringOrNull(@truncate(r[b]));
+                        const right = try vm.stringOrNull(@truncate(r[c]));
+                        r[a] = try vm.heap.concatStrings(types.string_id, left, right);
+                    },
+                }
             }
         }
     }

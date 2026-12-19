@@ -42,10 +42,10 @@ public class ByteArrayOutputStream extends OutputStream {
 
     @Override
     public void write(byte[] b, int off, int len) {
+        java.util.Objects.checkFromIndexSize(off, len, b.length);
         ensureCapacity(count + len);
-        for (int i = 0; i < len; ++i) {
-            buf[count++] = b[off++];
-        }
+        System.arraycopy(b, off, buf, count, len);
+        count += len;
     }
 
     private void ensureCapacity(int capacity) {

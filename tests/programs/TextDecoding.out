@@ -1,0 +1,39 @@
+1 1: 61 e9 20ac d83d de00 fffd fffd fffd 62 fffd fffd d a 63 d 64 fffd 
+1 2: 61 e9 20ac d83d de00 fffd fffd fffd 62 fffd fffd d a 63 d 64 fffd 
+1 64: 61 e9 20ac d83d de00 fffd fffd fffd 62 fffd fffd d a 63 d 64 fffd 
+  latin1 line: 61 c3 a9 e2 82 ac f0 9f 98 80 ff e0 80 62 ed a0 80 f0 9f 
+  latin1 line: 63 
+  latin1 line: 64 e2 82 
+  ascii line: 61 fffd fffd fffd fffd fffd fffd fffd fffd fffd fffd fffd fffd 62 fffd fffd fffd fffd fffd 
+  ascii line: 63 
+  ascii line: 64 fffd fffd 
+2 1: 61 e9 20ac d83d de00 fffd fffd fffd 62 fffd fffd d a 63 d 64 fffd 
+2 2: 61 e9 20ac d83d de00 fffd fffd fffd 62 fffd fffd d a 63 d 64 fffd 
+2 64: 61 e9 20ac d83d de00 fffd fffd fffd 62 fffd fffd d a 63 d 64 fffd 
+  latin1 line: 61 c3 a9 e2 82 ac f0 9f 98 80 ff e0 80 62 ed a0 80 f0 9f 
+  latin1 line: 63 
+  latin1 line: 64 e2 82 
+  ascii line: 61 fffd fffd fffd fffd fffd fffd fffd fffd fffd fffd fffd fffd 62 fffd fffd fffd fffd fffd 
+  ascii line: 63 
+  ascii line: 64 fffd fffd 
+3 1: 61 e9 20ac d83d de00 fffd fffd fffd 62 fffd fffd d a 63 d 64 fffd 
+3 2: 61 e9 20ac d83d de00 fffd fffd fffd 62 fffd fffd d a 63 d 64 fffd 
+3 64: 61 e9 20ac d83d de00 fffd fffd fffd 62 fffd fffd d a 63 d 64 fffd 
+  latin1 line: 61 c3 a9 e2 82 ac f0 9f 98 80 ff e0 80 62 ed a0 80 f0 9f 
+  latin1 line: 63 
+  latin1 line: 64 e2 82 
+  ascii line: 61 fffd fffd fffd fffd fffd fffd fffd fffd fffd fffd fffd fffd 62 fffd fffd fffd fffd fffd 
+  ascii line: 63 
+  ascii line: 64 fffd fffd 
+100 1: 61 e9 20ac d83d de00 fffd fffd fffd 62 fffd fffd d a 63 d 64 fffd 
+100 2: 61 e9 20ac d83d de00 fffd fffd fffd 62 fffd fffd d a 63 d 64 fffd 
+100 64: 61 e9 20ac d83d de00 fffd fffd fffd 62 fffd fffd d a 63 d 64 fffd 
+  latin1 line: 61 c3 a9 e2 82 ac f0 9f 98 80 ff e0 80 62 ed a0 80 f0 9f 
+  latin1 line: 63 
+  latin1 line: 64 e2 82 
+  ascii line: 61 fffd fffd fffd fffd fffd fffd fffd fffd fffd fffd fffd fffd 62 fffd fffd fffd fffd fffd 
+  ascii line: 63 
+  ascii line: 64 fffd fffd 
+string: 62 fffd 78 fffd fffd 79 fffd fffd fffd 7a fffd fffd 77 fffd 76 
+reader: 62 fffd 78 fffd fffd 79 fffd fffd fffd 7a fffd fffd 77 fffd 76 
+7 0 -1 3

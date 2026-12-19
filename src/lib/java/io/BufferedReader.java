@@ -88,8 +88,13 @@ public class BufferedReader extends Reader {
             StringBuilder line = null;
             while (true) {
                 if (!available()) return line == null ? null : line.toString();
-                int at = start;
-                while (at < end && buffer[at] != '\n' && buffer[at] != '\r') at++;
+                int at = javai.internal.Native.lineEnd(buffer, start, end);
+                if (line == null && at < end) {
+                    String whole = new String(buffer, start, at - start);
+                    skipNewline = buffer[at] == '\r';
+                    start = at + 1;
+                    return whole;
+                }
                 if (line == null) line = new StringBuilder(at - start + 16);
                 line.append(buffer, start, at - start);
                 if (at < end) {

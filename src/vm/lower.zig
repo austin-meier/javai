@@ -738,7 +738,7 @@ const Builder = struct {
         const mark = b.next_reg;
         defer b.next_reg = mark;
         switch (statement) {
-            .expr => |value| _ = try b.lowerExpr(value, null),
+            .expr => |value| try b.lowerDiscarded(value),
             .local => |init| if (init.value) |value| {
                 _ = try b.lowerExpr(value, @intCast(init.local));
             },
@@ -821,7 +821,7 @@ const Builder = struct {
         const continue_at = b.pc();
         for (loop.update) |update| {
             const mark = b.next_reg;
-            _ = try b.lowerExpr(update, null);
+            try b.lowerDiscarded(update);
             b.next_reg = mark;
         }
         if (to_condition) |site| b.patch(site, b.pc());
@@ -972,6 +972,14 @@ const Builder = struct {
         }
         b.patchAll(b.targets[switch_statement.target].breaks.items, b.pc());
         b.next_reg = mark;
+    }
+
+    fn lowerDiscarded(b: *Builder, value: *const tir.Expr) Allocator.Error!void {
+        if (value.kind == .increment and !value.kind.increment.prefix) {
+            var prefixed = value.kind.increment;
+            prefixed.prefix = true;
+            _ = try b.lowerIncrement(value.type, prefixed, null);
+        } else _ = try b.lowerExpr(value, null);
     }
 
     fn into(b: *Builder, want: ?Reg) Reg {
@@ -1426,6 +1434,16 @@ const Builder = struct {
     }
 
     fn lowerCompound(b: *Builder, result_type: Type, compound: tir.CompoundAssign, want: ?Reg) Allocator.Error!Reg {
+        if (compound.target == .local and !compound.concat and compound.boxing == null and
+            result_type.eql(compound.operation_type) and !writesLocals(compound.value))
+        {
+            const local: Reg = @intCast(compound.target.local);
+            const mark = b.next_reg;
+            const operand = try b.lowerExpr(compound.value, null);
+            try b.emit(.{ .op = binaryOpcode(compound.op, reprOf(compound.operation_type)), .a = local, .b = local, .c = operand });
+            b.next_reg = mark;
+            return b.moveTo(local, want);
+        }
         const dest = b.into(want);
         const mark = b.next_reg;
         const place = try b.resolvePlace(compound.target);
@@ -1460,6 +1478,17 @@ const Builder = struct {
     }
 
     fn lowerIncrement(b: *Builder, result_type: Type, increment: tir.Increment, want: ?Reg) Allocator.Error!Reg {
+        if (increment.target == .local and increment.boxing == null and result_type.eql(result_type.unaryPromoted())) {
+            const local: Reg = @intCast(increment.target.local);
+            const dest = if (increment.prefix) local else b.into(want);
+            if (!increment.prefix) try b.emit(.{ .op = .mov, .a = dest, .b = local });
+            const mark = b.next_reg;
+            const one = b.temp();
+            try b.emit(.{ .op = .load_const, .a = one, .b = try b.constantIndex(incrementBits(result_type, increment.delta)) });
+            try b.emit(.{ .op = binaryOpcode(.add, reprOf(result_type)), .a = local, .b = local, .c = one });
+            b.next_reg = mark;
+            return b.moveTo(dest, want);
+        }
         const dest = b.into(want);
         const mark = b.next_reg;
         const place = try b.resolvePlace(increment.target);
@@ -1472,14 +1501,7 @@ const Builder = struct {
         const widened = b.temp();
         try b.emitConvert(stored_type, operation_type, current, widened);
         const one = b.temp();
-        const delta: i64 = increment.delta;
-        const bits: u64 = switch (operation_type) {
-            .int, .long => @bitCast(delta),
-            .float => @as(u32, @bitCast(@as(f32, @floatFromInt(delta)))),
-            .double => @bitCast(@as(f64, @floatFromInt(delta))),
-            else => unreachable,
-        };
-        try b.emit(.{ .op = .load_const, .a = one, .b = try b.constantIndex(bits) });
+        try b.emit(.{ .op = .load_const, .a = one, .b = try b.constantIndex(incrementBits(operation_type, increment.delta)) });
         try b.emit(.{ .op = binaryOpcode(.add, reprOf(operation_type)), .a = widened, .b = widened, .c = one });
         try b.emitConvert(operation_type, stored_type, widened, current);
         if (increment.boxing) |boxing| try b.emitDirectCall(boxing.box, current, current);
@@ -1544,6 +1566,16 @@ const Builder = struct {
         return dest;
     }
 };
+
+fn incrementBits(operation_type: Type, delta: i8) u64 {
+    const wide: i64 = delta;
+    return switch (operation_type) {
+        .int, .long => @bitCast(wide),
+        .float => @as(u32, @bitCast(@as(f32, @floatFromInt(wide)))),
+        .double => @bitCast(@as(f64, @floatFromInt(wide))),
+        else => unreachable,
+    };
+}
 
 fn positionOf(value: *const tir.Expr) ?u32 {
     if (value.kind == .call) if (value.kind.call.at) |at| return at;

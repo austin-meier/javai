@@ -38,6 +38,10 @@ public final class Native {
 
     public static native long remaining(int handle);
 
+    public static native long decode(byte[] bytes, int from, int to, boolean ended, char[] chars, int offset, int length, int charset);
+
+    public static native int lineEnd(char[] chars, int from, int to);
+
     public static native int stat(String path, boolean follow, long[] into);
 
     public static native String[] list(String path, int[] status);
