@@ -17,6 +17,7 @@ public class Thread implements Runnable {
     private boolean started;
     private int priority = NORM_PRIORITY;
     private UncaughtExceptionHandler handler;
+    Object threadLocals;
 
     public Thread() {
         this(null, "Thread-" + unnamed++, nextId++, false, currentThread().daemon);

@@ -500,13 +500,25 @@ collections that would corrupt themselves here.
 | Locks | `ReentrantLock` and `ReentrantReadWriteLock` with `Condition`s |
 | Atomics | `AtomicInteger`, `AtomicLong`, `AtomicBoolean`, `AtomicReference`, `LongAdder` |
 | Collections | `ConcurrentHashMap` (with `newKeySet`), `CopyOnWriteArrayList` and `CopyOnWriteArraySet`, `LinkedBlockingQueue`, `ArrayBlockingQueue`, `SynchronousQueue`, `ConcurrentLinkedQueue` |
+| Futures | `CompletableFuture` and `CompletionStage`, all of it: async variants, `allOf`/`anyOf`, `orTimeout`, `completeOnTimeout`, `delayedExecutor` |
+| `java.lang` | `ThreadLocal`, with `withInitial` |
 
 Every lock and queue is a monitor with `wait`/`notifyAll` inside. `ConcurrentHashMap` wraps a
 `HashMap`, so it iterates in the JDK's order, and its iterators walk a snapshot, so changing the
 map mid-loop is fine.
 
-`tests/programs/Threads.java`, `Monitors.java` and `Concurrent.java` are the golden tests, all
-checked against the JDK. The race in `Monitors.java` loses about a quarter of its updates with the
+`CompletableFuture` copies the JDK where it shows:
+- Exceptions get wrapped in `CompletionException` at the same points, so `exceptionally` and
+  `handle` see the same thing they would on Java.
+- Dependents run newest first.
+- Async work runs on daemon threads named `ForkJoinPool.commonPool-worker-N`, even though there's
+  no `ForkJoinPool` behind them.
+
+Completing a future doesn't recurse into its dependents. They go onto a per-thread list (a
+`ThreadLocal`) that one loop drains, which is how a chain of 100,000 `thenApply`s still completes.
+
+`tests/programs/Threads.java`, `Monitors.java`, `Concurrent.java`, `Futures.java` and
+`ThreadLocals.java` are the golden tests, all checked against the JDK. The race in `Monitors.java` loses about a quarter of its updates with the
 locks taken out, so it actually proves something.
 
 ## Hot reload
@@ -720,7 +732,7 @@ gets paid, in order:
    (`src/lib/java/util/HashMap.java`, JDK layout), and `src/library.zig` indexes them by binary
    name at build time. A class is parsed and declared the first time a name resolves to it, and a
    method body is checked only once something can call it. It's the JVM's own model: Hello
-   touches a small slice of the 238 library classes, and adding a class costs almost nothing
+   touches a small slice of the 241 library classes, and adding a class costs almost nothing
    until a program uses it (the 47 concurrency classes added about 0.15 ms to Hello).
 2. **A precompiled library baked into the binary.** `build.zig` runs javai over the library and
    embeds the result. This is the deploy image design, applied to the library first. It lands in
@@ -1135,7 +1147,7 @@ programs (a JSON parser first) directly in javai.
 Milestones 1 to 5 are done. Right now we're filling in the class library from TeaVM so real
 libraries like Guava run (7 of 9 sample Guava calls work, up from 1). The library is now checked
 and lowered at build time, so a run only checks your own code (Hello is 1.85 ms, `TreeMap` 3.2 ms).
-Milestone 6 has started: green threads, monitors and the core of `java.util.concurrent` work, I/O doesn't yet. Update this section whenever a step lands, so
+Milestone 6 has started: green threads, monitors, `CompletableFuture` and the core of `java.util.concurrent` work, I/O doesn't yet. Update this section whenever a step lands, so
 whoever picks the work up next (or me, on another machine) knows where to start.
 
 | Step | What | Status |
@@ -1156,7 +1168,7 @@ whoever picks the work up next (or me, on another machine) knows where to start.
 | 14 | Maven dependencies: `Maven.of`, POMs, version rules, source jars. Closes milestone 5 | Done |
 | 15 | Library detour: porting from TeaVM, the language features ported code needed, stack traces, logging | In progress |
 | 16 | Precompiled library: parsed, declared, checked and lowered at build time, see [Startup cost](#startup-cost) | Done |
-| 17 | **Milestone 6: green threads and I/O.** Threads, monitors, `wait`/`notify` and the core of `java.util.concurrent` done, see [What works today](#what-works-today-1). `CompletableFuture`, scheduled executors and the I/O event loop are next | **In progress** |
+| 17 | **Milestone 6: green threads and I/O.** Threads, monitors, `wait`/`notify`, `CompletableFuture` and the core of `java.util.concurrent` done, see [What works today](#what-works-today-1). Scheduled executors and the I/O event loop are next | **In progress** |
 
 **The JSON parser** is `tests/programs/JsonParser.java`. A sealed `JsonValue` made of records, with
 rendering, lookups and transforms each written as one pattern switch. The library
@@ -1214,7 +1226,9 @@ Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 | Logging configuration: `logging.properties`, the `java.util.logging.SimpleFormatter.format` property, resource bundles, `System.Logger` | Always the JDK's default setup | When real code asks. There's no `System.getProperty` yet either |
 | `MessageFormat`-style parameters in log messages | `{0}`, `{0,number}` and `{0,number,integer}` work. Dates, choices and number patterns print the plain value | With `java.text` |
 | The local time zone comes from `/etc/localtime` only, and stops at the file's last transition | `TZ` is ignored, and DST changes after 2037 come out an hour off | With `java.time` |
-| Missing from `java.util.concurrent` | `CompletableFuture`, `ScheduledExecutorService`, `ForkJoinPool` and parallel streams, `LockSupport`, `StampedLock`, `Phaser`, `Exchanger`, `ConcurrentSkipListMap`, `PriorityBlockingQueue`, the atomic arrays and field updaters | `CompletableFuture` and scheduled executors next, the rest when real code asks |
+| Missing from `java.util.concurrent` | `ScheduledExecutorService`, `ForkJoinPool` and parallel streams, `LockSupport`, `StampedLock`, `Phaser`, `Exchanger`, `ConcurrentSkipListMap`, `PriorityBlockingQueue`, the atomic arrays and field updaters, `InheritableThreadLocal` | Scheduled executors next, the rest when real code asks |
+| `CompletableFuture.minimalCompletionStage()` returns a full `CompletableFuture` | The JDK's version throws on the `Future` methods. Ours doesn't | Not scheduled |
+| `NullPointerException` has no message | The JDK explains which value was null (`Cannot invoke "Foo.bar()" because ... is null`). Ours is blank | Not scheduled |
 | `Executors.newSingleThreadExecutor()` is a plain `ThreadPoolExecutor` | The JDK wraps it so it can't be cast and reconfigured. Ours can | Not scheduled |
 | Generic calls inside generic calls don't infer from the outer target | `invokeAny(List.of(() -> ..., () -> ...))` can't work out the lambdas' type, where javac can. Writing `List.<Callable<String>>of(...)` works | Not scheduled |
 | Thread ids other than main's don't match the JDK | The JDK hands its own internal threads ids first, so a program's first thread there is 30-something. Ours starts at 4 | Deliberate, nothing should depend on it |

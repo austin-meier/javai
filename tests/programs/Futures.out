@@ -1,0 +1,40 @@
+HELLO! 6
+total 90
+[10, 20, 30, 40] null
+fastest 50
+accept 3, run, both x, after both
+4 true true
+ran 100
+ForkJoinPool.commonPool-worker-1 daemon=true
+true
+join: java.lang.IllegalStateException: boom
+get: java.lang.IllegalStateException: boom
+[Completed exceptionally: java.util.concurrent.CompletionException] true FAILED boom
+-1 boom 19
+direct sees java.lang.IllegalArgumentException: direct
+downstream sees java.util.concurrent.CompletionException: java.lang.IllegalArgumentException: direct
+second try
+source suppressed watcher
+watcher failed ok
+not done yet
+true true true CANCELLED false
+cancelled join
+cancelled get
+false true
+java.io.IOException: disk
+allOf second
+anyOf first
+true false
+absent true false one one
+forced [Completed normally]
+10 4
+null async
+timed out true
+fallback
+early
+get timed out
+delayed true
+[Not completed, 3 dependents] 3
+cdba [Completed normally]
+chain 50000
+inner dependent, after complete
