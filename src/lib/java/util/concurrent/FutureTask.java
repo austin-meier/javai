@@ -34,6 +34,25 @@ public class FutureTask<V> implements RunnableFuture<V> {
         }
     }
 
+    protected boolean runAndReset() {
+        synchronized (this) {
+            if (state != State.RUNNING || runner != null) return false;
+            runner = Thread.currentThread();
+        }
+        boolean ran = false;
+        try {
+            callable.call();
+            ran = true;
+        } catch (Throwable thrown) {
+            setException(thrown);
+        } finally {
+            synchronized (this) {
+                runner = null;
+            }
+        }
+        return ran && !isDone();
+    }
+
     protected void set(V value) {
         if (!finish(State.SUCCESS, value, null)) return;
         done();

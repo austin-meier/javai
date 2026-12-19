@@ -1,0 +1,24 @@
+true
+pooled waited true
+[now, first, second, third] 0 true
+-1 1 0
+true true 2
+cancelled task
+NumberFormatException
+pending at shutdownNow 2 true [Terminated, pool size = 0, active threads = 0, queued tasks = 0, completed tasks = 5]
+rejected after shutdown
+fixed rate ran true, took about four periods true, periodic true
+periodic futures only end by cancelling true
+fixed delay waits for the run to finish true
+second run failed, no more runs 2
+still 2
+period must be positive
+true
+true false false
+periodic cancelled by shutdown true, terminated false
+true [delayed]
+queue after cancel 1
+true true [delayed]
+3 ready ready null 2147483647
+sooner null later true
+0 1

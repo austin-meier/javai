@@ -84,6 +84,9 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
             if (state < STOP) state = STOP;
             for (Worker worker : workers) worker.thread.interrupt();
             workQueue.drainTo(pending);
+            for (Runnable task : workQueue.toArray(new Runnable[0])) {
+                if (workQueue.remove(task)) pending.add(task);
+            }
             tryTerminate();
         }
         return pending;
@@ -246,11 +249,19 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
 
     void onShutdown() {}
 
-    private synchronized boolean isRunning() {
+    synchronized boolean isRunning() {
         return state == RUNNING;
     }
 
-    private void reject(Runnable command) {
+    synchronized boolean isStopping() {
+        return state >= STOP;
+    }
+
+    synchronized void ensurePrestart() {
+        if (alive < corePoolSize || alive == 0) addWorker(null);
+    }
+
+    void reject(Runnable command) {
         handler.rejectedExecution(command, this);
     }
 
@@ -271,7 +282,7 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
         for (Worker worker : workers) if (!worker.busy) worker.thread.interrupt();
     }
 
-    private void tryTerminate() {
+    void tryTerminate() {
         if (state == RUNNING || state == TERMINATED || (state == SHUTDOWN && !workQueue.isEmpty())) return;
         if (!workers.isEmpty()) {
             interruptIdleWorkers();
@@ -292,7 +303,7 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
         try {
             while (task != null || (task = nextTask()) != null) {
                 worker.busy = true;
-                if (stopping()) {
+                if (isStopping()) {
                     if (!worker.thread.isInterrupted()) worker.thread.interrupt();
                 } else {
                     Thread.interrupted();
@@ -316,10 +327,6 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
         } finally {
             exit(worker, abrupt);
         }
-    }
-
-    private synchronized boolean stopping() {
-        return state >= STOP;
     }
 
     private Runnable nextTask() {
