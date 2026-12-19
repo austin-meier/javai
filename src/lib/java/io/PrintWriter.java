@@ -47,6 +47,34 @@ public class PrintWriter extends Writer {
         out = wr;
     }
 
+    public PrintWriter(OutputStream out, boolean autoflush, java.nio.charset.Charset charset) {
+        this(new OutputStreamWriter(out, charset), autoflush);
+    }
+
+    public PrintWriter(String fileName) throws FileNotFoundException {
+        this(new FileOutputStream(fileName), false);
+    }
+
+    public PrintWriter(String fileName, String csn) throws FileNotFoundException, UnsupportedEncodingException {
+        this(new OutputStreamWriter(new FileOutputStream(fileName), csn), false);
+    }
+
+    public PrintWriter(String fileName, java.nio.charset.Charset charset) throws IOException {
+        this(new OutputStreamWriter(new FileOutputStream(fileName), charset), false);
+    }
+
+    public PrintWriter(File file) throws FileNotFoundException {
+        this(new FileOutputStream(file), false);
+    }
+
+    public PrintWriter(File file, String csn) throws FileNotFoundException, UnsupportedEncodingException {
+        this(new OutputStreamWriter(new FileOutputStream(file), csn), false);
+    }
+
+    public PrintWriter(File file, java.nio.charset.Charset charset) throws IOException {
+        this(new OutputStreamWriter(new FileOutputStream(file), charset), false);
+    }
+
     public boolean checkError() {
         Writer delegate = out;
         if (delegate == null) {

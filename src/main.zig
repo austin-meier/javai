@@ -43,7 +43,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn dispatch(init: std.process.Init, arena: std.mem.Allocator, all: []const [:0]const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
-    const output: javai.run.Output = .{ .out = out, .err = err };
+    const output: javai.run.Output = .{ .out = out, .err = err, .in = .stdin(), .temp_dir = init.environ_map.get("TMPDIR") orelse "/tmp" };
     const args = try arena.alloc([]const u8, all.len);
     for (all, args) |given, *slot| slot.* = given;
     const setup: javai.project.Setup = .{ .gpa = init.gpa, .arena = arena, .io = init.io, .output = output, .home = try javaiHome(init, arena), .environ = try quietGit(init, arena) };

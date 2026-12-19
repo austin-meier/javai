@@ -302,6 +302,7 @@ pub const WellKnown = struct {
     throwable_message_offset: u32,
     throwable_backtrace_offset: u32,
     int_array_class: u32,
+    byte_array_class: u32,
     string_array_class: u32,
     describe_function: u32,
     trace_function: u32,

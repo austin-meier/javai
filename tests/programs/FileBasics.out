@@ -1,0 +1,47 @@
+a/b/./c/../d 6 d a/b/./c/..
+a/b/d false null
+/usr/local/bin / local local/bin
+/ null null
+true false true true
+x/y/z /abs q /r
+x/w w
+../../d [] c/d
+../../x [] /a
+[] 1 []
+[one, two, three] 1 true
+true true
+'other' is different type of Path
+Nul character not allowed: bad\0name / Nul character not allowed / -1
+true true
+javai-test-file-basics/notes.txt
+19 19
+[first, second, third]
+[first, second, third, fourth]
+[one, two, ünï] 14
+14 -81
+Hi
+Hi
+true 0 true
+java.nio.file.FileAlreadyExistsException: javai-test-file-basics/data.bin | javai-test-file-basics/data.bin
+java.nio.file.FileAlreadyExistsException: javai-test-file-basics/nested
+java.nio.file.NoSuchFileException: javai-test-file-basics/ghost.txt | javai-test-file-basics/ghost.txt
+java.nio.file.NoSuchFileException: javai-test-file-basics/ghost.txt
+java.io.IOException: Is a directory
+java.nio.file.NoSuchFileException: javai-test-file-basics/missing/dir/file.txt
+java.nio.file.DirectoryNotEmptyException: javai-test-file-basics
+java.nio.file.NotDirectoryException: javai-test-file-basics/notes.txt
+java.nio.file.NoSuchFileException: javai-test-file-basics/ghost
+false true
+java.nio.file.FileAlreadyExistsException: javai-test-file-basics/notes.txt
+java.lang.IllegalArgumentException: APPEND + TRUNCATE_EXISTING not allowed
+Hi
+java.nio.file.FileAlreadyExistsException: javai-test-file-basics/nested/copy.txt
+replaced -1
+javai-test-file-basics/moved.txt false replaced
+java.nio.file.NoSuchFileException: javai-test-file-basics/ghost
+[moved.txt, nested, notes.txt]
+[moved.txt, notes.txt]
+[dir , dir nested, dir nested/deeper, file moved.txt 8 true, file notes.txt 8 true]
+false 8 true
+true true
+false

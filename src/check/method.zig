@@ -586,9 +586,9 @@ pub const MethodChecker = struct {
             const candidates = try mc.constructorsOf(super_id);
             const checked = try mc.checkArgumentsFor(candidates, new.arguments, if (diamond) null else written, if (diamond) super_class.type_params else &.{}, null);
             const context: CallContext = if (diamond)
-                .{ .diamond = super_id, .expected = expected, .pending = checked.pending }
+                .{ .diamond = super_id, .expected = expected, .pending = checked.pending, .subclassing = true }
             else
-                .{ .receiver = written, .pending = checked.pending };
+                .{ .receiver = written, .pending = checked.pending, .subclassing = true };
             const chosen = try mc.selectMethod(span, candidates, checked.arguments, context) orelse
                 return mc.fail(span, "no suitable constructor found for {s}({s})", .{ super_class.name, try mc.argumentTypes(checked.arguments) });
             if (diamond) super_type = try c.genericType(super_id, chosen.class_args);
@@ -2772,6 +2772,7 @@ pub const MethodChecker = struct {
         diamond: ?ClassId = null,
         pending: []const ?*const ast.Expr = &.{},
         trusted: bool = false,
+        subclassing: bool = false,
 
         fn hasPending(context: CallContext) bool {
             for (context.pending) |entry| if (entry != null) return true;
@@ -2795,7 +2796,8 @@ pub const MethodChecker = struct {
         var visible: std.ArrayList(tir.MethodId) = .empty;
         for (candidates) |method_id| {
             const method = c.methods.items[method_id];
-            if (c.canAccess(mc.class, method.owner, method.access)) try visible.append(c.arena, method_id);
+            const inherited = context.subclassing and method.kind == .constructor and method.access == .protected;
+            if (inherited or c.canAccess(mc.class, method.owner, method.access)) try visible.append(c.arena, method_id);
         }
         if (try mc.selectSpecialized(span, visible.items, arguments, context)) |found| return found;
         if (visible.items.len == candidates.len) return null;

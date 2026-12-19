@@ -2,9 +2,24 @@
   "repository": "https://github.com/konsoletyper/teavm",
   "commit": "630bd7c60a09084fe62d6dc27bc9ba491632e481",
   "classes": [
+    "java.io.BufferedInputStream",
+    "java.io.BufferedOutputStream",
+    "java.io.BufferedWriter",
+    "java.io.ByteArrayInputStream",
+    "java.io.ByteArrayOutputStream",
+    "java.io.CharArrayReader",
+    "java.io.CharArrayWriter",
+    "java.io.EOFException",
+    "java.io.FileNotFoundException",
+    "java.io.FilterInputStream",
+    "java.io.FilterOutputStream",
+    "java.io.FilterReader",
     "java.io.Flushable",
+    "java.io.InputStream",
+    "java.io.InterruptedIOException",
     "java.io.OutputStream",
     "java.io.PrintWriter",
+    "java.io.PushbackInputStream",
     "java.io.StringWriter",
     "java.io.UnsupportedEncodingException",
     "java.io.Writer",
@@ -111,6 +126,10 @@
       [
         "new Formatter(this, l).format(format, args);",
         "write(String.format(format, args));"
+      ],
+      [
+        "    public PrintWriter(Writer wr, boolean autoflush) {\n        super(wr);\n        this.autoflush = autoflush;\n        out = wr;\n    }\n",
+        "    public PrintWriter(Writer wr, boolean autoflush) {\n        super(wr);\n        this.autoflush = autoflush;\n        out = wr;\n    }\n\n    public PrintWriter(OutputStream out, boolean autoflush, java.nio.charset.Charset charset) {\n        this(new OutputStreamWriter(out, charset), autoflush);\n    }\n\n    public PrintWriter(String fileName) throws FileNotFoundException {\n        this(new FileOutputStream(fileName), false);\n    }\n\n    public PrintWriter(String fileName, String csn) throws FileNotFoundException, UnsupportedEncodingException {\n        this(new OutputStreamWriter(new FileOutputStream(fileName), csn), false);\n    }\n\n    public PrintWriter(String fileName, java.nio.charset.Charset charset) throws IOException {\n        this(new OutputStreamWriter(new FileOutputStream(fileName), charset), false);\n    }\n\n    public PrintWriter(File file) throws FileNotFoundException {\n        this(new FileOutputStream(file), false);\n    }\n\n    public PrintWriter(File file, String csn) throws FileNotFoundException, UnsupportedEncodingException {\n        this(new OutputStreamWriter(new FileOutputStream(file), csn), false);\n    }\n\n    public PrintWriter(File file, java.nio.charset.Charset charset) throws IOException {\n        this(new OutputStreamWriter(new FileOutputStream(file), charset), false);\n    }\n"
       ]
     ],
     "java.lang.StackTraceElement": [
@@ -121,6 +140,12 @@
       [
         "    @Override\n    public String toString() {\n        StringBuilder sb = new StringBuilder();\n        sb.append(declaringClass).append('.').append(methodName).append('(');\n        if (fileName != null) {\n            sb.append(fileName).append(':').append(lineNumber);\n        } else {\n            sb.append(\"Unknown Source\");\n        }\n        sb.append(\")\");\n        return sb.toString();\n    }\n",
         "    @Override\n    public String toString() {\n        String location = fileName == null ? \"Unknown Source\" : lineNumber >= 0 ? fileName + \":\" + lineNumber : fileName;\n        return declaringClass + \".\" + methodName + \"(\" + location + \")\";\n    }\n"
+      ]
+    ],
+    "java.io.InputStream": [
+      [
+        "    public int read(byte[] b, int off, int len) throws IOException {\n        for",
+        "    public int read(byte[] b, int off, int len) throws IOException {\n        java.util.Objects.checkFromIndexSize(off, len, b.length);\n        if (len == 0) {\n            return 0;\n        }\n        for"
       ]
     ]
   }

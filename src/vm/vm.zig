@@ -4,6 +4,7 @@ const types = @import("../check/types.zig");
 const bytecode = @import("bytecode.zig");
 const format = @import("format.zig");
 const natives = @import("natives.zig");
+const files = @import("files.zig");
 const image = @import("image.zig");
 const heap_module = @import("heap.zig");
 
@@ -46,6 +47,7 @@ pub const Thread = struct {
         class: u32,
         monitor: Ref,
         notify: Ref,
+        io,
     };
 
     fn deinit(thread: *Thread, gpa: Allocator) void {
@@ -121,6 +123,12 @@ pub const Vm = struct {
     tested: [cache_size]Tested = @splat(.{}),
     local_zone: ?std.tz.Tz = null,
     zone_loaded: bool = false,
+    stdin: ?std.Io.File = null,
+    temp_dir: []const u8 = "/tmp",
+    handles: std.ArrayList(?files.Handle) = .empty,
+    jobs: std.ArrayList(*files.Job) = .empty,
+    job_signal: std.Io.Event = .unset,
+    workers: std.Io.Group = .init,
 
     pub fn init(gpa: Allocator, io: std.Io, program: *const bytecode.Program, out: *std.Io.Writer, err: *std.Io.Writer) Allocator.Error!Vm {
         var heap = try Heap.init(gpa, 1 << 16);
@@ -261,6 +269,11 @@ pub const Vm = struct {
     }
 
     pub fn deinit(vm: *Vm) void {
+        vm.workers.cancel(vm.io);
+        for (vm.jobs.items) |job| files.discard(vm, job);
+        vm.jobs.deinit(vm.gpa);
+        files.closeAll(vm);
+        vm.handles.deinit(vm.gpa);
         vm.heap.deinit();
         vm.gpa.free(vm.statics);
         vm.gpa.free(vm.class_states);
@@ -332,12 +345,40 @@ pub const Vm = struct {
     fn nextReady(vm: *Vm) Error!?*Thread {
         while (true) {
             try vm.wakeExpired();
+            try vm.collectFinished();
             if (vm.ready.items.len > 0) return vm.ready.orderedRemove(0);
             if (!vm.anyoneMustFinish()) return null;
-            const deadline = vm.earliestDeadline() orelse return vm.reportDeadlock();
-            const now = std.Io.Clock.now(.awake, vm.io).nanoseconds;
-            if (deadline > now) std.Io.sleep(vm.io, .fromNanoseconds(deadline - now), .awake) catch {};
+            const deadline = vm.earliestDeadline();
+            if (vm.jobs.items.len == 0) {
+                const until = deadline orelse return vm.reportDeadlock();
+                const now = std.Io.Clock.now(.awake, vm.io).nanoseconds;
+                if (until > now) std.Io.sleep(vm.io, .fromNanoseconds(until - now), .awake) catch {};
+                continue;
+            }
+            vm.job_signal.reset();
+            try vm.collectFinished();
+            if (vm.ready.items.len > 0) continue;
+            const timeout: std.Io.Timeout = if (deadline) |until| .{ .deadline = .{ .raw = .{ .nanoseconds = until }, .clock = .awake } } else .none;
+            vm.job_signal.waitTimeout(vm.io, timeout) catch {};
         }
+    }
+
+    fn collectFinished(vm: *Vm) Allocator.Error!void {
+        var index: usize = 0;
+        while (index < vm.jobs.items.len) {
+            const job = vm.jobs.items[index];
+            if (!job.done.load(.acquire)) {
+                index += 1;
+                continue;
+            }
+            _ = vm.jobs.orderedRemove(index);
+            const thread = job.thread;
+            try vm.wake(thread, files.deliver(vm, job));
+        }
+    }
+
+    pub fn parkOnIo(vm: *Vm) Error {
+        return vm.park(.io, .runnable, null);
     }
 
     fn anyoneMustFinish(vm: *const Vm) bool {
@@ -416,6 +457,7 @@ pub const Vm = struct {
                     try vm.err.writeByte('\n');
                 },
                 .notify => |lock| try vm.err.print(" is waiting for a notify on a {s}, and no thread is left to send one\n", .{vm.classes.items[vm.heap.classOf(lock)].name}),
+                .io => try vm.err.writeAll(" is waiting for input\n"),
                 .sleep, .none => try vm.err.writeAll(" is waiting\n"),
             }
         }
@@ -480,7 +522,7 @@ pub const Vm = struct {
                 thread.interrupted = false;
                 try vm.relock(thread, 1);
             },
-            .none, .class, .monitor => {},
+            .none, .class, .monitor, .io => {},
         }
         return 0;
     }
@@ -725,6 +767,7 @@ pub const Vm = struct {
         vm.rounds += quantum;
         if (vm.at_comptime and vm.rounds >= comptime_rounds) vm.expire();
         try vm.wakeExpired();
+        if (vm.jobs.items.len > 0) try vm.collectFinished();
         if (vm.ready.items.len > 0) return error.Preempted;
     }
 

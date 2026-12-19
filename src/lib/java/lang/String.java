@@ -32,6 +32,62 @@ public final class String implements CharSequence, Comparable<String> {
         return builder.toString();
     }
 
+    private static String $new(byte[] bytes) {
+        return $decode(bytes, 0, bytes.length, 0);
+    }
+
+    private static String $new(byte[] bytes, int offset, int length) {
+        java.util.Objects.checkFromIndexSize(offset, length, bytes.length);
+        return $decode(bytes, offset, length, 0);
+    }
+
+    private static String $new(byte[] bytes, java.nio.charset.Charset charset) {
+        return $decode(bytes, 0, bytes.length, charsetId(charset));
+    }
+
+    private static String $new(byte[] bytes, int offset, int length, java.nio.charset.Charset charset) {
+        java.util.Objects.checkFromIndexSize(offset, length, bytes.length);
+        return $decode(bytes, offset, length, charsetId(charset));
+    }
+
+    private static String $new(byte[] bytes, String charsetName) throws java.io.UnsupportedEncodingException {
+        return $decode(bytes, 0, bytes.length, charsetId(charsetNamed(charsetName)));
+    }
+
+    private static String $new(byte[] bytes, int offset, int length, String charsetName) throws java.io.UnsupportedEncodingException {
+        java.util.Objects.checkFromIndexSize(offset, length, bytes.length);
+        return $decode(bytes, offset, length, charsetId(charsetNamed(charsetName)));
+    }
+
+    private static native String $decode(byte[] bytes, int offset, int length, int charset);
+
+    private native byte[] encode(int charset);
+
+    private static int charsetId(java.nio.charset.Charset charset) {
+        String name = charset.name();
+        if (name.equals("UTF-8")) return 0;
+        if (name.equals("ISO-8859-1")) return 1;
+        return 2;
+    }
+
+    private static java.nio.charset.Charset charsetNamed(String charsetName) throws java.io.UnsupportedEncodingException {
+        if (charsetName == null) throw new NullPointerException("charsetName");
+        if (!java.nio.charset.Charset.isSupported(charsetName)) throw new java.io.UnsupportedEncodingException(charsetName);
+        return java.nio.charset.Charset.forName(charsetName);
+    }
+
+    public byte[] getBytes() {
+        return encode(0);
+    }
+
+    public byte[] getBytes(java.nio.charset.Charset charset) {
+        return encode(charsetId(charset));
+    }
+
+    public byte[] getBytes(String charsetName) throws java.io.UnsupportedEncodingException {
+        return encode(charsetId(charsetNamed(charsetName)));
+    }
+
     public int codePointAt(int index) {
         char first = charAt(index);
         if (!Character.isHighSurrogate(first) || index + 1 >= length()) return first;

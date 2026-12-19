@@ -489,6 +489,7 @@ const Lowering = struct {
             .throwable_message_offset = l.fieldOffset(throwable, "message"),
             .throwable_backtrace_offset = l.fieldOffset(throwable, "backtrace"),
             .int_array_class = try l.arrayClass(.int),
+            .byte_array_class = try l.arrayClass(.byte),
             .string_array_class = try l.arrayClass(Type.of(types.string_id)),
             .describe_function = l.methodNamed(l.classNamed("java.lang.JavaiRuntime"), "describe"),
             .trace_function = l.methodNamed(l.classNamed("java.lang.JavaiRuntime"), "trace"),

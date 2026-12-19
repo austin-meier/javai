@@ -1,7 +1,9 @@
 const std = @import("std");
 const javai = @import("javai");
 
-const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "ObjectBasics", "ArrayBasics", "Exceptions", "Switches", "EnumsRecords", "Garbage", "Generics", "Closures", "NestedClasses", "Reified", "Varargs", "CollectionsDemo", "HashOrder", "Boxing", "StaticImports", "NumberText", "FormatFuzz", "Patterns", "JsonParser", "JsonRoundTrip", "AssertionMessages", "CodePoints", "EnumBodies", "Resources", "PortedCollections", "TargetTyping", "Cloning", "Logging", "Traces", "LambdaFrames", "Threads", "Monitors", "Concurrent", "OverloadTargets", "Futures", "ThreadLocals", "Scheduled" };
+const programs = [_][]const u8{ "Hello", "Arithmetic", "Strings", "Control", "ObjectBasics", "ArrayBasics", "Exceptions", "Switches", "EnumsRecords", "Garbage", "Generics", "Closures", "NestedClasses", "Reified", "Varargs", "CollectionsDemo", "HashOrder", "Boxing", "StaticImports", "NumberText", "FormatFuzz", "Patterns", "JsonParser", "JsonRoundTrip", "AssertionMessages", "CodePoints", "EnumBodies", "Resources", "PortedCollections", "TargetTyping", "Cloning", "Logging", "Traces", "LambdaFrames", "Threads", "Monitors", "Concurrent", "OverloadTargets", "Futures", "ThreadLocals", "Scheduled", "FileBasics", "FileStreams" };
+
+const input_programs = [_][]const u8{ "StandardInput", "ReadLines" };
 
 const superset_programs = [_][]const u8{ "Superset", "PrimitiveGenerics", "SpecializedClasses", "SpecializedMethods", "JsonEncode", "ComptimeTypes", "ComptimeValues", "ComptimeParameters", "JsonMarked" };
 
@@ -12,10 +14,30 @@ const Run = struct {
 };
 
 fn runProgram(arena: std.mem.Allocator, path: []const u8, source: []const u8) !Run {
+    return runProgramReading(arena, path, source, null);
+}
+
+fn runProgramReading(arena: std.mem.Allocator, path: []const u8, source: []const u8, in: ?std.Io.File) !Run {
     var out: std.Io.Writer.Allocating = .init(arena);
     var err: std.Io.Writer.Allocating = .init(arena);
-    const exit_code = try javai.run.runSource(std.testing.allocator, std.testing.io, path, source, .{ .out = &out.writer, .err = &err.writer });
+    const exit_code = try javai.run.runSource(std.testing.allocator, std.testing.io, path, source, .{ .out = &out.writer, .err = &err.writer, .in = in });
     return .{ .exit_code = exit_code, .out = out.written(), .err = err.written() };
+}
+
+fn feed(pipe_in: std.Io.File, input: []const u8, delay_ms: u64) void {
+    const io = std.testing.io;
+    defer pipe_in.close(io);
+    if (delay_ms > 0) std.Io.sleep(io, .fromNanoseconds(delay_ms * std.time.ns_per_ms), .awake) catch {};
+    pipe_in.writeStreamingAll(io, input) catch {};
+}
+
+fn runProgramWithInput(arena: std.mem.Allocator, path: []const u8, source: []const u8, input: []const u8, delay_ms: u64) !Run {
+    const fds = try std.Io.Threaded.pipe2(.{});
+    const pipe_out: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+    defer pipe_out.close(std.testing.io);
+    const feeder = try std.Thread.spawn(.{}, feed, .{ std.Io.File{ .handle = fds[1], .flags = .{ .nonblocking = false } }, input, delay_ms });
+    defer feeder.join();
+    return runProgramReading(arena, path, source, pipe_out);
 }
 
 test "programs print exactly what the JDK prints" {
@@ -27,6 +49,68 @@ test "programs print exactly what the JDK prints" {
         try std.testing.expectEqual(@as(u8, 0), result.exit_code);
         try std.testing.expectEqualStrings(@embedFile("programs/" ++ name ++ ".out"), result.out);
     }
+}
+
+test "programs reading standard input print what the JDK prints" {
+    inline for (input_programs) |name| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const result = try runProgramWithInput(arena.allocator(), name ++ ".java", @embedFile("programs/" ++ name ++ ".java"), @embedFile("programs/" ++ name ++ ".in"), 0);
+        if (result.err.len > 0) std.debug.print("{s}: {s}\n", .{ name, result.err });
+        try std.testing.expectEqual(@as(u8, 0), result.exit_code);
+        try std.testing.expectEqualStrings(@embedFile("programs/" ++ name ++ ".out"), result.out);
+    }
+}
+
+test "comptime code can't touch files or standard input" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try runProgram(arena.allocator(), "FileAtComptime.javai",
+        \\import java.nio.file.*;
+        \\
+        \\class FileAtComptime {
+        \\    static boolean present() { return Files.exists(Path.of("build.zig")); }
+        \\    static int first() throws Exception { return System.in.read(); }
+        \\
+        \\    public static void main(String[] args) throws Exception {
+        \\        comptime boolean here = present();
+        \\        comptime int b = first();
+        \\    }
+        \\}
+    );
+    try std.testing.expectEqual(@as(u8, 1), result.exit_code);
+    try std.testing.expectEqualStrings(
+        \\FileAtComptime.javai:8:33: error: code running at comptime can't use files or standard input
+        \\FileAtComptime.javai:9:26: error: code running at comptime can't use files or standard input
+        \\
+    , result.err);
+}
+
+test "a thread blocked reading standard input doesn't stop the others" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try runProgramWithInput(arena.allocator(), "Waiting.java",
+        \\class Waiting {
+        \\    static volatile boolean done;
+        \\    public static void main(String[] args) throws Exception {
+        \\        Thread ticker = new Thread(() -> {
+        \\            while (!done) {
+        \\                System.out.println("tick");
+        \\                try { Thread.sleep(20); } catch (InterruptedException e) { return; }
+        \\            }
+        \\        });
+        \\        ticker.setDaemon(true);
+        \\        ticker.start();
+        \\        var in = new java.io.BufferedReader(new java.io.InputStreamReader(System.in));
+        \\        String line = in.readLine();
+        \\        done = true;
+        \\        System.out.println("got " + line);
+        \\    }
+        \\}
+    , "hello\n", 300);
+    try std.testing.expectEqual(@as(u8, 0), result.exit_code);
+    const got = std.mem.indexOf(u8, result.out, "got hello\n") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.count(u8, result.out[0..got], "tick\n") >= 3);
 }
 
 test "javai superset programs print their expected output" {

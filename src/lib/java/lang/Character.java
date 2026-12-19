@@ -114,6 +114,14 @@ public final class Character implements Comparable<Character> {
         return ((high - 0xD800) << 10) + (low - 0xDC00) + 0x10000;
     }
 
+    public static char highSurrogate(int codePoint) {
+        return (char) ((codePoint >>> 10) + (0xD800 - (0x10000 >>> 10)));
+    }
+
+    public static char lowSurrogate(int codePoint) {
+        return (char) ((codePoint & 0x3FF) + 0xDC00);
+    }
+
     public static char[] toChars(int codePoint) {
         if (codePoint < 0 || codePoint > 0x10FFFF) throw new IllegalArgumentException("Not a valid Unicode code point: 0x" + Integer.toHexString(codePoint).toUpperCase());
         if (codePoint < 0x10000) return new char[] { (char) codePoint };

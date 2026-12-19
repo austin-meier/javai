@@ -1,0 +1,43 @@
+19 14 true
+h?llo, w?rld ?
+héllo, wörld ?
+5
+bc
+UTF-8 false UTF-8
+java.io.UnsupportedEncodingException: nope
+pi=3.14
+42
+11
+line one
+two
+[a][b][c][d]
+ünïcödé
+1 2 3
+[1, 2, 3, 4, 5]
+false true false true
+javai-test-file-streams/a/b/c true javai-test-file-streams/a/b c
+javai-test-file-streams/data.txt false true false 0
+17 true false
+read alpha
+read beta
+read gamma
+300 0 1 250 252
+47 -1 0
+7 seven
+true
+7 seven
+true
+appended
+java.io.FileNotFoundException: javai-test-file-streams/missing.txt (No such file or directory)
+javai-test-file-streams (Is a directory)
+javai-test-file-streams/no/such/dir.txt (No such file or directory)
+java.io.IOException: Stream Closed
+true false true
+[a, renamed.txt]
+1 javai-test-file-streams/renamed.txt
+z null / null
+a/b /c d false
+true true
+true -1 0
+true true false
+true false null

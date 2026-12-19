@@ -3,6 +3,7 @@ package java.lang;
 public final class System {
     public static final java.io.PrintStream out = new java.io.PrintStream(1);
     public static final java.io.PrintStream err = new java.io.PrintStream(2);
+    public static final java.io.InputStream in = new javai.internal.StandardInput();
 
     private System() {}
 

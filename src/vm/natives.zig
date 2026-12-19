@@ -4,6 +4,7 @@ const types = @import("../check/types.zig");
 const format = @import("format.zig");
 const heap_module = @import("heap.zig");
 const vm_module = @import("vm.zig");
+const files = @import("files.zig");
 
 const Vm = vm_module.Vm;
 const Error = vm_module.Error;
@@ -82,6 +83,21 @@ pub const Native = enum {
     @"java.lang.Object.wait0(long)",
     @"java.lang.Object.notify0(boolean)",
     @"java.lang.Thread.holdsLock(java.lang.Object)",
+    @"javai.internal.Native.open(java.lang.String,int)",
+    @"javai.internal.Native.read(int,byte[],int,int)",
+    @"javai.internal.Native.write(int,byte[],int,int)",
+    @"javai.internal.Native.close(int)",
+    @"javai.internal.Native.remaining(int)",
+    @"javai.internal.Native.stat(java.lang.String,boolean,long[])",
+    @"javai.internal.Native.list(java.lang.String,int[])",
+    @"javai.internal.Native.mkdir(java.lang.String)",
+    @"javai.internal.Native.delete(java.lang.String)",
+    @"javai.internal.Native.rename(java.lang.String,java.lang.String)",
+    @"javai.internal.Native.cwd()",
+    @"javai.internal.Native.realPath(java.lang.String,int[])",
+    @"javai.internal.Native.tempDir()",
+    @"java.lang.String.$decode(byte[],int,int,int)",
+    @"java.lang.String.encode(int)",
 };
 
 pub const Effect = enum {
@@ -90,6 +106,7 @@ pub const Effect = enum {
     threads,
     output,
     build_step,
+    files,
 
     pub fn describe(effect: Effect) []const u8 {
         return switch (effect) {
@@ -98,6 +115,7 @@ pub const Effect = enum {
             .threads => "start threads",
             .output => "print",
             .build_step => "run build steps",
+            .files => "use files or standard input",
         };
     }
 };
@@ -112,6 +130,18 @@ pub fn effectOf(native: Native) ?Effect {
         .@"javai.build.Build.step(java.lang.String,java.lang.String[])" => .build_step,
         .@"java.lang.Thread.sleep0(long)" => .clock,
         .@"java.lang.Thread.start0()" => .threads,
+        .@"javai.internal.Native.open(java.lang.String,int)",
+        .@"javai.internal.Native.read(int,byte[],int,int)",
+        .@"javai.internal.Native.write(int,byte[],int,int)",
+        .@"javai.internal.Native.close(int)",
+        .@"javai.internal.Native.remaining(int)",
+        .@"javai.internal.Native.stat(java.lang.String,boolean,long[])",
+        .@"javai.internal.Native.list(java.lang.String,int[])",
+        .@"javai.internal.Native.mkdir(java.lang.String)",
+        .@"javai.internal.Native.delete(java.lang.String)",
+        .@"javai.internal.Native.rename(java.lang.String,java.lang.String)",
+        .@"javai.internal.Native.realPath(java.lang.String,int[])",
+        => .files,
         .@"java.lang.Object.getClass()",
         .@"java.lang.Object.hashCode()",
         .@"java.lang.String.length()",
@@ -169,6 +199,10 @@ pub fn effectOf(native: Native) ?Effect {
         .@"java.lang.Object.wait0(long)",
         .@"java.lang.Object.notify0(boolean)",
         .@"java.lang.Thread.holdsLock(java.lang.Object)",
+        .@"java.lang.String.$decode(byte[],int,int,int)",
+        .@"java.lang.String.encode(int)",
+        .@"javai.internal.Native.cwd()",
+        .@"javai.internal.Native.tempDir()",
         => null,
     };
 }
@@ -191,6 +225,21 @@ pub fn invoke(vm: *Vm, native: Native, args: []const u64) Error!u64 {
         .@"java.lang.Object.wait0(long)" => try vm.waitOn(@truncate(args[0]), asI64(args[1])),
         .@"java.lang.Object.notify0(boolean)" => try vm.notify(@truncate(args[0]), args[1] != 0),
         .@"java.lang.Thread.holdsLock(java.lang.Object)" => vm.holdsLock(try vm.nonNull(args[0])),
+        .@"javai.internal.Native.open(java.lang.String,int)" => try files.open(vm, try vm.nonNull(args[0]), asI32(args[1])),
+        .@"javai.internal.Native.read(int,byte[],int,int)" => try files.read(vm, asI32(args[0]), try vm.nonNull(args[1]), asI32(args[2]), asI32(args[3])),
+        .@"javai.internal.Native.write(int,byte[],int,int)" => try files.write(vm, asI32(args[0]), try vm.nonNull(args[1]), asI32(args[2]), asI32(args[3])),
+        .@"javai.internal.Native.close(int)" => files.close(vm, asI32(args[0])),
+        .@"javai.internal.Native.remaining(int)" => files.remaining(vm, asI32(args[0])),
+        .@"javai.internal.Native.stat(java.lang.String,boolean,long[])" => try files.stat(vm, try vm.nonNull(args[0]), args[1] != 0, try vm.nonNull(args[2])),
+        .@"javai.internal.Native.list(java.lang.String,int[])" => try files.list(vm, try vm.nonNull(args[0]), try vm.nonNull(args[1])),
+        .@"javai.internal.Native.mkdir(java.lang.String)" => try files.makeDirectory(vm, try vm.nonNull(args[0])),
+        .@"javai.internal.Native.delete(java.lang.String)" => try files.delete(vm, try vm.nonNull(args[0])),
+        .@"javai.internal.Native.rename(java.lang.String,java.lang.String)" => try files.rename(vm, try vm.nonNull(args[0]), try vm.nonNull(args[1])),
+        .@"javai.internal.Native.cwd()" => try files.workingDirectory(vm),
+        .@"javai.internal.Native.realPath(java.lang.String,int[])" => try files.realPath(vm, try vm.nonNull(args[0]), try vm.nonNull(args[1])),
+        .@"javai.internal.Native.tempDir()" => try files.temporaryDirectory(vm),
+        .@"java.lang.String.$decode(byte[],int,int,int)" => try files.decode(vm, try vm.nonNull(args[0]), asI32(args[1]), asI32(args[2]), asI32(args[3])),
+        .@"java.lang.String.encode(int)" => try files.encode(vm, @truncate(args[0]), asI32(args[1])),
         .@"java.lang.Object.getClass()" => {
             const class = vm.heap.classOf(@truncate(args[0]));
             return try vm.classObject(vm.classes.items[class].base orelse class);

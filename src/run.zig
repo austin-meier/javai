@@ -15,6 +15,8 @@ const Writer = std.Io.Writer;
 pub const Output = struct {
     out: *Writer,
     err: *Writer,
+    in: ?std.Io.File = null,
+    temp_dir: []const u8 = "/tmp",
 };
 
 pub const Parsed = checker.Source;
@@ -130,6 +132,8 @@ pub fn runParsed(gpa: Allocator, arena: Allocator, io: std.Io, entry: Parsed, op
     var vm = try Vm.init(gpa, io, &program, output.out, output.err);
     defer vm.deinit();
     vm.host = options.host;
+    vm.stdin = output.in;
+    vm.temp_dir = output.temp_dir;
     try vm.prepare();
     vm.runMain(options.arguments) catch |err| switch (err) {
         error.JavaThrow => {
