@@ -526,6 +526,59 @@ queue after each run.
 `ThreadLocals.java` and `Scheduled.java` are the golden tests, all checked against the JDK. The race in `Monitors.java` loses about a quarter of its updates with the
 locks taken out, so it actually proves something.
 
+### Next: file I/O and the event loop
+
+Files come before sockets. They're what the TeaVM import script needs to become a javai task, and
+far more programs read a file than open a socket. The plumbing is the same for both: park the green
+thread, do the work somewhere else, wake it with the result. Files are the easier first test, since
+ordinary disk reads can't be waited on with kqueue or epoll anyway. They go to worker threads, and
+we get the park-and-wake path working without readiness polling.
+
+**The VM side:**
+
+1. **Worker pool.** A blocking native copies what it needs (path bytes, a buffer length) into
+   Zig-owned memory, hands the job to `io.concurrent` on `std.Io.Threaded`, parks with a new
+   `Thread.Wait.io` state and returns `error.Parked`. Workers never touch the Java heap. They push
+   a completion (thread, result, error, bytes) onto an `Io.Queue`.
+2. **Waking.** The scheduler turns each completion into Java values on the main thread (a `byte[]`,
+   a `String`, an error code) and wakes the thread through `resume_into`, the same as `sleep0` and
+   `join0` do. `tick` drains finished completions without blocking, so a finished read doesn't wait
+   for everyone else to go idle.
+3. **Idle waiting.** `nextReady` stops calling `std.Io.sleep`. It waits on the completion queue with
+   the earliest deadline as its timeout, so I/O and timers both wake it. It's only a deadlock when
+   nothing is ready, nothing has a deadline and no I/O is in flight.
+4. **Comptime** does its I/O synchronously, since there's no scheduler there. Interrupting a thread
+   that's mid-read doesn't cancel the read (the JDK closes the channel). Document it and move on.
+
+**Natives stay small.** One internal class (`javai.internal.Native` or similar) holds handle-based
+natives: `open`, `read`, `write`, `close`, `stat`, `list`, `mkdir`, `delete`, `rename`, `cwd`,
+`tempDir`. Errors come back as codes that the Java side turns into the JDK's exceptions with the
+JDK's messages (the path is usually the whole message). Everything else is Java.
+
+**The library side**, in this order:
+
+1. **`java.nio.file`:** `Path`, `Paths`, `Path.of` with a pure-Java Unix path (`resolve`,
+   `relativize`, `normalize`, `getParent`, `getFileName`, `startsWith`, iterating, `toAbsolutePath`).
+   `Files`: `readString`, `readAllBytes`, `readAllLines`, `lines`, `write`, `writeString`,
+   `newBufferedReader`/`Writer`, `exists`, `isDirectory`, `isRegularFile`, `size`,
+   `createDirectory`/`ies`, `createFile`, `createTempFile`/`Directory`, `delete`, `deleteIfExists`,
+   `copy`, `move`, `list`, `walk`. Plus the option enums and the exceptions (`NoSuchFileException`,
+   `FileAlreadyExistsException`, `DirectoryNotEmptyException`, `NotDirectoryException`,
+   `AccessDeniedException`).
+2. **`java.io`:** `File`, `InputStream`, `FileInputStream`, `FileOutputStream`, `Reader`,
+   `InputStreamReader`, `BufferedReader`, `FileReader`, `FileWriter`, `BufferedWriter`, the buffered
+   and byte-array streams, `FileNotFoundException`, `EOFException`.
+3. **`System.in`**, read through the pool like any other blocking read.
+4. **`PrintStream` and `PrintWriter`** over any `OutputStream` or file, which closes that gap.
+
+**Tests:** golden programs for `Files`, the streams and readers, and the JDK's error messages. The
+test runner learns to feed `X.in` to a program's stdin. One test has to prove the point of all this:
+a thread blocked reading stdin while another thread keeps printing.
+
+**After files:** sockets (kqueue/epoll readiness, `Socket`, `ServerSocket`, then probably
+`HttpClient`), and `ProcessBuilder`, which the `git` API for the import task needs. WASI's poll
+comes last.
+
 ## Hot reload
 
 The JVM can only hot-swap method bodies. We own the class model, so we can do structural reloads.
@@ -1152,7 +1205,7 @@ programs (a JSON parser first) directly in javai.
 Milestones 1 to 5 are done. Right now we're filling in the class library from TeaVM so real
 libraries like Guava run (7 of 9 sample Guava calls work, up from 1). The library is now checked
 and lowered at build time, so a run only checks your own code (Hello is 1.85 ms, `TreeMap` 3.2 ms).
-Milestone 6 has started: green threads, monitors, `CompletableFuture`, scheduled executors and the core of `java.util.concurrent` work, I/O doesn't yet. Update this section whenever a step lands, so
+Milestone 6 has started: green threads, monitors, `CompletableFuture`, scheduled executors and the core of `java.util.concurrent` work. File I/O is next, then sockets. Update this section whenever a step lands, so
 whoever picks the work up next (or me, on another machine) knows where to start.
 
 | Step | What | Status |
@@ -1173,7 +1226,7 @@ whoever picks the work up next (or me, on another machine) knows where to start.
 | 14 | Maven dependencies: `Maven.of`, POMs, version rules, source jars. Closes milestone 5 | Done |
 | 15 | Library detour: porting from TeaVM, the language features ported code needed, stack traces, logging | In progress |
 | 16 | Precompiled library: parsed, declared, checked and lowered at build time, see [Startup cost](#startup-cost) | Done |
-| 17 | **Milestone 6: green threads and I/O.** Threads, monitors, `wait`/`notify`, `CompletableFuture`, scheduled executors and the core of `java.util.concurrent` done, see [What works today](#what-works-today-1). The I/O event loop is next | **In progress** |
+| 17 | **Milestone 6: green threads and I/O.** Threads, monitors, `wait`/`notify`, `CompletableFuture`, scheduled executors and the core of `java.util.concurrent` done, see [What works today](#what-works-today-1). File I/O and the event loop are next, see [Next: file I/O and the event loop](#next-file-io-and-the-event-loop). Sockets after | **In progress** |
 
 **The JSON parser** is `tests/programs/JsonParser.java`. A sealed `JsonValue` made of records, with
 rendering, lookups and transforms each written as one pattern switch. The library
@@ -1238,7 +1291,7 @@ Things javai gets wrong or refuses today. When a gap gets fixed, delete its row.
 | `Executors.newSingleThreadExecutor()` is a plain `ThreadPoolExecutor` | The JDK wraps it so it can't be cast and reconfigured. Ours can | Not scheduled |
 | Generic calls inside generic calls don't infer from the outer target | `invokeAny(List.of(() -> ..., () -> ...))` can't work out the lambdas' type, where javac can. Writing `List.<Callable<String>>of(...)` works | Not scheduled |
 | Thread ids other than main's don't match the JDK | The JDK hands its own internal threads ids first, so a program's first thread there is 30-something. Ours starts at 4 | Deliberate, nothing should depend on it |
-| When every thread is sleeping, the OS thread sleeps | Nothing else can happen until the earliest deadline, which is fine until there's I/O to wait on | With the event loop |
+| When every thread is sleeping, the OS thread sleeps | Nothing else can happen until the earliest deadline, which is fine until there's I/O to wait on | With file I/O, step 3 of the plan |
 | `LinkedHashMap` and `LinkedHashSet` aren't `SequencedMap` and `SequencedSet` | No `reversed()`, `firstEntry()` and friends on them | With the next round of porting |
 | JUnit features that aren't there: `@Tag`, `@Timeout`, `@TestInstance`, `@NullSource`, `@CsvFileSource`, `Assumptions`, `assertTimeout`, the value-returning `assertDoesNotThrow` | `@Tag` and `@Timeout` are ignored, the rest are checker errors | When real tests ask |
 | Test output isn't captured | What a test prints shows up above its class's result | Not scheduled |
